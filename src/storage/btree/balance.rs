@@ -314,12 +314,11 @@ fn partition_table_leaf_cells(cells: &[(RowId, Bytes)]) -> Result<Vec<Vec<(RowId
     Ok(groups)
 }
 
+type InteriorPartition = (Vec<(Vec<PageId>, Vec<RowId>)>, Vec<RowId>);
+
 /// Partition `(children, keys)` (`children.len() == keys.len() + 1`) into `K >= 2` valid interior nodes,
 /// where every resulting interior node has at least 1 key (`>= 2` children) and fits in 4096 bytes.
-fn partition_table_interior(
-    children: &[PageId],
-    keys: &[RowId],
-) -> Result<(Vec<(Vec<PageId>, Vec<RowId>)>, Vec<RowId>)> {
+fn partition_table_interior(children: &[PageId], keys: &[RowId]) -> Result<InteriorPartition> {
     debug_assert_eq!(children.len(), keys.len() + 1);
     if keys.len() < 3 {
         return Err(Error::Corrupt(
@@ -715,4 +714,48 @@ pub(crate) fn write_compacted_with_page1_guard<S: AsRef<[u8]>>(
             ))
         })?;
     tx.write_page(page_id, buf)
+}
+
+/// Recursively free EVERY page and overflow chain belonging to a Table B+Tree (`DROP TABLE`).
+pub fn free_table_btree(tx: &mut impl PageWriter, root_page: PageId) -> Result<()> {
+    free_table_btree_recursive(tx, root_page, 0)
+}
+
+fn free_table_btree_recursive(
+    tx: &mut impl PageWriter,
+    page_id: PageId,
+    depth: usize,
+) -> Result<()> {
+    if depth >= MAX_BTREE_DEPTH {
+        return Err(Error::Corrupt("Table B-Tree cycle during DROP TABLE".into()));
+    }
+    let buf = tx.read_page(page_id)?;
+    let view = parse_table_page(page_id, &buf)?;
+    match view.page_type() {
+        BtreePageType::TableLeaf => {
+            let mut ovfs = Vec::new();
+            for i in 0..view.cell_count() {
+                let c = TableLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                if c.first_overflow.is_some() {
+                    ovfs.push(c.first_overflow);
+                }
+            }
+            for ovf in ovfs {
+                free_overflow_chain(tx, ovf)?;
+            }
+        }
+        BtreePageType::TableInterior => {
+            let mut children = Vec::with_capacity(view.cell_count() as usize + 1);
+            for i in 0..view.cell_count() {
+                let c = TableInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                children.push(c.left_child);
+            }
+            children.push(view.right_most_child().unwrap());
+            for ch in children {
+                free_table_btree_recursive(tx, ch, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    free_page(tx, page_id)
 }

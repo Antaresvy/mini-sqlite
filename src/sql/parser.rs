@@ -360,9 +360,7 @@ impl<'a> Parser<'a> {
                 projection.push(SelectItem::TableWildcard(tbl));
             } else {
                 let expr = self.parse_expr(0)?;
-                let alias = if self.eat(&Token::As) {
-                    Some(self.expect_ident()?)
-                } else if matches!(self.peek_tok(), Token::Ident(_)) {
+                let alias = if self.eat(&Token::As) || matches!(self.peek_tok(), Token::Ident(_)) {
                     Some(self.expect_ident()?)
                 } else {
                     None
@@ -468,9 +466,7 @@ impl<'a> Parser<'a> {
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
         let name = self.expect_ident()?;
-        let alias = if self.eat(&Token::As) {
-            Some(self.expect_ident()?)
-        } else if matches!(self.peek_tok(), Token::Ident(_)) {
+        let alias = if self.eat(&Token::As) || matches!(self.peek_tok(), Token::Ident(_)) {
             Some(self.expect_ident()?)
         } else {
             None

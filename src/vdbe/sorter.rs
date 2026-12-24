@@ -42,12 +42,16 @@ impl EphemeralSorter {
         self.cursor = 0;
     }
 
-    pub fn next(&mut self) -> Option<(&[Value], &[Value])> {
+    pub fn next_row(&mut self) -> Option<(&[Value], &[Value])> {
         if self.cursor >= self.rows.len() {
             return None;
         }
         let idx = self.cursor;
         self.cursor += 1;
         Some((&self.rows[idx].0, &self.rows[idx].1))
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.cursor < self.rows.len()
     }
 }

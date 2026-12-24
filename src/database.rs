@@ -15,10 +15,10 @@ use crate::sql::ast::{
 use crate::sql::binder::{BoundTable, bind_expr, bind_select};
 use crate::sql::parser::parse_statements;
 use crate::storage::btree::balance::{
-    init_empty_table_root, table_btree_delete, table_btree_insert,
+    free_table_btree, init_empty_table_root, table_btree_delete, table_btree_insert,
 };
 use crate::storage::btree::index::{
-    index_btree_delete, index_btree_insert, init_empty_index_root,
+    free_index_btree, index_btree_delete, index_btree_insert, init_empty_index_root,
 };
 use crate::storage::btree::table::{max_table_rowid, scan_table_all};
 use crate::storage::cache::{MainDbCache, WalFrameCache};
@@ -39,10 +39,13 @@ pub enum JournalMode {
     Wal,
 }
 
-struct ActiveTx {
+/// Opaque per-session explicit write transaction owned by a `Connection`.
+pub struct ActiveTxHandle {
     tx: WriteTransaction,
     base_wal_frame: Option<FrameNo>,
 }
+
+type ActiveTx = ActiveTxHandle;
 
 /// High-level thread-safe embedded SQL database supporting:
 /// - Level-2 SQLite 3 offline bidirectional interoperability
@@ -54,6 +57,12 @@ pub struct Database {
     inner: Arc<DbInner>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseState {
+    Ready,
+    RecoveryRequired,
+}
+
 struct DbInner {
     db_path: Option<PathBuf>,
     main_db: Arc<dyn Storage>,
@@ -62,6 +71,7 @@ struct DbInner {
     main_cache: Arc<MainDbCache>,
     wal: Arc<WalEngine>,
     mode: Mutex<JournalMode>,
+    db_state: Mutex<DatabaseState>,
     active_tx: Mutex<Option<ActiveTx>>,
 }
 
@@ -141,6 +151,14 @@ impl Database {
             let _ = Catalog::load(&snap)?;
         }
 
+        // P0-1 fix: if recovered WAL contains committed frames, stay in WAL mode so
+        // subsequent commits NEVER bypass uncheckpointed WAL frames!
+        let effective_mode = if wal.committed_frame() > 0 {
+            JournalMode::Wal
+        } else {
+            mode
+        };
+
         Ok(Self {
             inner: Arc::new(DbInner {
                 db_path,
@@ -149,7 +167,8 @@ impl Database {
                 wal_storage,
                 main_cache,
                 wal,
-                mode: Mutex::new(mode),
+                mode: Mutex::new(effective_mode),
+                db_state: Mutex::new(DatabaseState::Ready),
                 active_tx: Mutex::new(None),
             }),
         })
@@ -158,10 +177,60 @@ impl Database {
     pub fn set_journal_mode(&self, mode: JournalMode) -> Result<()> {
         let mut cur = self.inner.mode.lock();
         if *cur == JournalMode::Wal && mode == JournalMode::RollbackJournal {
-            let _ = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
+            // P0-4 fix: NEVER switch away from WAL while active readers block Truncate Checkpoint!
+            let res = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
+            if res.busy || res.log_frames > 0 {
+                return Err(Error::DatabaseLocked);
+            }
         }
         *cur = mode;
         Ok(())
+    }
+
+    /// Create an independent SQL `Connection` with its own isolated `BEGIN`/`COMMIT` state.
+    pub fn connect(&self) -> crate::connection::Connection {
+        crate::connection::Connection::new(self.clone())
+    }
+
+    pub(crate) fn begin_session_tx(&self) -> Result<ActiveTxHandle> {
+        let snap = Arc::new(self.inner.wal.begin_read()?);
+        let mark = snap.read_mark();
+        let catalog = Catalog::load(snap.as_ref())?;
+        let tx = WriteTransaction::new(snap, catalog);
+        Ok(ActiveTxHandle {
+            tx,
+            base_wal_frame: Some(mark),
+        })
+    }
+
+    pub(crate) fn commit_session_tx(&self, handle: &mut ActiveTxHandle) -> Result<()> {
+        self.commit_write_tx(&mut handle.tx, handle.base_wal_frame)
+    }
+
+    pub(crate) fn execute_in_session_tx(
+        &self,
+        handle: &mut ActiveTxHandle,
+        stmt: &Statement,
+    ) -> Result<QueryResult> {
+        match stmt {
+            Statement::Select(sel) => {
+                let bound = bind_select(&handle.tx.catalog, sel)?;
+                let plan = build_physical_plan(&handle.tx.catalog, &bound);
+                execute_physical_plan(&handle.tx, &plan, bound.tables.len())
+            }
+            Statement::CreateTable(_)
+            | Statement::CreateIndex(_)
+            | Statement::DropTable { .. }
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_) => {
+                let mut guard = StatementGuard::begin(&mut handle.tx);
+                apply_dml_or_ddl(guard.tx_mut(), stmt)?;
+                guard.commit();
+                Ok(QueryResult::empty())
+            }
+            _ => self.execute_statement(stmt),
+        }
     }
 
     pub fn journal_mode(&self) -> JournalMode {
@@ -188,8 +257,12 @@ impl Database {
     }
 
     /// Checkpoint and clean up internal sidecar files so the main `.db` file is ready for official `sqlite3`.
+    /// Returns `Err(Error::DatabaseLocked)` if active readers still block a full Truncate Checkpoint!
     pub fn prepare_for_sqlite3(&self) -> Result<()> {
-        let _ = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
+        let res = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
+        if res.busy || res.log_frames > 0 {
+            return Err(Error::DatabaseLocked);
+        }
         self.inner.main_db.sync()?;
         if let Some(ref p) = self.inner.db_path {
             let _ = sync_parent_dir(p);
@@ -325,11 +398,15 @@ impl Database {
             }
             "integrity_check" => {
                 let snap = self.inner.wal.begin_read()?;
-                let _cat = Catalog::load(&snap)?;
-                let _ = crate::storage::freelist::collect_freelist_pages(&snap)?;
+                let problems = crate::integrity::run_integrity_check(&snap)?;
+                let rows = if problems.is_empty() {
+                    vec![vec![Value::Text("ok".into())]]
+                } else {
+                    problems.into_iter().map(|p| vec![Value::Text(p)]).collect()
+                };
                 Ok(QueryResult {
                     columns: vec!["integrity_check".into()],
-                    rows: vec![vec![Value::Text("ok".into())]],
+                    rows,
                 })
             }
             _ => Ok(QueryResult::empty()),
@@ -345,8 +422,11 @@ impl Database {
         let bound = bind_select(&catalog, sel)?;
         let plan = build_physical_plan(&catalog, &bound);
         let plan_text = explain_plan(&plan, 0);
-        let bytecode = compile_plan_to_bytecode(&plan);
-        let combined = format!("-- Physical Plan --\n{plan_text}\n-- VDBE Bytecode --\n{}", format_bytecode(&bytecode));
+        let compiled = compile_plan_to_bytecode(&plan, bound.tables.len());
+        let combined = format!(
+            "-- Physical Plan --\n{plan_text}\n-- VDBE Bytecode --\n{}",
+            format_bytecode(&compiled.ops)
+        );
         Ok(QueryResult {
             columns: vec!["plan".into()],
             rows: combined
@@ -361,19 +441,46 @@ impl Database {
         tx: &mut WriteTransaction,
         base_wal_frame: Option<FrameNo>,
     ) -> Result<()> {
+        if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+            return Err(Error::Transaction(
+                "database is in RecoveryRequired state after an aborted commit; reopen to recover"
+                    .into(),
+            ));
+        }
+
         let dirty = tx.finalize_dirty_pages()?;
         let mode = *self.inner.mode.lock();
 
         match mode {
             JournalMode::RollbackJournal => {
-                commit_with_rollback_journal(
+                let res = commit_with_rollback_journal(
                     self.inner.main_db.as_ref(),
                     self.inner.journal_storage.as_ref(),
                     tx.orig_db_pages(),
                     &tx.original_pages,
                     &dirty,
                     tx.header.db_size_pages,
-                )?;
+                );
+                if let Err(commit_err) = res {
+                    // P0-3 fix: rollback partial main_db writes immediately via Hot Journal,
+                    // invalidate clean cache, or lock connection in RecoveryRequired state!
+                    self.inner.main_cache.clear();
+                    match recover_hot_journal(
+                        self.inner.main_db.as_ref(),
+                        self.inner.journal_storage.as_ref(),
+                    ) {
+                        Ok(_) => {
+                            let len = self.inner.main_db.len().unwrap_or(PAGE_SIZE as u64);
+                            self.inner
+                                .wal
+                                .sync_main_db_pages((len / PAGE_SIZE as u64) as u32);
+                        }
+                        Err(_) => {
+                            *self.inner.db_state.lock() = DatabaseState::RecoveryRequired;
+                        }
+                    }
+                    return Err(commit_err);
+                }
                 for (&pid, buf) in &dirty {
                     if pid.get() <= tx.header.db_size_pages {
                         self.inner.main_cache.put_clean(pid, Arc::clone(buf));
@@ -432,6 +539,19 @@ fn exec_create_table(tx: &mut WriteTransaction, stmt: &CreateTableStmt) -> Resul
             return Ok(());
         }
         return Err(Error::Schema(format!("table {} already exists", stmt.name)));
+    }
+    // P0-7 fix: reject UNIQUE / non-rowid PRIMARY KEY (e.g. `INT PRIMARY KEY`) that require
+    // implicit `sqlite_autoindex_*` B-Trees so we NEVER produce corrupt SQLite files!
+    let pk_count = stmt.columns.iter().filter(|c| c.primary_key).count();
+    for col in &stmt.columns {
+        let is_rowid_alias =
+            col.primary_key && pk_count == 1 && col.declared_type.trim().eq_ignore_ascii_case("INTEGER");
+        if col.unique && !is_rowid_alias {
+            return Err(Error::UnsupportedFeature(format!(
+                "implicit autoindex for UNIQUE or non-rowid PRIMARY KEY on '{}.{}' is not supported (use INTEGER PRIMARY KEY or CREATE UNIQUE INDEX)",
+                stmt.name, col.name
+            )));
+        }
     }
     let root = init_empty_table_root(tx)?;
     let schema_rowid = max_table_rowid(tx, PageId::ROOT)?
@@ -508,14 +628,13 @@ fn exec_drop_table(tx: &mut WriteTransaction, name: &str, if_exists: bool) -> Re
         }
         return Err(Error::Schema(format!("no such table: {name}")));
     };
-    let idx_rowids: Vec<RowId> = tx
-        .catalog
-        .indexes_for_table(&table.name)
-        .map(|i| i.schema_rowid)
-        .collect();
-    for ir in idx_rowids {
-        table_btree_delete(tx, PageId::ROOT, ir)?;
+    // P0-5 fix: reclaim EVERY B-Tree & Overflow page of all secondary indexes and the table itself!
+    let indexes: Vec<_> = tx.catalog.indexes_for_table(&table.name).cloned().collect();
+    for ix in &indexes {
+        free_index_btree(tx, ix.root_page)?;
+        table_btree_delete(tx, PageId::ROOT, ix.schema_rowid)?;
     }
+    free_table_btree(tx, table.root_page)?;
     table_btree_delete(tx, PageId::ROOT, table.schema_rowid)?;
     tx.header_mut().schema_cookie = tx.header().schema_cookie.wrapping_add(1);
     tx.catalog = Catalog::load(tx)?;
@@ -679,18 +798,17 @@ fn exec_update(tx: &mut WriteTransaction, stmt: &UpdateStmt) -> Result<()> {
         updates.push((old_rid, old_vals, new_rid, new_vals));
     }
 
-    // Phase 2a: remove old rows & old index entries.
-    for (old_rid, old_vals, _, _) in &updates {
+    // Phase 2 (P1-3 fix): update row-by-row in scan order so PRIMARY KEY / UNIQUE collisions
+    // (such as `UPDATE t SET id = id + 1` on rows 1, 2) abort with UNIQUE constraint failed
+    // while StatementGuard rolls back the entire statement!
+    for (old_rid, old_vals, new_rid, new_vals) in &updates {
         for ix in &indexes {
             let orders: Vec<SortOrder> = ix.columns.iter().map(|c| c.order).collect();
             let old_key = extract_index_cols(&table, &ix.columns, *old_rid, old_vals);
             index_btree_delete(tx, ix.root_page, &old_key, *old_rid, &orders)?;
         }
         table_btree_delete(tx, table.root_page, *old_rid)?;
-    }
 
-    // Phase 2b: insert new rows & new index entries (StatementGuard rolls back on duplicate PK!).
-    for (_, _, new_rid, new_vals) in &updates {
         let encoded = encode_record(new_vals)?;
         table_btree_insert(tx, table.root_page, *new_rid, &encoded, false)?;
         for ix in &indexes {

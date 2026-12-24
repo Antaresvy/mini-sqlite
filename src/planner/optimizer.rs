@@ -35,12 +35,52 @@ fn lower_logical(catalog: &Catalog, plan: LogicalPlan) -> PhysicalPlan {
             left,
             right,
             on,
-        } => PhysicalPlan::NestedLoopJoin {
-            kind,
-            left: Box::new(lower_logical(catalog, *left)),
-            right: Box::new(lower_logical(catalog, *right)),
-            on,
-        },
+        } => {
+            let lowered_left = lower_logical(catalog, *left);
+            // Try upgrading to `IndexNestedLoopJoin` when `right` is a base table scan with an
+            // ASC index matching an equijoin predicate `left_expr = right.indexed_col`!
+            if let LogicalPlan::Scan {
+                scope_idx: r_scope,
+                table: r_table,
+                alias: r_alias,
+            } = *right
+            {
+                let r_name = r_table.name.clone();
+                for ix in catalog.indexes_for_table(&r_name) {
+                    if let Some(lead) = ix.columns.first()
+                        && lead.order == SortOrder::Asc
+                        && let Some(left_key_expr) =
+                            match_equijoin_right_col(&on, r_scope, lead.table_col_idx)
+                    {
+                        return PhysicalPlan::IndexNestedLoopJoin {
+                            kind,
+                            left: Box::new(lowered_left),
+                            right_scope: r_scope,
+                            right_table: r_table,
+                            right_index: ix.clone(),
+                            left_key_expr,
+                            on,
+                        };
+                    }
+                }
+                return PhysicalPlan::NestedLoopJoin {
+                    kind,
+                    left: Box::new(lowered_left),
+                    right: Box::new(PhysicalPlan::TableScan {
+                        scope_idx: r_scope,
+                        table: r_table,
+                        alias: r_alias,
+                    }),
+                    on,
+                };
+            }
+            PhysicalPlan::NestedLoopJoin {
+                kind,
+                left: Box::new(lowered_left),
+                right: Box::new(lower_logical(catalog, *right)),
+                on,
+            }
+        }
         LogicalPlan::Filter { input, predicate } => {
             if let LogicalPlan::Scan {
                 scope_idx,
@@ -179,6 +219,54 @@ fn rebuild_conjuncts(list: &[BoundExpr], skip_idx: usize) -> Option<BoundExpr> {
     }))
 }
 
+fn match_equijoin_right_col(
+    on: &BoundExpr,
+    right_scope: usize,
+    lead_col_idx: usize,
+) -> Option<BoundExpr> {
+    for cond in split_conjuncts(on) {
+        if let BoundExpr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = cond
+        {
+            match (left.as_ref(), right.as_ref()) {
+                (BoundExpr::Column(rc), other)
+                    if rc.scope_idx == right_scope
+                        && rc.col_idx == lead_col_idx
+                        && !expr_refs_scope(other, right_scope) =>
+                {
+                    return Some(other.clone());
+                }
+                (other, BoundExpr::Column(rc))
+                    if rc.scope_idx == right_scope
+                        && rc.col_idx == lead_col_idx
+                        && !expr_refs_scope(other, right_scope) =>
+                {
+                    return Some(other.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn expr_refs_scope(expr: &BoundExpr, scope_idx: usize) -> bool {
+    match expr {
+        BoundExpr::Column(c) => c.scope_idx == scope_idx,
+        BoundExpr::Unary { expr, .. } | BoundExpr::IsNull { expr, .. } => {
+            expr_refs_scope(expr, scope_idx)
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            expr_refs_scope(left, scope_idx) || expr_refs_scope(right, scope_idx)
+        }
+        BoundExpr::AggCall { arg: Some(a), .. } => expr_refs_scope(a, scope_idx),
+        _ => false,
+    }
+}
+
 fn match_rowid_eq(expr: &BoundExpr, scope_idx: usize) -> Option<Value> {
     let BoundExpr::Binary {
         left,
@@ -226,25 +314,26 @@ fn match_index_bound(
     if col.scope_idx != scope_idx || col.col_idx != lead_col_idx || lit.is_null() {
         return None;
     }
-    // Only use index range seek when the literal's storage class matches column expectations
-    // (or defer to residual filter for mixed numeric/text cases).
+    // Apply column type affinity to normalize the search literal BEFORE index lookup!
+    // Otherwise `WHERE v = '0'` on `v INTEGER` seeks Text("0") instead of Integer(0) and misses rows!
+    let normalized = crate::sql::affinity::apply_affinity(lit, col.affinity);
     match eff_op {
-        BinaryOp::Eq => Some(IndexRangeBound::Eq(lit.clone())),
+        BinaryOp::Eq => Some(IndexRangeBound::Eq(normalized)),
         BinaryOp::Ge => Some(IndexRangeBound::Range {
-            low: Some((lit.clone(), true)),
+            low: Some((normalized, true)),
             high: None,
         }),
         BinaryOp::Gt => Some(IndexRangeBound::Range {
-            low: Some((lit.clone(), false)),
+            low: Some((normalized, false)),
             high: None,
         }),
         BinaryOp::Le => Some(IndexRangeBound::Range {
             low: None,
-            high: Some((lit.clone(), true)),
+            high: Some((normalized, true)),
         }),
         BinaryOp::Lt => Some(IndexRangeBound::Range {
             low: None,
-            high: Some((lit.clone(), false)),
+            high: Some((normalized, false)),
         }),
         _ => None,
     }
@@ -301,6 +390,20 @@ pub fn explain_plan(plan: &PhysicalPlan, indent: usize) -> String {
             let _ = writeln!(&mut out, "{pad}NestedLoopJoin ({kind:?})");
             out.push_str(&explain_plan(left, indent + 1));
             out.push_str(&explain_plan(right, indent + 1));
+        }
+        PhysicalPlan::IndexNestedLoopJoin {
+            kind,
+            left,
+            right_table,
+            right_index,
+            ..
+        } => {
+            let _ = writeln!(
+                &mut out,
+                "{pad}IndexNestedLoopJoin ({kind:?}) right={} using index={}",
+                right_table.name, right_index.name
+            );
+            out.push_str(&explain_plan(left, indent + 1));
         }
         PhysicalPlan::SortGroupAggregate {
             input, group_by, ..

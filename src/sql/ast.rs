@@ -1,6 +1,7 @@
 use crate::catalog::SortOrder;
 use crate::types::Value;
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     CreateTable(CreateTableStmt),

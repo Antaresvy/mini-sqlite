@@ -22,6 +22,6 @@
 
 ## 3. 跨进程文件锁与附属日志保护
 
-- 打开 `<db>` 时对其加 OS 级非阻塞排他 `flock`（失败则返回 `Error::DatabaseLocked`）。
+- 打开 `<db>` 时对其加 OS 级非阻塞排他 `flock`（仅在多个 `mini-sqlite` 进程之间互斥；**注意**：`flock` 与官方 SQLite 使用的 POSIX 字节范围锁 `fcntl` 不等价，因此 Level 2 离线互操作明确要求由调用方/用户保证 `mini-sqlite` 与官方 `sqlite3` 进程不在同一时刻并发打开同一文件）。
 - 打开时检查 `<db>-wal`、`<db>-shm`、`<db>-journal` 是否存在：若存在则拒绝打开并返回 `Error::ExternalJournalPresent`，防止忽略官方 SQLite 尚未合并的日志数据。
-- `mini-sqlite` 进程内事务日志使用 `<db>-mini-journal` 与 `<db>-mini-wal`，并在正常关闭（或显式 `TRUNCATE` Checkpoint）时完成回写与清理。
+- `mini-sqlite` 进程内事务日志使用 `<db>-mini-journal` 与 `<db>-mini-wal`，并在正常关闭（或显式 `prepare_for_sqlite3()`）时完成 `TRUNCATE` Checkpoint 校验（若存在活跃读者阻断回写，返回 `Error::DatabaseLocked` 绝不误报交接成功）。

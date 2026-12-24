@@ -1,18 +1,21 @@
 use std::cmp::Ordering;
 
-use crate::catalog::SortOrder;
-use crate::error::Result;
-use crate::planner::physical::{IndexRangeBound, PhysicalPlan};
-use crate::sql::ast::JoinKind;
+use crate::error::{Error, Result};
+use crate::planner::physical::PhysicalPlan;
+use crate::sql::affinity::apply_affinity;
 use crate::sql::binder::BoundExpr;
 use crate::sql::collation::Collation;
 use crate::sql::comparison::compare_storage_values;
+use crate::storage::btree::cursor::TableBtreeCursor;
 use crate::storage::btree::index::IndexBtreeCursor;
-use crate::storage::btree::table::{scan_table_all, seek_table_rowid};
+use crate::storage::btree::table::seek_table_rowid;
 use crate::storage::pager::PageReader;
-use crate::types::{RowId, Value};
+use crate::types::{PageId, RowId, Value};
 use crate::vdbe::aggregate::Accumulator;
-use crate::vdbe::expr_eval::{ScopeRows, eval_expr, eval_predicate};
+use crate::vdbe::compiler::{CompiledProgram, compile_plan_to_bytecode};
+use crate::vdbe::expr_eval::{ScopeRows, eval_expr, to_truth};
+use crate::vdbe::opcode::Opcode;
+use crate::vdbe::registers::RegisterFile;
 use crate::vdbe::sorter::EphemeralSorter;
 
 /// Result table returned by executing a SQL `SELECT` (or `EXPLAIN` / `PRAGMA`).
@@ -30,7 +33,6 @@ impl QueryResult {
         }
     }
 
-    /// Format rows in `sqlite3 -list -nullvalue NULL` style (`col1|col2|...`).
     pub fn to_sqlite_list(&self) -> String {
         self.rows
             .iter()
@@ -45,327 +47,570 @@ impl QueryResult {
     }
 }
 
-/// Execute a `PhysicalPlan` against any `PageReader` (read-only `Pager`, MVCC snapshot, or active write tx).
+/// Incremental execution step returned by `Vm::step()`.
+#[derive(Debug, Clone)]
+pub enum StepResult {
+    Row(Vec<Value>),
+    Done,
+}
+
+enum VmCursor {
+    Closed,
+    Table {
+        root_page: PageId,
+        cursor: TableBtreeCursor,
+        current: Option<(RowId, Vec<Value>)>,
+        null_row: bool,
+    },
+    Index {
+        cursor: IndexBtreeCursor,
+        current: Option<(Vec<Value>, RowId)>,
+    },
+}
+
+#[derive(Default)]
+struct AggBuffer {
+    captured: Vec<ScopeRows>,
+    results: Vec<Vec<Value>>,
+    cursor: usize,
+}
+
+/// Real register-based VDBE Virtual Machine executing compiled `Vec<Opcode>` programs.
+pub struct Vm<'r, R: PageReader> {
+    program: CompiledProgram,
+    reader: &'r R,
+    pc: usize,
+    registers: RegisterFile,
+    cursors: Vec<VmCursor>,
+    sorters: Vec<Option<EphemeralSorter>>,
+    distinct_sets: Vec<Vec<Vec<Value>>>,
+    agg_buffers: Vec<AggBuffer>,
+    /// Execution trace of visited PCs (for bytecode trajectory verification & debugging).
+    pub trace_pcs: Vec<usize>,
+}
+
+impl<'r, R: PageReader> Vm<'r, R> {
+    pub fn new(program: CompiledProgram, reader: &'r R) -> Self {
+        let num_regs = program.num_registers;
+        Self {
+            program,
+            reader,
+            pc: 0,
+            registers: RegisterFile::new(num_regs),
+            cursors: Vec::new(),
+            sorters: Vec::new(),
+            distinct_sets: Vec::new(),
+            agg_buffers: Vec::new(),
+            trace_pcs: Vec::new(),
+        }
+    }
+
+    pub fn columns(&self) -> &[String] {
+        &self.program.columns
+    }
+
+    /// Execute bytecode instructions until the next `ResultRow` is produced or `Halt` is reached.
+    pub fn step(&mut self) -> Result<StepResult> {
+        loop {
+            if self.pc >= self.program.ops.len() {
+                return Ok(StepResult::Done);
+            }
+            self.trace_pcs.push(self.pc);
+            let op = self.program.ops[self.pc].clone();
+            self.pc += 1;
+
+            match op {
+                Opcode::Init { jump_to } => {
+                    self.pc = jump_to;
+                }
+                Opcode::Halt => {
+                    return Ok(StepResult::Done);
+                }
+                Opcode::Transaction { .. } => {}
+                Opcode::OpenReadTable { cursor, root_page } => {
+                    self.ensure_cursor_slot(cursor);
+                    self.cursors[cursor] = VmCursor::Table {
+                        root_page,
+                        cursor: TableBtreeCursor::new(root_page),
+                        current: None,
+                        null_row: false,
+                    };
+                }
+                Opcode::OpenReadIndex {
+                    cursor,
+                    root_page,
+                    orders,
+                } => {
+                    self.ensure_cursor_slot(cursor);
+                    self.cursors[cursor] = VmCursor::Index {
+                        cursor: IndexBtreeCursor::new(root_page, orders),
+                        current: None,
+                    };
+                }
+                Opcode::Close { cursor } => {
+                    if cursor < self.cursors.len() {
+                        self.cursors[cursor] = VmCursor::Closed;
+                    }
+                }
+                Opcode::Rewind {
+                    cursor,
+                    jump_if_empty,
+                } => {
+                    let VmCursor::Table {
+                        cursor: cur,
+                        current,
+                        null_row,
+                        ..
+                    } = &mut self.cursors[cursor]
+                    else {
+                        return Err(Error::Execution("Rewind on non-table cursor".into()));
+                    };
+                    *null_row = false;
+                    if cur.rewind(self.reader)? {
+                        *current = Some(cur.current_row(self.reader)?);
+                    } else {
+                        *current = None;
+                        self.pc = jump_if_empty;
+                    }
+                }
+                Opcode::Next { cursor, jump_to } => {
+                    let VmCursor::Table {
+                        cursor: cur,
+                        current,
+                        null_row,
+                        ..
+                    } = &mut self.cursors[cursor]
+                    else {
+                        return Err(Error::Execution("Next on non-table cursor".into()));
+                    };
+                    *null_row = false;
+                    if cur.advance(self.reader)? {
+                        *current = Some(cur.current_row(self.reader)?);
+                        self.pc = jump_to;
+                    } else {
+                        *current = None;
+                    }
+                }
+                Opcode::SeekRowid {
+                    cursor,
+                    rowid_reg,
+                    jump_if_missing,
+                } => {
+                    let key_val = self.registers.get(rowid_reg).clone();
+                    let VmCursor::Table {
+                        root_page,
+                        current,
+                        null_row,
+                        ..
+                    } = &mut self.cursors[cursor]
+                    else {
+                        return Err(Error::Execution("SeekRowid on non-table cursor".into()));
+                    };
+                    *null_row = false;
+                    if let Value::Integer(raw_id) = key_val {
+                        let rid = RowId(raw_id);
+                        if let Some(vals) = seek_table_rowid(self.reader, *root_page, rid)? {
+                            *current = Some((rid, vals));
+                        } else {
+                            *current = None;
+                            self.pc = jump_if_missing;
+                        }
+                    } else {
+                        *current = None;
+                        self.pc = jump_if_missing;
+                    }
+                }
+                Opcode::IdxRewind {
+                    cursor,
+                    jump_if_empty,
+                } => {
+                    let VmCursor::Index {
+                        cursor: cur,
+                        current,
+                    } = &mut self.cursors[cursor]
+                    else {
+                        return Err(Error::Execution("IdxRewind on non-index cursor".into()));
+                    };
+                    if cur.rewind(self.reader)? {
+                        *current = Some(cur.current_entry(self.reader)?);
+                    } else {
+                        *current = None;
+                        self.pc = jump_if_empty;
+                    }
+                }
+                Opcode::IdxSeek {
+                    cursor,
+                    key_reg,
+                    inclusive,
+                    jump_if_missing,
+                } => {
+                    let key = self.registers.get(key_reg).clone();
+                    if key.is_null() {
+                        self.pc = jump_if_missing;
+                        continue;
+                    }
+                    let VmCursor::Index {
+                        cursor: cur,
+                        current,
+                    } = &mut self.cursors[cursor]
+                    else {
+                        return Err(Error::Execution("IdxSeek on non-index cursor".into()));
+                    };
+                    if cur.seek_prefix(self.reader, std::slice::from_ref(&key), inclusive)? {
+                        *current = Some(cur.current_entry(self.reader)?);
+                    } else {
+                        *current = None;
+                        self.pc = jump_if_missing;
+                    }
+                }
+                Opcode::IdxNext { cursor, jump_to } => {
+                    let VmCursor::Index {
+                        cursor: cur,
+                        current,
+                    } = &mut self.cursors[cursor]
+                    else {
+                        return Err(Error::Execution("IdxNext on non-index cursor".into()));
+                    };
+                    if cur.advance(self.reader)? {
+                        *current = Some(cur.current_entry(self.reader)?);
+                        self.pc = jump_to;
+                    } else {
+                        *current = None;
+                    }
+                }
+                Opcode::IdxKeyCol {
+                    cursor,
+                    col_idx,
+                    dest_reg,
+                } => {
+                    let VmCursor::Index {
+                        current: Some((cols, _)),
+                        ..
+                    } = &self.cursors[cursor]
+                    else {
+                        self.registers.set(dest_reg, Value::Null);
+                        continue;
+                    };
+                    let v = cols.get(col_idx).cloned().unwrap_or(Value::Null);
+                    self.registers.set(dest_reg, v);
+                }
+                Opcode::IdxRowid { cursor, dest_reg } => {
+                    let VmCursor::Index {
+                        current: Some((_, rid)),
+                        ..
+                    } = &self.cursors[cursor]
+                    else {
+                        self.registers.set(dest_reg, Value::Null);
+                        continue;
+                    };
+                    self.registers.set(dest_reg, Value::Integer(rid.get()));
+                }
+                Opcode::NullRow { cursor } => {
+                    if let VmCursor::Table {
+                        current, null_row, ..
+                    } = &mut self.cursors[cursor]
+                    {
+                        *current = None;
+                        *null_row = true;
+                    }
+                }
+                Opcode::LoadConst { dest_reg, value } => {
+                    self.registers.set(dest_reg, value);
+                }
+                Opcode::Copy { src_reg, dest_reg } => {
+                    let v = self.registers.get(src_reg).clone();
+                    self.registers.set(dest_reg, v);
+                }
+                Opcode::ApplyAffinity { reg, affinity } => {
+                    let v = self.registers.get(reg).clone();
+                    self.registers.set(reg, apply_affinity(&v, affinity));
+                }
+                Opcode::EvalExpr {
+                    expr,
+                    scope_cursors,
+                    dest_reg,
+                } => {
+                    let sr = self.snapshot_scope_rows(&scope_cursors);
+                    let v = eval_expr(&expr, &sr)?;
+                    self.registers.set(dest_reg, v);
+                }
+                Opcode::IfZero { reg, target } => {
+                    if !to_truth(self.registers.get(reg)).is_true() {
+                        self.pc = target;
+                    }
+                }
+                Opcode::IfNotZero { reg, target } => {
+                    if to_truth(self.registers.get(reg)).is_true() {
+                        self.pc = target;
+                    }
+                }
+                Opcode::IfKeyPastUpper {
+                    reg,
+                    upper,
+                    inclusive,
+                    target,
+                } => {
+                    let ord =
+                        compare_storage_values(self.registers.get(reg), &upper, Collation::Binary);
+                    let past = if inclusive {
+                        ord == Ordering::Greater
+                    } else {
+                        ord != Ordering::Less
+                    };
+                    if past {
+                        self.pc = target;
+                    }
+                }
+                Opcode::IfKeyNotEq {
+                    reg,
+                    key_reg,
+                    target,
+                } => {
+                    let ord = compare_storage_values(
+                        self.registers.get(reg),
+                        self.registers.get(key_reg),
+                        Collation::Binary,
+                    );
+                    if ord != Ordering::Equal {
+                        self.pc = target;
+                    }
+                }
+                Opcode::Goto { target } => {
+                    self.pc = target;
+                }
+                Opcode::SorterOpen { sorter, orders } => {
+                    if sorter >= self.sorters.len() {
+                        self.sorters.resize_with(sorter + 1, || None);
+                    }
+                    self.sorters[sorter] = Some(EphemeralSorter::new(orders));
+                }
+                Opcode::SorterInsert {
+                    sorter,
+                    key_start,
+                    key_count,
+                    val_start,
+                    val_count,
+                } => {
+                    let keys = self.registers.slice(key_start, key_count);
+                    let vals = self.registers.slice(val_start, val_count);
+                    if let Some(s) = &mut self.sorters[sorter] {
+                        s.insert(keys, vals);
+                    }
+                }
+                Opcode::SorterSort {
+                    sorter,
+                    jump_if_empty,
+                } => {
+                    let Some(s) = &mut self.sorters[sorter] else {
+                        self.pc = jump_if_empty;
+                        continue;
+                    };
+                    s.sort();
+                    if s.next_row().is_none() {
+                        self.pc = jump_if_empty;
+                    } else {
+                        // Reset cursor back to 0 by re-sorting? Better: keep peekable via index.
+                        s.sort();
+                    }
+                }
+                Opcode::SorterData {
+                    sorter,
+                    val_start,
+                    val_count,
+                } => {
+                    if let Some(s) = &mut self.sorters[sorter]
+                        && let Some((_, vals)) = s.next_row()
+                    {
+                        for i in 0..val_count {
+                            self.registers
+                                .set(val_start + i, vals.get(i).cloned().unwrap_or(Value::Null));
+                        }
+                    }
+                }
+                Opcode::SorterNext { sorter, jump_to } => {
+                    // Check if more rows remain by peeking via `has_next`!
+                    if let Some(s) = &self.sorters[sorter]
+                        && s.has_more()
+                    {
+                        self.pc = jump_to;
+                    }
+                }
+                Opcode::DistinctOpen { set_id } => {
+                    if set_id >= self.distinct_sets.len() {
+                        self.distinct_sets.resize_with(set_id + 1, Vec::new);
+                    }
+                    self.distinct_sets[set_id].clear();
+                }
+                Opcode::DistinctSkipIfSeen {
+                    set_id,
+                    start_reg,
+                    count,
+                    jump_if_dup,
+                } => {
+                    let row = self.registers.slice(start_reg, count);
+                    let seen = &mut self.distinct_sets[set_id];
+                    if seen.iter().any(|r| cmp_row_slices(r, &row) == Ordering::Equal) {
+                        self.pc = jump_if_dup;
+                    } else {
+                        seen.push(row);
+                    }
+                }
+                Opcode::LimitCheck {
+                    counter_reg,
+                    offset,
+                    limit,
+                    jump_skip,
+                    jump_halt,
+                } => {
+                    let cur = match self.registers.get(counter_reg) {
+                        Value::Integer(n) => *n,
+                        _ => 0,
+                    };
+                    self.registers.set(counter_reg, Value::Integer(cur + 1));
+                    if cur < offset {
+                        self.pc = jump_skip;
+                    } else if let Some(lim) = limit
+                        && (cur - offset) >= lim
+                    {
+                        self.pc = jump_halt;
+                    }
+                }
+                Opcode::AggBufOpen { buf_id } => {
+                    if buf_id >= self.agg_buffers.len() {
+                        self.agg_buffers.resize_with(buf_id + 1, AggBuffer::default);
+                    }
+                    self.agg_buffers[buf_id] = AggBuffer::default();
+                }
+                Opcode::AggBufPush {
+                    buf_id,
+                    scope_cursors,
+                } => {
+                    let sr = self.snapshot_scope_rows(&scope_cursors);
+                    self.agg_buffers[buf_id].captured.push(sr);
+                }
+                Opcode::AggBufEval {
+                    buf_id,
+                    group_by,
+                    having,
+                    projection,
+                    order_by,
+                    orders,
+                } => {
+                    let buf = &mut self.agg_buffers[buf_id];
+                    let grouped = eval_sort_group_aggregate_with_order(
+                        &buf.captured,
+                        &group_by,
+                        having.as_ref(),
+                        &projection,
+                        &order_by,
+                    )?;
+                    if !order_by.is_empty() {
+                        let mut sorter = EphemeralSorter::new(orders);
+                        for (keys, row) in grouped {
+                            sorter.insert(keys, row);
+                        }
+                        sorter.sort();
+                        let mut sorted_rows = Vec::new();
+                        while let Some((_, r)) = sorter.next_row() {
+                            sorted_rows.push(r.to_vec());
+                        }
+                        buf.results = sorted_rows;
+                    } else {
+                        buf.results = grouped.into_iter().map(|(_, r)| r).collect();
+                    }
+                    buf.cursor = 0;
+                }
+                Opcode::AggBufNext {
+                    buf_id,
+                    out_start,
+                    count,
+                    jump_if_done,
+                } => {
+                    let buf = &mut self.agg_buffers[buf_id];
+                    if buf.cursor >= buf.results.len() {
+                        self.pc = jump_if_done;
+                    } else {
+                        let row = &buf.results[buf.cursor];
+                        buf.cursor += 1;
+                        for i in 0..count {
+                            self.registers
+                                .set(out_start + i, row.get(i).cloned().unwrap_or(Value::Null));
+                        }
+                    }
+                }
+                Opcode::ResultRow { start_reg, count } => {
+                    return Ok(StepResult::Row(self.registers.slice(start_reg, count)));
+                }
+            }
+        }
+    }
+
+    /// Run the VDBE program to completion, collecting all yielded rows.
+    pub fn run(&mut self) -> Result<QueryResult> {
+        let mut rows = Vec::new();
+        while let StepResult::Row(row) = self.step()? {
+            rows.push(row);
+        }
+        Ok(QueryResult {
+            columns: self.program.columns.clone(),
+            rows,
+        })
+    }
+
+    fn ensure_cursor_slot(&mut self, cursor: usize) {
+        if cursor >= self.cursors.len() {
+            self.cursors.resize_with(cursor + 1, || VmCursor::Closed);
+        }
+    }
+
+    fn snapshot_scope_rows(&self, scope_cursors: &[Option<usize>]) -> ScopeRows {
+        scope_cursors
+            .iter()
+            .map(|opt_cur| {
+                let cidx = (*opt_cur)?;
+                match self.cursors.get(cidx)? {
+                    VmCursor::Table {
+                        current: Some(pair),
+                        null_row: false,
+                        ..
+                    } => Some(pair.clone()),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Compile `PhysicalPlan` into VDBE bytecode AND execute it through `Vm::run()`.
 pub fn execute_physical_plan(
     reader: &impl PageReader,
     plan: &PhysicalPlan,
     scope_count: usize,
 ) -> Result<QueryResult> {
-    let mut columns = Vec::new();
-    let rows = eval_plan_node(reader, plan, scope_count, &mut columns)?;
-    Ok(QueryResult { columns, rows })
+    let program = compile_plan_to_bytecode(plan, scope_count);
+    let mut vm = Vm::new(program, reader);
+    vm.run()
 }
 
-fn eval_plan_node(
-    reader: &impl PageReader,
-    plan: &PhysicalPlan,
-    scope_count: usize,
-    out_cols: &mut Vec<String>,
-) -> Result<Vec<Vec<Value>>> {
-    match plan {
-        PhysicalPlan::Project { input, projection } => {
-            *out_cols = projection.iter().map(|(n, _)| n.clone()).collect();
-            let scope_rows = eval_scopes(reader, input, scope_count)?;
-            let mut result = Vec::with_capacity(scope_rows.len());
-            for sr in &scope_rows {
-                let mut row = Vec::with_capacity(projection.len());
-                for (_, expr) in projection {
-                    row.push(eval_expr(expr, sr)?);
-                }
-                result.push(row);
-            }
-            Ok(result)
-        }
-        PhysicalPlan::SortGroupAggregate {
-            input,
-            group_by,
-            having,
-            projection,
-        } => {
-            *out_cols = projection.iter().map(|(n, _)| n.clone()).collect();
-            let scope_rows = eval_scopes(reader, input, scope_count)?;
-            eval_sort_group_aggregate(&scope_rows, group_by, having.as_ref(), projection)
-        }
-        PhysicalPlan::Distinct { input } => {
-            let mut rows = eval_plan_node(reader, input, scope_count, out_cols)?;
-            rows.sort_by(|a, b| cmp_row_slices(a, b));
-            rows.dedup_by(|a, b| cmp_row_slices(a, b) == Ordering::Equal);
-            Ok(rows)
-        }
-        PhysicalPlan::Sort { input, order_by } => {
-            // Compute sort keys alongside projected rows using the underlying scope stream.
-            let orders: Vec<SortOrder> = order_by.iter().map(|(_, o)| *o).collect();
-            let mut sorter = EphemeralSorter::new(orders);
-
-            // Handle sorting directly over Project (keeps access to non-projected ORDER BY columns!).
-            if let PhysicalPlan::Project {
-                input: src,
-                projection,
-            } = input.as_ref()
-            {
-                *out_cols = projection.iter().map(|(n, _)| n.clone()).collect();
-                let scope_rows = eval_scopes(reader, src, scope_count)?;
-                for sr in &scope_rows {
-                    let mut proj = Vec::with_capacity(projection.len());
-                    for (_, expr) in projection {
-                        proj.push(eval_expr(expr, sr)?);
-                    }
-                    let mut keys = Vec::with_capacity(order_by.len());
-                    for (expr, _) in order_by {
-                        keys.push(eval_expr(expr, sr)?);
-                    }
-                    sorter.insert(keys, proj);
-                }
-                sorter.sort();
-                let mut out = Vec::new();
-                while let Some((_, row)) = sorter.next() {
-                    out.push(row.to_vec());
-                }
-                return Ok(out);
-            }
-
-            // Fallback (e.g., Sort over SortGroupAggregate or Distinct): match by column name or index.
-            let rows = eval_plan_node(reader, input, scope_count, out_cols)?;
-            for row in rows {
-                let mut keys = Vec::with_capacity(order_by.len());
-                for (expr, _) in order_by {
-                    let val = match expr {
-                        BoundExpr::Column(c) => {
-                            if let Some(pos) = out_cols
-                                .iter()
-                                .position(|n| n.eq_ignore_ascii_case(&c.display_name))
-                            {
-                                row.get(pos).cloned().unwrap_or(Value::Null)
-                            } else {
-                                row.get(c.col_idx).cloned().unwrap_or(Value::Null)
-                            }
-                        }
-                        BoundExpr::Literal(v) => v.clone(),
-                        _ => Value::Null,
-                    };
-                    keys.push(val);
-                }
-                sorter.insert(keys, row);
-            }
-            sorter.sort();
-            let mut out = Vec::new();
-            while let Some((_, row)) = sorter.next() {
-                out.push(row.to_vec());
-            }
-            Ok(out)
-        }
-        PhysicalPlan::Limit {
-            input,
-            limit,
-            offset,
-        } => {
-            let mut rows = eval_plan_node(reader, input, scope_count, out_cols)?;
-            let skip = offset.unwrap_or(0).max(0) as usize;
-            if skip >= rows.len() {
-                rows.clear();
-            } else if skip > 0 {
-                rows.drain(0..skip);
-            }
-            if let Some(lim) = limit {
-                if *lim <= 0 {
-                    rows.clear();
-                } else {
-                    rows.truncate(*lim as usize);
-                }
-            }
-            Ok(rows)
-        }
-        _ => {
-            let scope_rows = eval_scopes(reader, plan, scope_count)?;
-            Ok(scope_rows
-                .into_iter()
-                .map(|sr| {
-                    sr.into_iter()
-                        .flatten()
-                        .flat_map(|(_, vals)| vals)
-                        .collect()
-                })
-                .collect())
-        }
-    }
-}
-
-fn eval_scopes(
-    reader: &impl PageReader,
-    plan: &PhysicalPlan,
-    scope_count: usize,
-) -> Result<Vec<ScopeRows>> {
-    match plan {
-        PhysicalPlan::EmptyRow => Ok(vec![vec![None; scope_count]]),
-
-        PhysicalPlan::TableScan {
-            scope_idx, table, ..
-        } => {
-            let rows = scan_table_all(reader, table.root_page)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for (rid, vals) in rows {
-                let mut sr = vec![None; scope_count];
-                sr[*scope_idx] = Some((rid, vals));
-                out.push(sr);
-            }
-            Ok(out)
-        }
-
-        PhysicalPlan::RowidSeek {
-            scope_idx,
-            table,
-            target_rowid,
-            ..
-        } => {
-            let Value::Integer(rid_raw) = target_rowid else {
-                return Ok(Vec::new());
-            };
-            let rid = RowId(*rid_raw);
-            if let Some(vals) = seek_table_rowid(reader, table.root_page, rid)? {
-                let mut sr = vec![None; scope_count];
-                sr[*scope_idx] = Some((rid, vals));
-                Ok(vec![sr])
-            } else {
-                Ok(Vec::new())
-            }
-        }
-
-        PhysicalPlan::IndexScan {
-            scope_idx,
-            table,
-            index,
-            bound,
-            ..
-        } => {
-            let orders: Vec<SortOrder> = index.columns.iter().map(|c| c.order).collect();
-            let mut cursor = IndexBtreeCursor::new(index.root_page, orders);
-
-            let (start_key, inclusive) = match bound {
-                IndexRangeBound::Eq(v) => (Some(v.clone()), true),
-                IndexRangeBound::Range {
-                    low: Some((v, inc)),
-                    ..
-                } => (Some(v.clone()), *inc),
-                IndexRangeBound::Range { low: None, .. } => (None, true),
-            };
-
-            let has_first = match start_key {
-                Some(ref v) => cursor.seek_prefix(reader, std::slice::from_ref(v), inclusive)?,
-                None => cursor.rewind(reader)?,
-            };
-
-            let mut out = Vec::new();
-            if has_first {
-                loop {
-                    let (idx_cols, rid) = cursor.current_entry(reader)?;
-                    let lead_val = &idx_cols[0];
-                    // Stop early once we pass the upper bound of the index range!
-                    match bound {
-                        IndexRangeBound::Eq(target) => {
-                            if compare_storage_values(lead_val, target, Collation::Binary)
-                                == Ordering::Greater
-                            {
-                                break;
-                            }
-                        }
-                        IndexRangeBound::Range {
-                            high: Some((hi, inc)),
-                            ..
-                        } => {
-                            let ord = compare_storage_values(lead_val, hi, Collation::Binary);
-                            let past = if *inc {
-                                ord == Ordering::Greater
-                            } else {
-                                ord != Ordering::Less
-                            };
-                            if past {
-                                break;
-                            }
-                        }
-                        IndexRangeBound::Range { high: None, .. } => {}
-                    }
-
-                    // Table lookup ("回表") by `rowid` from Index B-Tree!
-                    if let Some(vals) = seek_table_rowid(reader, table.root_page, rid)? {
-                        let mut sr = vec![None; scope_count];
-                        sr[*scope_idx] = Some((rid, vals));
-                        out.push(sr);
-                    }
-                    if !cursor.advance(reader)? {
-                        break;
-                    }
-                }
-            }
-            Ok(out)
-        }
-
-        PhysicalPlan::Filter { input, predicate } => {
-            let rows = eval_scopes(reader, input, scope_count)?;
-            let mut kept = Vec::new();
-            for sr in rows {
-                if eval_predicate(predicate, &sr)? {
-                    kept.push(sr);
-                }
-            }
-            Ok(kept)
-        }
-
-        PhysicalPlan::NestedLoopJoin {
-            kind,
-            left,
-            right,
-            on,
-        } => {
-            let left_rows = eval_scopes(reader, left, scope_count)?;
-            let right_rows = eval_scopes(reader, right, scope_count)?;
-            let mut out = Vec::new();
-
-            for lr in &left_rows {
-                let mut matched = false;
-                for rr in &right_rows {
-                    let mut combined = lr.clone();
-                    for (i, slot) in rr.iter().enumerate() {
-                        if slot.is_some() {
-                            combined[i] = slot.clone();
-                        }
-                    }
-                    if eval_predicate(on, &combined)? {
-                        matched = true;
-                        out.push(combined);
-                    }
-                }
-                if !matched && *kind == JoinKind::Left {
-                    // Emit NULL-padded right-hand row; outer `WHERE` filters strictly ABOVE this node!
-                    out.push(lr.clone());
-                }
-            }
-            Ok(out)
-        }
-
-        _ => Ok(Vec::new()),
-    }
-}
-
-/// Sort-Based Grouping + Streaming Aggregation (`GROUP BY`, `HAVING`, `COUNT/SUM/AVG/MIN/MAX`).
-///
-/// Always sorts by group keys first so unsorted inputs like `[A, B, A, C, B, A]`
-/// coalesce cleanly into exactly 3 groups (`A`, `B`, `C`) rather than fragmenting!
-fn eval_sort_group_aggregate(
+fn eval_sort_group_aggregate_with_order(
     scope_rows: &[ScopeRows],
     group_by: &[BoundExpr],
     having: Option<&BoundExpr>,
-    projection: &[(String, BoundExpr)],
-) -> Result<Vec<Vec<Value>>> {
+    projection: &[BoundExpr],
+    order_exprs: &[BoundExpr],
+) -> Result<Vec<(Vec<Value>, Vec<Value>)>> {
     if group_by.is_empty() {
-        // Scalar aggregate: even on an empty table, emits 1 row (e.g., COUNT(*) = 0, SUM = NULL).
-        return Ok(vec![eval_one_group(scope_rows, projection)?]);
+        let proj = eval_one_group(scope_rows, projection)?;
+        let mut keys = Vec::with_capacity(order_exprs.len());
+        for oe in order_exprs {
+            keys.push(eval_expr_in_group(oe, scope_rows)?);
+        }
+        return Ok(vec![(keys, proj)]);
     }
     if scope_rows.is_empty() {
-        // Grouped aggregate on empty input emits 0 rows.
         return Ok(Vec::new());
     }
 
-    // Sort indices by `(group_key_0, ..., group_key_{k-1})` using SQLite total storage ordering.
     let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(scope_rows.len());
     for (idx, sr) in scope_rows.iter().enumerate() {
         let mut gkey = Vec::with_capacity(group_by.len());
@@ -391,24 +636,26 @@ fn eval_sort_group_aggregate(
 
         if let Some(h_expr) = having {
             let h_val = eval_expr_in_group(h_expr, &group_slice)?;
-            if !crate::vdbe::expr_eval::to_truth(&h_val).is_true() {
+            if !to_truth(&h_val).is_true() {
                 start = end;
                 continue;
             }
         }
-        out.push(eval_one_group(&group_slice, projection)?);
+        let proj = eval_one_group(&group_slice, projection)?;
+        let mut keys = Vec::with_capacity(order_exprs.len());
+        for oe in order_exprs {
+            keys.push(eval_expr_in_group(oe, &group_slice)?);
+        }
+        out.push((keys, proj));
         start = end;
     }
 
     Ok(out)
 }
 
-fn eval_one_group(
-    group_rows: &[ScopeRows],
-    projection: &[(String, BoundExpr)],
-) -> Result<Vec<Value>> {
+fn eval_one_group(group_rows: &[ScopeRows], projection: &[BoundExpr]) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(projection.len());
-    for (_, expr) in projection {
+    for expr in projection {
         out.push(eval_expr_in_group(expr, group_rows)?);
     }
     Ok(out)

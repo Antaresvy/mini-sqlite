@@ -61,9 +61,8 @@ impl WalEngine {
                 for fno in 1..=max_frames {
                     let off = frame_offset(fno);
                     let mut fbuf = vec![0u8; WAL_FRAME_SIZE];
-                    if wal_storage.read_at(off, &mut fbuf).is_err() {
-                        break;
-                    }
+                    // P0-2 fix: propagate transient read_at I/O errors instead of breaking & truncating WAL!
+                    wal_storage.read_at(off, &mut fbuf)?;
                     let fhdr_arr: [u8; WAL_FRAME_HEADER_SIZE] =
                         fbuf[..WAL_FRAME_HEADER_SIZE].try_into().unwrap();
                     let Ok(fhdr) = WalFrameHeader::decode(&fhdr_arr) else {

@@ -14,7 +14,7 @@ pub enum SchemaObjectKind {
 }
 
 impl SchemaObjectKind {
-    pub fn from_str(s: &str) -> Result<Self> {
+    pub fn from_kind_str(s: &str) -> Result<Self> {
         match s {
             "table" => Ok(Self::Table),
             "index" => Ok(Self::Index),
@@ -89,7 +89,7 @@ impl Catalog {
                 _ => return Err(Error::Corrupt("sqlite_schema.sql must be TEXT or NULL".into())),
             };
 
-            let kind = SchemaObjectKind::from_str(kind_str)?;
+            let kind = SchemaObjectKind::from_kind_str(kind_str)?;
             raw_entries.push(SchemaRawEntry {
                 schema_rowid,
                 kind,
@@ -236,6 +236,11 @@ pub fn parse_create_table_ddl(
             "WITHOUT ROWID table '{expected_name}' is not supported"
         )));
     }
+    if trailer.contains("STRICT") {
+        return Err(Error::UnsupportedFeature(format!(
+            "STRICT table '{expected_name}' is not supported"
+        )));
+    }
 
     let body = &sql[open_paren + 1..close_paren];
     let items = split_top_level_commas(body);
@@ -299,6 +304,21 @@ pub fn parse_create_table_ddl(
         if upper_tokens.iter().any(|t| t == "REFERENCES") {
             return Err(Error::UnsupportedFeature(format!(
                 "FOREIGN KEY REFERENCES on '{expected_name}.{col_name}' is not supported"
+            )));
+        }
+        if upper_tokens.iter().any(|t| t == "CHECK") {
+            return Err(Error::UnsupportedFeature(format!(
+                "column CHECK constraint on '{expected_name}.{col_name}' is not supported"
+            )));
+        }
+        if upper_tokens.iter().any(|t| t == "DEFAULT") {
+            return Err(Error::UnsupportedFeature(format!(
+                "column DEFAULT value on '{expected_name}.{col_name}' is not supported"
+            )));
+        }
+        if upper_tokens.iter().any(|t| t == "GENERATED" || t == "AS") {
+            return Err(Error::UnsupportedFeature(format!(
+                "generated column '{expected_name}.{col_name}' is not supported"
             )));
         }
         if upper_tokens.iter().any(|t| t == "COLLATE") {
@@ -374,9 +394,9 @@ pub fn parse_create_table_ddl(
             }
         }
     } else if table_pk_cols.len() > 1 {
-        for c in &mut columns {
-            c.is_rowid_alias = false;
-        }
+        return Err(Error::UnsupportedFeature(format!(
+            "composite PRIMARY KEY on table '{expected_name}' is not supported"
+        )));
     }
 
     let pk_count = columns.iter().filter(|c| c.primary_key).count();
@@ -523,7 +543,7 @@ fn tokenize_ddl_item(s: &str) -> Vec<String> {
             let end_q = if ch == '[' { ']' } else { ch };
             let mut tok = String::new();
             tok.push(chars.next().unwrap());
-            while let Some(c) = chars.next() {
+            for c in chars.by_ref() {
                 tok.push(c);
                 if c == end_q {
                     break;

@@ -41,16 +41,34 @@ fn rollback_journal_recovers_from_hot_journal_and_double_crash() {
         db.execute("INSERT INTO acct VALUES(1, 100), (2, 200);")
             .unwrap();
 
-        // Inject failure on main_db write #1 AFTER hot journal has been synced!
+        // Inject failure on main_db write #1 AND on journal sync so inline rollback cannot clear
+        // the Hot Journal before simulated abrupt power loss!
         main_db.set_fail_on_write(Some(1));
+        journal.set_fail_on_sync(Some(3)); // fails step 7 journal invalidation if reached
         let err = db.execute("UPDATE acct SET bal = 999 WHERE id = 1;");
         assert!(err.is_err(), "injected write failure should abort commit");
-        // Simulate abrupt power loss discarding any unsynced OS cache writes.
+        // Simulate abrupt power loss discarding unsynced writes while leaving Hot Journal intact!
         main_db.simulate_power_loss();
         journal.simulate_power_loss();
+        assert!(journal.len().unwrap() > 0, "Hot Journal must still be on disk for crash recovery");
     }
 
-    // Reopen triggers Hot-Journal recovery -> MUST restore exact pre-tx balances (100, 200)!
+    // Reopen #1: inject failure DURING Hot-Journal recovery itself (genuine Double Crash!).
+    main_db.set_fail_on_write(Some(1));
+    assert!(
+        Database::open_with_storages(
+            main_db.clone(),
+            journal.clone(),
+            wal.clone(),
+            JournalMode::RollbackJournal,
+        )
+        .is_err()
+    );
+    main_db.simulate_power_loss();
+    journal.simulate_power_loss();
+    assert!(journal.len().unwrap() > 0, "Hot Journal must survive crashed recovery for idempotent retry");
+
+    // Reopen #2: idempotent Hot-Journal recovery completes cleanly -> MUST restore (100, 200)!
     let recovered = Database::open_with_storages(
         main_db.clone(),
         journal.clone(),

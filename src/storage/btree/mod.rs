@@ -12,11 +12,13 @@ pub enum BtreeKind {
 }
 
 pub use balance::{
-    TableSplitResult, init_empty_table_root, table_btree_delete, table_btree_insert,
+    TableSplitResult, free_table_btree, init_empty_table_root, table_btree_delete,
+    table_btree_insert,
 };
 pub use index::{
     IndexBtreeCursor, count_index_cells_by_level, decode_index_key, encode_index_key,
-    index_btree_delete, index_btree_insert, init_empty_index_root, scan_index_all,
+    free_index_btree, index_btree_delete, index_btree_insert, init_empty_index_root,
+    scan_index_all,
 };
 
 pub use cell::{

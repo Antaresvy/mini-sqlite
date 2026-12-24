@@ -266,7 +266,7 @@ impl IndexBtreeCursor {
                 self.stack.pop();
             }
             self.exhausted = true;
-            return Ok(false);
+            Ok(false)
         } else {
             // Currently yielded `interior.cell[slot_idx]`: now descend into its RIGHT neighbor child!
             let frame = self.stack.pop().unwrap();
@@ -907,6 +907,57 @@ fn pop_rightmost_entry(
 
 fn has_no_nulls(vals: &[Value]) -> bool {
     !vals.iter().any(Value::is_null)
+}
+
+/// Recursively free EVERY page and overflow chain belonging to an Index B-Tree (`DROP TABLE`/`DROP INDEX`).
+pub fn free_index_btree(tx: &mut impl PageWriter, root_page: PageId) -> Result<()> {
+    free_index_btree_recursive(tx, root_page, 0)
+}
+
+fn free_index_btree_recursive(
+    tx: &mut impl PageWriter,
+    page_id: PageId,
+    depth: usize,
+) -> Result<()> {
+    if depth >= MAX_BTREE_DEPTH {
+        return Err(Error::Corrupt("Index B-Tree cycle during DROP".into()));
+    }
+    let buf = tx.read_page(page_id)?;
+    let view = parse_index_page(page_id, &buf)?;
+    match view.page_type() {
+        BtreePageType::IndexLeaf => {
+            let mut ovfs = Vec::new();
+            for i in 0..view.cell_count() {
+                let c = IndexLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                if c.first_overflow.is_some() {
+                    ovfs.push(c.first_overflow);
+                }
+            }
+            for ovf in ovfs {
+                free_overflow_chain(tx, ovf)?;
+            }
+        }
+        BtreePageType::IndexInterior => {
+            let mut children = Vec::with_capacity(view.cell_count() as usize + 1);
+            let mut ovfs = Vec::new();
+            for i in 0..view.cell_count() {
+                let c = IndexInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                if c.first_overflow.is_some() {
+                    ovfs.push(c.first_overflow);
+                }
+                children.push(c.left_child);
+            }
+            children.push(view.right_most_child().unwrap());
+            for ovf in ovfs {
+                free_overflow_chain(tx, ovf)?;
+            }
+            for ch in children {
+                free_index_btree_recursive(tx, ch, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    free_page(tx, page_id)
 }
 
 #[allow(dead_code)]

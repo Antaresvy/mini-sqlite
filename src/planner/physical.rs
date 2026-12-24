@@ -12,7 +12,7 @@ pub enum IndexRangeBound {
     },
 }
 
-/// Concrete physical execution operator tree compiled into VDBE bytecode.
+/// Concrete physical execution operator tree compiled directly into executable VDBE bytecode.
 #[derive(Debug, Clone)]
 pub enum PhysicalPlan {
     EmptyRow,
@@ -42,6 +42,17 @@ pub enum PhysicalPlan {
         kind: JoinKind,
         left: Box<PhysicalPlan>,
         right: Box<PhysicalPlan>,
+        on: BoundExpr,
+    },
+    /// Parameterized Index Nested Loop Join: for each outer row from `left`, evaluates
+    /// `left_key_expr`, applies right index column affinity, and seeks `right_index` in O(log M)!
+    IndexNestedLoopJoin {
+        kind: JoinKind,
+        left: Box<PhysicalPlan>,
+        right_scope: usize,
+        right_table: TableMeta,
+        right_index: IndexMeta,
+        left_key_expr: BoundExpr,
         on: BoundExpr,
     },
     SortGroupAggregate {
