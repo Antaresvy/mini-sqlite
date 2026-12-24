@@ -730,18 +730,31 @@ impl<'a> Parser<'a> {
             }
             Token::Minus => {
                 self.bump();
-                // SQLite recognizes the exact decimal spelling of i64::MIN.
+                // SQLite recognizes the exact decimal spelling of i64::MIN,
+                // including an operand wrapped in parentheses or unary plus.
                 // A general Float token may round to the same value, so check
-                // the original token text before treating it as an INTEGER.
-                let span = self.peek().span;
-                if matches!(self.peek_tok(), Token::Float(_))
-                    && self.src[span.start..span.end].trim_start_matches('0')
-                        == "9223372036854775808"
+                // the tokens consumed by the operand, not merely its f64 value.
+                let start = self.pos;
+                let rhs = self.parse_expr(70)?;
+                let mut magnitude_seen = false;
+                let exact_magnitude = self.tokens[start..self.pos].iter().all(|token| match token
+                    .token
                 {
-                    self.bump();
+                    Token::LParen | Token::RParen | Token::Plus => true,
+                    Token::Float(_)
+                        if !magnitude_seen
+                            && self.src[token.span.start..token.span.end]
+                                .trim_start_matches('0')
+                                == "9223372036854775808" =>
+                    {
+                        magnitude_seen = true;
+                        true
+                    }
+                    _ => false,
+                }) && magnitude_seen;
+                if exact_magnitude {
                     Expr::Literal(Value::Integer(i64::MIN))
                 } else {
-                    let rhs = self.parse_expr(70)?;
                     Expr::Unary {
                         op: UnaryOp::Neg,
                         expr: Box::new(rhs),

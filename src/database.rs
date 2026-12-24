@@ -537,12 +537,34 @@ impl Database {
         inner.prepare_handoff()
     }
 
-    /// Execute one or more semicolon-delimited SQL statements, returning the last non-empty `QueryResult`.
+    /// Read the schema visible to the default SQL session, including uncommitted
+    /// DDL and the catalog of a read-only transaction's original snapshot.
+    pub(crate) fn session_catalog(&self) -> Result<Catalog> {
+        let active = self.inner.active_tx.lock();
+        if let Some(ref handle) = *active {
+            if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+                return Err(Error::Transaction(
+                    "database is in RecoveryRequired state; session SQL blocked".into(),
+                ));
+            }
+            return Ok(handle.tx.catalog.clone());
+        }
+        drop(active);
+        let snap = self.begin_read_snapshot()?;
+        Catalog::load(&snap)
+    }
+
+    /// Execute one or more semicolon-delimited SQL statements, returning the last
+    /// result table (including a query with columns but zero rows). Statements
+    /// without a result table, such as COMMIT, do not replace a previous result.
     pub fn execute(&self, sql: &str) -> Result<QueryResult> {
         let stmts = parse_statements(sql)?;
         let mut last = QueryResult::empty();
         for stmt in stmts {
-            last = self.execute_statement(&stmt)?;
+            let result = self.execute_statement(&stmt)?;
+            if !result.columns.is_empty() {
+                last = result;
+            }
         }
         Ok(last)
     }

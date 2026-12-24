@@ -121,6 +121,19 @@ impl Compiler {
             }
         }
 
+        // Binding has already validated all expressions and resolved the output
+        // columns. A zero LIMIT is an empty query, even when the planned input
+        // would read pages or evaluate an overflowing aggregate. Emit metadata
+        // only; the enclosing compiler emits Halt without opening any cursors.
+        if matches!(limit_cfg, Some((Some(0), _))) {
+            if let PhysicalPlan::SortGroupAggregate { projection, .. }
+            | PhysicalPlan::Project { projection, .. } = cur
+            {
+                self.columns = projection.iter().map(|(n, _)| n.clone()).collect();
+            }
+            return;
+        }
+
         // Case A: Aggregate query (`SortGroupAggregate` optionally wrapped by Sort / Distinct / Limit)
         if let PhysicalPlan::SortGroupAggregate {
             input,

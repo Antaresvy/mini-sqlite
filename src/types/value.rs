@@ -32,10 +32,9 @@ impl Value {
     pub fn from_f64(v: f64) -> Self {
         if v.is_nan() {
             Self::Null
-        } else if v == 0.0 {
-            // Normalize -0.0 to +0.0 for deterministic binary encoding & hashing.
-            Self::Real(0.0)
         } else {
+            // The sign bit of zero affects NUMERIC/INTEGER storage affinity.
+            // SQL comparison and text formatting still treat ±0 as equal.
             Self::Real(v)
         }
     }

@@ -28,11 +28,16 @@ impl Connection {
         }
     }
 
+    /// Execute a batch of SQL statements, returning the last result table,
+    /// even if it has zero rows, or an empty result if none was produced.
     pub fn execute(&self, sql: &str) -> Result<QueryResult> {
         let stmts = parse_statements(sql)?;
         let mut last = QueryResult::empty();
         for stmt in stmts {
-            last = self.execute_statement(&stmt)?;
+            let result = self.execute_statement(&stmt)?;
+            if !result.columns.is_empty() {
+                last = result;
+            }
         }
         Ok(last)
     }

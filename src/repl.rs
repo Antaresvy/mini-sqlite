@@ -2,7 +2,6 @@ use std::fs::File;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-use crate::catalog::Catalog;
 use crate::database::Database;
 use crate::format::header::{DatabaseHeader, HEADER_SIZE, SUPPORTED_PAGE_SIZE, format_hex_dump};
 use crate::transaction::CheckpointMode;
@@ -48,8 +47,7 @@ pub fn execute_repl_command(
             return Ok(());
         }
         ".tables" => {
-            let snap = db.begin_read_snapshot()?;
-            let cat = Catalog::load(&snap)?;
+            let cat = db.session_catalog()?;
             let names: Vec<&str> = cat.tables.iter().map(|t| t.name.as_str()).collect();
             if !names.is_empty() {
                 println!("{}", names.join("  "));
@@ -57,8 +55,7 @@ pub fn execute_repl_command(
             return Ok(());
         }
         ".schema" => {
-            let snap = db.begin_read_snapshot()?;
-            let cat = Catalog::load(&snap)?;
+            let cat = db.session_catalog()?;
             for entry in &cat.raw_entries {
                 if let Some(sql) = &entry.sql {
                     println!("{sql};");

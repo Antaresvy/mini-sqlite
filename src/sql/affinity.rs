@@ -50,7 +50,9 @@ pub fn apply_affinity(val: &Value, affinity: TypeAffinity) -> Value {
 }
 
 fn real_to_exact_int_if_whole(f: f64) -> Option<Value> {
-    if !f.is_finite() || f.fract() != 0.0 {
+    // SQLite preserves negative-zero REALs, including text underflow, as
+    // REAL rather than replacing them with INTEGER 0.
+    if !f.is_finite() || f.fract() != 0.0 || (f == 0.0 && f.is_sign_negative()) {
         return None;
     }
     // SQLite's text-to-numeric conversion excludes both endpoints. The

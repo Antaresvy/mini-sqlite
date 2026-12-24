@@ -128,13 +128,6 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
                 meta,
                 alias,
             });
-            let on = bind_expr(&tables, &jc.on)?;
-            reject_aggregate(&on, "JOIN ON")?;
-            joins.push(BoundJoin {
-                kind: jc.kind,
-                right_scope: scope_idx,
-                on,
-            });
         }
     }
 
@@ -192,6 +185,31 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
         }
     }
 
+    // Result aliases are visible in SQLite JOIN ON (after input
+    // columns), and contextual TRUE/FALSE must not fall back to a literal
+    // just because the result aliases have not yet been collected.
+    //
+    // Resolve against the complete FROM scope for ambiguity/precedence, then
+    // check that the bound expression only uses rows available at this join.
+    // This executor evaluates joins left-to-right rather than reordering them;
+    // even INNER JOIN forward references must be rejected rather than read as
+    // NULL or be mistaken for a TRUE/FALSE constant.
+    for (idx, jc) in stmt.joins.iter().enumerate() {
+        let right_scope = idx + 1;
+        let on = bind_expr_with_aliases(&tables, &jc.on, &aliases)?;
+        reject_aggregate(&on, "JOIN ON")?;
+        if references_later_scope(&on, right_scope) {
+            return Err(Error::UnsupportedFeature(
+                "JOIN ON references a table to its right".into(),
+            ));
+        }
+        joins.push(BoundJoin {
+            kind: jc.kind,
+            right_scope,
+            on,
+        });
+    }
+
     let filter = stmt
         .filter
         .as_ref()
@@ -232,24 +250,10 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
         })
         .collect::<Result<_>>()?;
 
-    let limit = match &stmt.limit {
-        Some(Expr::Literal(Value::Integer(n))) => Some(*n),
-        Some(other) => {
-            return Err(Error::Execution(format!(
-                "LIMIT must be an integer literal, got {other:?}"
-            )));
-        }
-        None => None,
-    };
-    let offset = match &stmt.offset {
-        Some(Expr::Literal(Value::Integer(n))) => Some((*n).max(0)),
-        Some(other) => {
-            return Err(Error::Execution(format!(
-                "OFFSET must be an integer literal, got {other:?}"
-            )));
-        }
-        None => None,
-    };
+    // Accept signed integer literals in this SQL subset. SQLite treats a
+    // negative LIMIT as unlimited and a negative OFFSET as zero.
+    let limit = bind_signed_integer_term(stmt.limit.as_ref(), "LIMIT")?.filter(|n| *n >= 0);
+    let offset = bind_signed_integer_term(stmt.offset.as_ref(), "OFFSET")?.map(|n| n.max(0));
 
     Ok(BoundSelect {
         distinct: stmt.distinct,
@@ -284,6 +288,31 @@ fn result_position(expr: &Expr) -> Option<i64> {
             expr,
         } => result_position(expr)?.checked_neg(),
         _ => None,
+    }
+}
+
+fn bind_signed_integer_term(expr: Option<&Expr>, context: &str) -> Result<Option<i64>> {
+    expr.map(|expr| {
+        result_position(expr).ok_or_else(|| {
+            Error::Execution(format!(
+                "{context} must be an integer literal, got {expr:?}"
+            ))
+        })
+    })
+    .transpose()
+}
+
+fn references_later_scope(expr: &BoundExpr, available: usize) -> bool {
+    match expr {
+        BoundExpr::Column(c) => c.scope_idx > available,
+        BoundExpr::Unary { expr, .. } | BoundExpr::IsNull { expr, .. } => {
+            references_later_scope(expr, available)
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            references_later_scope(left, available) || references_later_scope(right, available)
+        }
+        BoundExpr::AggCall { arg: Some(arg), .. } => references_later_scope(arg, available),
+        _ => false,
     }
 }
 
