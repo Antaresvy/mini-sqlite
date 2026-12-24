@@ -1,0 +1,489 @@
+use crate::error::{Error, Result};
+
+/// Source location span for precise syntax error reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub line: usize,
+    pub column: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpannedToken {
+    pub token: Token,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Token {
+    // Literals
+    Integer(i64),
+    Float(f64),
+    String(String),
+    Blob(Vec<u8>),
+    Ident(String),
+
+    // Keywords
+    Select,
+    From,
+    Where,
+    Insert,
+    Into,
+    Values,
+    Update,
+    Set,
+    Delete,
+    Create,
+    Drop,
+    Table,
+    Index,
+    Unique,
+    On,
+    As,
+    Join,
+    Inner,
+    Left,
+    Outer,
+    And,
+    Or,
+    Not,
+    Is,
+    Null,
+    True,
+    False,
+    Group,
+    By,
+    Having,
+    Order,
+    Asc,
+    Desc,
+    Limit,
+    Offset,
+    Distinct,
+    Primary,
+    Key,
+    Begin,
+    Commit,
+    Rollback,
+    Transaction,
+    Explain,
+    Pragma,
+    If,
+    Exists,
+    Like,
+
+    // Punctuation & operators
+    LParen,
+    RParen,
+    Comma,
+    Semicolon,
+    Dot,
+    Star,
+    Plus,
+    Minus,
+    Slash,
+    Percent,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Concat,
+    Eof,
+}
+
+impl Token {
+    fn from_keyword(word: &str) -> Option<Self> {
+        match word.to_ascii_uppercase().as_str() {
+            "SELECT" => Some(Self::Select),
+            "FROM" => Some(Self::From),
+            "WHERE" => Some(Self::Where),
+            "INSERT" => Some(Self::Insert),
+            "INTO" => Some(Self::Into),
+            "VALUES" => Some(Self::Values),
+            "UPDATE" => Some(Self::Update),
+            "SET" => Some(Self::Set),
+            "DELETE" => Some(Self::Delete),
+            "CREATE" => Some(Self::Create),
+            "DROP" => Some(Self::Drop),
+            "TABLE" => Some(Self::Table),
+            "INDEX" => Some(Self::Index),
+            "UNIQUE" => Some(Self::Unique),
+            "ON" => Some(Self::On),
+            "AS" => Some(Self::As),
+            "JOIN" => Some(Self::Join),
+            "INNER" => Some(Self::Inner),
+            "LEFT" => Some(Self::Left),
+            "OUTER" => Some(Self::Outer),
+            "AND" => Some(Self::And),
+            "OR" => Some(Self::Or),
+            "NOT" => Some(Self::Not),
+            "IS" => Some(Self::Is),
+            "NULL" => Some(Self::Null),
+            "TRUE" => Some(Self::True),
+            "FALSE" => Some(Self::False),
+            "GROUP" => Some(Self::Group),
+            "BY" => Some(Self::By),
+            "HAVING" => Some(Self::Having),
+            "ORDER" => Some(Self::Order),
+            "ASC" => Some(Self::Asc),
+            "DESC" => Some(Self::Desc),
+            "LIMIT" => Some(Self::Limit),
+            "OFFSET" => Some(Self::Offset),
+            "DISTINCT" => Some(Self::Distinct),
+            "PRIMARY" => Some(Self::Primary),
+            "KEY" => Some(Self::Key),
+            "BEGIN" => Some(Self::Begin),
+            "COMMIT" => Some(Self::Commit),
+            "ROLLBACK" => Some(Self::Rollback),
+            "TRANSACTION" => Some(Self::Transaction),
+            "EXPLAIN" => Some(Self::Explain),
+            "PRAGMA" => Some(Self::Pragma),
+            "IF" => Some(Self::If),
+            "EXISTS" => Some(Self::Exists),
+            "LIKE" => Some(Self::Like),
+            _ => None,
+        }
+    }
+}
+
+/// Zero-regex hand-written SQL lexer with line/column diagnostics.
+pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>> {
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut out = Vec::new();
+
+    let advance = |p: &mut usize, l: &mut usize, c: &mut usize| {
+        if bytes[*p] == b'\n' {
+            *l += 1;
+            *c = 1;
+        } else {
+            *c += 1;
+        }
+        *p += 1;
+    };
+
+    while pos < bytes.len() {
+        let ch = bytes[pos];
+
+        // Skip whitespace
+        if ch.is_ascii_whitespace() {
+            advance(&mut pos, &mut line, &mut col);
+            continue;
+        }
+
+        // Skip `--` single-line comments
+        if ch == b'-' && pos + 1 < bytes.len() && bytes[pos + 1] == b'-' {
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                advance(&mut pos, &mut line, &mut col);
+            }
+            continue;
+        }
+
+        // Skip `/* ... */` block comments
+        if ch == b'/' && pos + 1 < bytes.len() && bytes[pos + 1] == b'*' {
+            let start_line = line;
+            let start_col = col;
+            advance(&mut pos, &mut line, &mut col);
+            advance(&mut pos, &mut line, &mut col);
+            let mut closed = false;
+            while pos + 1 < bytes.len() {
+                if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    advance(&mut pos, &mut line, &mut col);
+                    advance(&mut pos, &mut line, &mut col);
+                    closed = true;
+                    break;
+                }
+                advance(&mut pos, &mut line, &mut col);
+            }
+            if !closed {
+                return Err(Error::Syntax {
+                    line: start_line,
+                    column: start_col,
+                    message: "unterminated block comment".into(),
+                });
+            }
+            continue;
+        }
+
+        let start = pos;
+        let start_line = line;
+        let start_col = col;
+
+        // Hex blob literal: X'...' or x'...'
+        if (ch == b'X' || ch == b'x') && pos + 1 < bytes.len() && bytes[pos + 1] == b'\'' {
+            advance(&mut pos, &mut line, &mut col);
+            advance(&mut pos, &mut line, &mut col);
+            let hex_start = pos;
+            while pos < bytes.len() && bytes[pos] != b'\'' {
+                advance(&mut pos, &mut line, &mut col);
+            }
+            if pos >= bytes.len() {
+                return Err(Error::Syntax {
+                    line: start_line,
+                    column: start_col,
+                    message: "unterminated blob literal".into(),
+                });
+            }
+            let hex_str = &input[hex_start..pos];
+            advance(&mut pos, &mut line, &mut col); // closing quote
+            let blob = decode_hex(hex_str, start_line, start_col)?;
+            out.push(SpannedToken {
+                token: Token::Blob(blob),
+                span: Span {
+                    line: start_line,
+                    column: start_col,
+                    start,
+                    end: pos,
+                },
+            });
+            continue;
+        }
+
+        // Single-quoted string literal ('' escapes a single quote)
+        if ch == b'\'' {
+            advance(&mut pos, &mut line, &mut col);
+            let mut s = String::new();
+            let mut closed = false;
+            while pos < bytes.len() {
+                if bytes[pos] == b'\'' {
+                    advance(&mut pos, &mut line, &mut col);
+                    if pos < bytes.len() && bytes[pos] == b'\'' {
+                        s.push('\'');
+                        advance(&mut pos, &mut line, &mut col);
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    let ch_str = input[pos..].chars().next().unwrap();
+                    s.push(ch_str);
+                    for _ in 0..ch_str.len_utf8() {
+                        advance(&mut pos, &mut line, &mut col);
+                    }
+                }
+            }
+            if !closed {
+                return Err(Error::Syntax {
+                    line: start_line,
+                    column: start_col,
+                    message: "unterminated string literal".into(),
+                });
+            }
+            out.push(SpannedToken {
+                token: Token::String(s),
+                span: Span {
+                    line: start_line,
+                    column: start_col,
+                    start,
+                    end: pos,
+                },
+            });
+            continue;
+        }
+
+        // Quoted identifier ("..." or `...` or [...])
+        if matches!(ch, b'"' | b'`' | b'[') {
+            let end_byte = if ch == b'[' { b']' } else { ch };
+            advance(&mut pos, &mut line, &mut col);
+            let id_start = pos;
+            while pos < bytes.len() && bytes[pos] != end_byte {
+                advance(&mut pos, &mut line, &mut col);
+            }
+            if pos >= bytes.len() {
+                return Err(Error::Syntax {
+                    line: start_line,
+                    column: start_col,
+                    message: "unterminated quoted identifier".into(),
+                });
+            }
+            let ident = input[id_start..pos].to_string();
+            advance(&mut pos, &mut line, &mut col);
+            out.push(SpannedToken {
+                token: Token::Ident(ident),
+                span: Span {
+                    line: start_line,
+                    column: start_col,
+                    start,
+                    end: pos,
+                },
+            });
+            continue;
+        }
+
+        // Numeric literal
+        if ch.is_ascii_digit() {
+            let mut is_float = false;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                advance(&mut pos, &mut line, &mut col);
+            }
+            if pos < bytes.len() && bytes[pos] == b'.' {
+                is_float = true;
+                advance(&mut pos, &mut line, &mut col);
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    advance(&mut pos, &mut line, &mut col);
+                }
+            }
+            if pos < bytes.len() && matches!(bytes[pos], b'e' | b'E') {
+                is_float = true;
+                advance(&mut pos, &mut line, &mut col);
+                if pos < bytes.len() && matches!(bytes[pos], b'+' | b'-') {
+                    advance(&mut pos, &mut line, &mut col);
+                }
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    advance(&mut pos, &mut line, &mut col);
+                }
+            }
+            let lit = &input[start..pos];
+            let token = if is_float {
+                let f = lit.parse::<f64>().map_err(|e| Error::Syntax {
+                    line: start_line,
+                    column: start_col,
+                    message: format!("invalid float literal '{lit}': {e}"),
+                })?;
+                Token::Float(f)
+            } else if let Ok(i) = lit.parse::<i64>() {
+                Token::Integer(i)
+            } else {
+                let f = lit.parse::<f64>().map_err(|e| Error::Syntax {
+                    line: start_line,
+                    column: start_col,
+                    message: format!("invalid integer literal '{lit}': {e}"),
+                })?;
+                Token::Float(f)
+            };
+            out.push(SpannedToken {
+                token,
+                span: Span {
+                    line: start_line,
+                    column: start_col,
+                    start,
+                    end: pos,
+                },
+            });
+            continue;
+        }
+
+        // Identifier or keyword
+        if ch.is_ascii_alphabetic() || ch == b'_' {
+            while pos < bytes.len()
+                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
+            {
+                advance(&mut pos, &mut line, &mut col);
+            }
+            let word = &input[start..pos];
+            let token = Token::from_keyword(word).unwrap_or_else(|| Token::Ident(word.to_string()));
+            out.push(SpannedToken {
+                token,
+                span: Span {
+                    line: start_line,
+                    column: start_col,
+                    start,
+                    end: pos,
+                },
+            });
+            continue;
+        }
+
+        // Two-character operators
+        if pos + 1 < bytes.len() {
+            let two = &bytes[pos..pos + 2];
+            let maybe_tok = match two {
+                b"!=" | b"<>" => Some(Token::Ne),
+                b"<=" => Some(Token::Le),
+                b">=" => Some(Token::Ge),
+                b"||" => Some(Token::Concat),
+                _ => None,
+            };
+            if let Some(token) = maybe_tok {
+                advance(&mut pos, &mut line, &mut col);
+                advance(&mut pos, &mut line, &mut col);
+                out.push(SpannedToken {
+                    token,
+                    span: Span {
+                        line: start_line,
+                        column: start_col,
+                        start,
+                        end: pos,
+                    },
+                });
+                continue;
+            }
+        }
+
+        // Single-character punctuation/operators
+        let token = match ch {
+            b'(' => Token::LParen,
+            b')' => Token::RParen,
+            b',' => Token::Comma,
+            b';' => Token::Semicolon,
+            b'.' => Token::Dot,
+            b'*' => Token::Star,
+            b'+' => Token::Plus,
+            b'-' => Token::Minus,
+            b'/' => Token::Slash,
+            b'%' => Token::Percent,
+            b'=' => Token::Eq,
+            b'<' => Token::Lt,
+            b'>' => Token::Gt,
+            other => {
+                return Err(Error::Syntax {
+                    line: start_line,
+                    column: start_col,
+                    message: format!("unexpected character '{}'", other as char),
+                });
+            }
+        };
+        advance(&mut pos, &mut line, &mut col);
+        out.push(SpannedToken {
+            token,
+            span: Span {
+                line: start_line,
+                column: start_col,
+                start,
+                end: pos,
+            },
+        });
+    }
+
+    out.push(SpannedToken {
+        token: Token::Eof,
+        span: Span {
+            line,
+            column: col,
+            start: pos,
+            end: pos,
+        },
+    });
+    Ok(out)
+}
+
+fn decode_hex(s: &str, line: usize, column: usize) -> Result<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return Err(Error::Syntax {
+            line,
+            column,
+            message: "blob literal must have an even number of hex digits".into(),
+        });
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let pair = std::str::from_utf8(&b[i..i + 2]).map_err(|_| Error::Syntax {
+            line,
+            column,
+            message: "invalid UTF-8 in hex literal".into(),
+        })?;
+        let val = u8::from_str_radix(pair, 16).map_err(|_| Error::Syntax {
+            line,
+            column,
+            message: format!("invalid hex byte '{pair}'"),
+        })?;
+        out.push(val);
+    }
+    Ok(out)
+}

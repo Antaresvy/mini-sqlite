@@ -1,0 +1,263 @@
+use crate::catalog::TypeAffinity;
+use crate::error::{Error, Result};
+use crate::sql::affinity::coerce_for_arithmetic;
+use crate::sql::ast::{BinaryOp, UnaryOp};
+use crate::sql::binder::BoundExpr;
+use crate::sql::collation::Collation;
+use crate::sql::comparison::{CmpOp, eval_sql_comparison};
+use crate::sql::truth::TruthValue;
+use crate::types::{RowId, Value};
+
+/// Row context across all active FROM / JOIN scopes (`None` represents a NULL-padded LEFT JOIN row).
+pub type ScopeRows = Vec<Option<(RowId, Vec<Value>)>>;
+
+pub fn eval_expr(expr: &BoundExpr, scopes: &ScopeRows) -> Result<Value> {
+    match expr {
+        BoundExpr::Literal(v) => Ok(v.clone()),
+        BoundExpr::Column(col) => {
+            let Some(Some((rowid, values))) = scopes.get(col.scope_idx) else {
+                return Ok(Value::Null);
+            };
+            if col.is_rowid_alias {
+                return Ok(Value::Integer(rowid.get()));
+            }
+            Ok(values.get(col.col_idx).cloned().unwrap_or(Value::Null))
+        }
+        BoundExpr::Unary { op, expr } => {
+            let v = eval_expr(expr, scopes)?;
+            match op {
+                UnaryOp::Neg => match v {
+                    Value::Null => Ok(Value::Null),
+                    Value::Integer(i) => Ok(i.checked_neg().map_or_else(
+                        || Value::from_f64(-(i as f64)),
+                        Value::Integer,
+                    )),
+                    Value::Real(f) => Ok(Value::from_f64(-f)),
+                    other => match coerce_for_arithmetic(&other) {
+                        Value::Integer(i) => Ok(Value::Integer(-i)),
+                        Value::Real(f) => Ok(Value::from_f64(-f)),
+                        _ => Ok(Value::Integer(0)),
+                    },
+                },
+                UnaryOp::Not => Ok(to_truth(&v).not().to_value()),
+            }
+        }
+        BoundExpr::IsNull { expr, negated } => {
+            let v = eval_expr(expr, scopes)?;
+            let matched = if *negated { !v.is_null() } else { v.is_null() };
+            Ok(Value::Integer(if matched { 1 } else { 0 }))
+        }
+        BoundExpr::Binary { left, op, right } => {
+            let l_aff = left.affinity();
+            let r_aff = right.affinity();
+            let lv = eval_expr(left, scopes)?;
+            let rv = eval_expr(right, scopes)?;
+
+            match op {
+                BinaryOp::And => Ok(to_truth(&lv).and(to_truth(&rv)).to_value()),
+                BinaryOp::Or => Ok(to_truth(&lv).or(to_truth(&rv)).to_value()),
+                BinaryOp::Eq => Ok(eval_sql_comparison(
+                    CmpOp::Eq,
+                    &lv,
+                    l_aff,
+                    &rv,
+                    r_aff,
+                    Collation::Binary,
+                )
+                .to_value()),
+                BinaryOp::Ne => Ok(eval_sql_comparison(
+                    CmpOp::Ne,
+                    &lv,
+                    l_aff,
+                    &rv,
+                    r_aff,
+                    Collation::Binary,
+                )
+                .to_value()),
+                BinaryOp::Lt => Ok(eval_sql_comparison(
+                    CmpOp::Lt,
+                    &lv,
+                    l_aff,
+                    &rv,
+                    r_aff,
+                    Collation::Binary,
+                )
+                .to_value()),
+                BinaryOp::Le => Ok(eval_sql_comparison(
+                    CmpOp::Le,
+                    &lv,
+                    l_aff,
+                    &rv,
+                    r_aff,
+                    Collation::Binary,
+                )
+                .to_value()),
+                BinaryOp::Gt => Ok(eval_sql_comparison(
+                    CmpOp::Gt,
+                    &lv,
+                    l_aff,
+                    &rv,
+                    r_aff,
+                    Collation::Binary,
+                )
+                .to_value()),
+                BinaryOp::Ge => Ok(eval_sql_comparison(
+                    CmpOp::Ge,
+                    &lv,
+                    l_aff,
+                    &rv,
+                    r_aff,
+                    Collation::Binary,
+                )
+                .to_value()),
+                BinaryOp::Like => {
+                    if lv.is_null() || rv.is_null() {
+                        Ok(Value::Null)
+                    } else {
+                        let s = lv.format_sqlite_text();
+                        let p = rv.format_sqlite_text();
+                        Ok(Value::Integer(if sql_like_match(&s, &p) { 1 } else { 0 }))
+                    }
+                }
+                BinaryOp::Concat => {
+                    if lv.is_null() || rv.is_null() {
+                        Ok(Value::Null)
+                    } else {
+                        Ok(Value::Text(format!(
+                            "{}{}",
+                            lv.format_sqlite_text(),
+                            rv.format_sqlite_text()
+                        )))
+                    }
+                }
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                    eval_arithmetic(*op, &lv, &rv)
+                }
+            }
+        }
+        BoundExpr::AggCall { .. } => Err(Error::Execution(
+            "aggregate call evaluated outside aggregate operator".into(),
+        )),
+    }
+}
+
+pub fn eval_predicate(expr: &BoundExpr, scopes: &ScopeRows) -> Result<bool> {
+    let v = eval_expr(expr, scopes)?;
+    Ok(to_truth(&v).is_true())
+}
+
+pub fn to_truth(v: &Value) -> TruthValue {
+    match v {
+        Value::Null => TruthValue::Unknown,
+        Value::Integer(i) => TruthValue::from_bool(*i != 0),
+        Value::Real(f) => TruthValue::from_bool(*f != 0.0),
+        Value::Text(s) => match coerce_for_arithmetic(&Value::Text(s.clone())) {
+            Value::Integer(i) => TruthValue::from_bool(i != 0),
+            Value::Real(f) => TruthValue::from_bool(f != 0.0),
+            _ => TruthValue::False,
+        },
+        Value::Blob(_) => TruthValue::False,
+    }
+}
+
+fn eval_arithmetic(op: BinaryOp, lhs: &Value, rhs: &Value) -> Result<Value> {
+    let lv = coerce_for_arithmetic(lhs);
+    let rv = coerce_for_arithmetic(rhs);
+    if lv.is_null() || rv.is_null() {
+        return Ok(Value::Null);
+    }
+    match (lv, rv) {
+        (Value::Integer(a), Value::Integer(b)) => match op {
+            BinaryOp::Add => Ok(a
+                .checked_add(b)
+                .map_or_else(|| Value::from_f64((a as f64) + (b as f64)), Value::Integer)),
+            BinaryOp::Sub => Ok(a
+                .checked_sub(b)
+                .map_or_else(|| Value::from_f64((a as f64) - (b as f64)), Value::Integer)),
+            BinaryOp::Mul => Ok(a
+                .checked_mul(b)
+                .map_or_else(|| Value::from_f64((a as f64) * (b as f64)), Value::Integer)),
+            BinaryOp::Div => {
+                if b == 0 {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Integer(a / b))
+                }
+            }
+            BinaryOp::Mod => {
+                if b == 0 {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Integer(a % b))
+                }
+            }
+            _ => unreachable!(),
+        },
+        (a, b) => {
+            let fa = match a {
+                Value::Integer(i) => i as f64,
+                Value::Real(f) => f,
+                _ => 0.0,
+            };
+            let fb = match b {
+                Value::Integer(i) => i as f64,
+                Value::Real(f) => f,
+                _ => 0.0,
+            };
+            match op {
+                BinaryOp::Add => Ok(Value::from_f64(fa + fb)),
+                BinaryOp::Sub => Ok(Value::from_f64(fa - fb)),
+                BinaryOp::Mul => Ok(Value::from_f64(fa * fb)),
+                BinaryOp::Div => {
+                    if fb == 0.0 {
+                        Ok(Value::Null)
+                    } else {
+                        Ok(Value::from_f64(fa / fb))
+                    }
+                }
+                BinaryOp::Mod => {
+                    if fb == 0.0 {
+                        Ok(Value::Null)
+                    } else {
+                        Ok(Value::from_f64(fa % fb))
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+/// Case-insensitive ASCII `LIKE` pattern matcher supporting `%` and `_`.
+fn sql_like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '%' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '%' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub fn column_affinity_helper(aff: TypeAffinity) -> Option<TypeAffinity> {
+    Some(aff)
+}

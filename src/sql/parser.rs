@@ -1,0 +1,663 @@
+use bytes::Bytes;
+
+use crate::catalog::SortOrder;
+use crate::error::{Error, Result};
+use crate::sql::ast::*;
+use crate::sql::lexer::{SpannedToken, Token, tokenize};
+use crate::types::Value;
+
+/// Parse a single SQL statement (ignoring trailing optional semicolons).
+pub fn parse_one_statement(input: &str) -> Result<Statement> {
+    let stmts = parse_statements(input)?;
+    if stmts.len() != 1 {
+        return Err(Error::Syntax {
+            line: 1,
+            column: 1,
+            message: format!("expected 1 SQL statement, found {}", stmts.len()),
+        });
+    }
+    Ok(stmts.into_iter().next().unwrap())
+}
+
+/// Parse one or more semicolon-delimited SQL statements.
+pub fn parse_statements(input: &str) -> Result<Vec<Statement>> {
+    let tokens = tokenize(input)?;
+    let mut parser = Parser {
+        src: input,
+        tokens,
+        pos: 0,
+    };
+    let mut stmts = Vec::new();
+    while !parser.at_eof() {
+        while parser.eat(&Token::Semicolon) {}
+        if parser.at_eof() {
+            break;
+        }
+        stmts.push(parser.parse_stmt()?);
+        while parser.eat(&Token::Semicolon) {}
+    }
+    Ok(stmts)
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    tokens: Vec<SpannedToken>,
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> &SpannedToken {
+        self.tokens.get(self.pos).unwrap_or(self.tokens.last().unwrap())
+    }
+
+    fn peek_tok(&self) -> &Token {
+        &self.peek().token
+    }
+
+    fn peek_ahead(&self, offset: usize) -> &Token {
+        self.tokens
+            .get(self.pos + offset)
+            .map(|t| &t.token)
+            .unwrap_or(&Token::Eof)
+    }
+
+    fn at_eof(&self) -> bool {
+        matches!(self.peek_tok(), Token::Eof)
+    }
+
+    fn bump(&mut self) -> SpannedToken {
+        let st = self.peek().clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        st
+    }
+
+    fn eat(&mut self, expected: &Token) -> bool {
+        if self.peek_tok() == expected {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, expected: &Token, desc: &str) -> Result<SpannedToken> {
+        if self.peek_tok() == expected {
+            Ok(self.bump())
+        } else {
+            let sp = self.peek().span;
+            Err(Error::Syntax {
+                line: sp.line,
+                column: sp.column,
+                message: format!("expected {desc}, found {:?}", self.peek_tok()),
+            })
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String> {
+        let st = self.bump();
+        match st.token {
+            Token::Ident(name) => Ok(name),
+            other => Err(Error::Syntax {
+                line: st.span.line,
+                column: st.span.column,
+                message: format!("expected identifier, found {other:?}"),
+            }),
+        }
+    }
+
+    fn syntax_err(&self, msg: impl Into<String>) -> Error {
+        let sp = self.peek().span;
+        Error::Syntax {
+            line: sp.line,
+            column: sp.column,
+            message: msg.into(),
+        }
+    }
+
+    fn parse_stmt(&mut self) -> Result<Statement> {
+        match self.peek_tok() {
+            Token::Select => Ok(Statement::Select(self.parse_select()?)),
+            Token::Insert => self.parse_insert(),
+            Token::Update => Ok(Statement::Update(self.parse_update()?)),
+            Token::Delete => Ok(Statement::Delete(self.parse_delete()?)),
+            Token::Create => self.parse_create(),
+            Token::Drop => self.parse_drop(),
+            Token::Begin => {
+                self.bump();
+                self.eat(&Token::Transaction);
+                Ok(Statement::Begin)
+            }
+            Token::Commit => {
+                self.bump();
+                self.eat(&Token::Transaction);
+                Ok(Statement::Commit)
+            }
+            Token::Rollback => {
+                self.bump();
+                self.eat(&Token::Transaction);
+                Ok(Statement::Rollback)
+            }
+            Token::Explain => {
+                self.bump();
+                let inner = self.parse_stmt()?;
+                Ok(Statement::Explain(Box::new(inner)))
+            }
+            Token::Pragma => self.parse_pragma(),
+            other => Err(self.syntax_err(format!("unexpected start of statement: {other:?}"))),
+        }
+    }
+
+    fn parse_pragma(&mut self) -> Result<Statement> {
+        self.expect(&Token::Pragma, "PRAGMA")?;
+        let name = self.expect_ident()?;
+        let value = if self.eat(&Token::Eq) {
+            let st = self.bump();
+            Some(match st.token {
+                Token::Ident(s) | Token::String(s) => s,
+                Token::Integer(i) => i.to_string(),
+                other => return Err(self.syntax_err(format!("invalid PRAGMA value {other:?}"))),
+            })
+        } else {
+            None
+        };
+        Ok(Statement::Pragma { name, value })
+    }
+
+    fn parse_create(&mut self) -> Result<Statement> {
+        let start_byte = self.peek().span.start;
+        self.expect(&Token::Create, "CREATE")?;
+        let unique = self.eat(&Token::Unique);
+        match self.peek_tok() {
+            Token::Table => {
+                if unique {
+                    return Err(self.syntax_err("UNIQUE cannot precede TABLE"));
+                }
+                self.bump();
+                let if_not_exists = if self.eat(&Token::If) {
+                    self.expect(&Token::Not, "NOT")?;
+                    self.expect(&Token::Exists, "EXISTS")?;
+                    true
+                } else {
+                    false
+                };
+                let name = self.expect_ident()?;
+                self.expect(&Token::LParen, "'('")?;
+                let mut columns = Vec::new();
+                while !matches!(self.peek_tok(), Token::RParen | Token::Eof) {
+                    let col_name = self.expect_ident()?;
+                    let mut type_parts = Vec::new();
+                    let mut not_null = false;
+                    let mut primary_key = false;
+                    let mut col_unique = false;
+
+                    while !matches!(self.peek_tok(), Token::Comma | Token::RParen | Token::Eof) {
+                        match self.peek_tok() {
+                            Token::Primary => {
+                                self.bump();
+                                self.expect(&Token::Key, "KEY")?;
+                                primary_key = true;
+                                col_unique = true;
+                            }
+                            Token::Not => {
+                                self.bump();
+                                self.expect(&Token::Null, "NULL")?;
+                                not_null = true;
+                            }
+                            Token::Unique => {
+                                self.bump();
+                                col_unique = true;
+                            }
+                            Token::Null => {
+                                self.bump();
+                            }
+                            Token::Ident(_) => {
+                                if let Token::Ident(t) = self.bump().token {
+                                    type_parts.push(t);
+                                }
+                            }
+                            other => {
+                                return Err(self.syntax_err(format!(
+                                    "unsupported column definition token: {other:?}"
+                                )));
+                            }
+                        }
+                    }
+                    columns.push(ColumnDef {
+                        name: col_name,
+                        declared_type: type_parts.join(" "),
+                        not_null,
+                        primary_key,
+                        unique: col_unique,
+                    });
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                let end_tok = self.expect(&Token::RParen, "')'")?;
+                let raw_sql = self.src[start_byte..end_tok.span.end].to_string();
+                Ok(Statement::CreateTable(CreateTableStmt {
+                    name,
+                    if_not_exists,
+                    columns,
+                    raw_sql,
+                }))
+            }
+            Token::Index => {
+                self.bump();
+                let if_not_exists = if self.eat(&Token::If) {
+                    self.expect(&Token::Not, "NOT")?;
+                    self.expect(&Token::Exists, "EXISTS")?;
+                    true
+                } else {
+                    false
+                };
+                let name = self.expect_ident()?;
+                self.expect(&Token::On, "ON")?;
+                let table_name = self.expect_ident()?;
+                self.expect(&Token::LParen, "'('")?;
+                let mut columns = Vec::new();
+                while !matches!(self.peek_tok(), Token::RParen | Token::Eof) {
+                    let col = self.expect_ident()?;
+                    let order = if self.eat(&Token::Desc) {
+                        SortOrder::Desc
+                    } else {
+                        self.eat(&Token::Asc);
+                        SortOrder::Asc
+                    };
+                    columns.push((col, order));
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                let end_tok = self.expect(&Token::RParen, "')'")?;
+                let raw_sql = self.src[start_byte..end_tok.span.end].to_string();
+                Ok(Statement::CreateIndex(CreateIndexStmt {
+                    name,
+                    table_name,
+                    unique,
+                    if_not_exists,
+                    columns,
+                    raw_sql,
+                }))
+            }
+            other => Err(self.syntax_err(format!("expected TABLE or INDEX, found {other:?}"))),
+        }
+    }
+
+    fn parse_drop(&mut self) -> Result<Statement> {
+        self.expect(&Token::Drop, "DROP")?;
+        self.expect(&Token::Table, "TABLE")?;
+        let if_exists = if self.eat(&Token::If) {
+            self.expect(&Token::Exists, "EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let name = self.expect_ident()?;
+        Ok(Statement::DropTable { name, if_exists })
+    }
+
+    fn parse_insert(&mut self) -> Result<Statement> {
+        self.expect(&Token::Insert, "INSERT")?;
+        self.expect(&Token::Into, "INTO")?;
+        let table_name = self.expect_ident()?;
+
+        let columns = if self.eat(&Token::LParen) {
+            let mut cols = Vec::new();
+            while !matches!(self.peek_tok(), Token::RParen | Token::Eof) {
+                cols.push(self.expect_ident()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen, "')'")?;
+            Some(cols)
+        } else {
+            None
+        };
+
+        self.expect(&Token::Values, "VALUES")?;
+        let mut values = Vec::new();
+        loop {
+            self.expect(&Token::LParen, "'('")?;
+            let mut row = Vec::new();
+            while !matches!(self.peek_tok(), Token::RParen | Token::Eof) {
+                row.push(self.parse_expr(0)?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen, "')'")?;
+            values.push(row);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(Statement::Insert(InsertStmt {
+            table_name,
+            columns,
+            values,
+        }))
+    }
+
+    fn parse_select(&mut self) -> Result<SelectStmt> {
+        self.expect(&Token::Select, "SELECT")?;
+        let distinct = self.eat(&Token::Distinct);
+
+        let mut projection = Vec::new();
+        loop {
+            if self.eat(&Token::Star) {
+                projection.push(SelectItem::Wildcard);
+            } else if matches!(self.peek_tok(), Token::Ident(_))
+                && *self.peek_ahead(1) == Token::Dot
+                && *self.peek_ahead(2) == Token::Star
+            {
+                let tbl = self.expect_ident()?;
+                self.bump(); // .
+                self.bump(); // *
+                projection.push(SelectItem::TableWildcard(tbl));
+            } else {
+                let expr = self.parse_expr(0)?;
+                let alias = if self.eat(&Token::As) {
+                    Some(self.expect_ident()?)
+                } else if matches!(self.peek_tok(), Token::Ident(_)) {
+                    Some(self.expect_ident()?)
+                } else {
+                    None
+                };
+                projection.push(SelectItem::Expr { expr, alias });
+            }
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+
+        let from = if self.eat(&Token::From) {
+            Some(self.parse_table_ref()?)
+        } else {
+            None
+        };
+
+        let mut joins = Vec::new();
+        loop {
+            let kind = if self.eat(&Token::Inner) {
+                self.expect(&Token::Join, "JOIN")?;
+                JoinKind::Inner
+            } else if self.eat(&Token::Left) {
+                self.eat(&Token::Outer);
+                self.expect(&Token::Join, "JOIN")?;
+                JoinKind::Left
+            } else if self.eat(&Token::Join) {
+                JoinKind::Inner
+            } else {
+                break;
+            };
+            let right = self.parse_table_ref()?;
+            self.expect(&Token::On, "ON")?;
+            let on = self.parse_expr(0)?;
+            joins.push(JoinClause { kind, right, on });
+        }
+
+        let filter = if self.eat(&Token::Where) {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+
+        let mut group_by = Vec::new();
+        if self.eat(&Token::Group) {
+            self.expect(&Token::By, "BY")?;
+            loop {
+                group_by.push(self.parse_expr(0)?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+
+        let having = if self.eat(&Token::Having) {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+
+        let mut order_by = Vec::new();
+        if self.eat(&Token::Order) {
+            self.expect(&Token::By, "BY")?;
+            loop {
+                let expr = self.parse_expr(0)?;
+                let order = if self.eat(&Token::Desc) {
+                    SortOrder::Desc
+                } else {
+                    self.eat(&Token::Asc);
+                    SortOrder::Asc
+                };
+                order_by.push(OrderByItem { expr, order });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+
+        let limit = if self.eat(&Token::Limit) {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+        let offset = if self.eat(&Token::Offset) {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+
+        Ok(SelectStmt {
+            distinct,
+            projection,
+            from,
+            joins,
+            filter,
+            group_by,
+            having,
+            order_by,
+            limit,
+            offset,
+        })
+    }
+
+    fn parse_table_ref(&mut self) -> Result<TableRef> {
+        let name = self.expect_ident()?;
+        let alias = if self.eat(&Token::As) {
+            Some(self.expect_ident()?)
+        } else if matches!(self.peek_tok(), Token::Ident(_)) {
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        Ok(TableRef { name, alias })
+    }
+
+    fn parse_update(&mut self) -> Result<UpdateStmt> {
+        self.expect(&Token::Update, "UPDATE")?;
+        let table_name = self.expect_ident()?;
+        self.expect(&Token::Set, "SET")?;
+        let mut assignments = Vec::new();
+        loop {
+            let col = self.expect_ident()?;
+            self.expect(&Token::Eq, "'='")?;
+            let expr = self.parse_expr(0)?;
+            assignments.push((col, expr));
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        let filter = if self.eat(&Token::Where) {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+        Ok(UpdateStmt {
+            table_name,
+            assignments,
+            filter,
+        })
+    }
+
+    fn parse_delete(&mut self) -> Result<DeleteStmt> {
+        self.expect(&Token::Delete, "DELETE")?;
+        self.expect(&Token::From, "FROM")?;
+        let table_name = self.expect_ident()?;
+        let filter = if self.eat(&Token::Where) {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+        Ok(DeleteStmt { table_name, filter })
+    }
+
+    /// Pratt operator-precedence parser (`min_bp` = minimum left binding power).
+    fn parse_expr(&mut self, min_bp: u8) -> Result<Expr> {
+        let mut lhs = match self.peek_tok().clone() {
+            Token::Integer(i) => {
+                self.bump();
+                Expr::Literal(Value::Integer(i))
+            }
+            Token::Float(f) => {
+                self.bump();
+                Expr::Literal(Value::from_f64(f))
+            }
+            Token::String(s) => {
+                self.bump();
+                Expr::Literal(Value::Text(s))
+            }
+            Token::Blob(b) => {
+                self.bump();
+                Expr::Literal(Value::Blob(Bytes::from(b)))
+            }
+            Token::Null => {
+                self.bump();
+                Expr::Literal(Value::Null)
+            }
+            Token::True => {
+                self.bump();
+                Expr::Literal(Value::Integer(1))
+            }
+            Token::False => {
+                self.bump();
+                Expr::Literal(Value::Integer(0))
+            }
+            Token::Minus => {
+                self.bump();
+                let rhs = self.parse_expr(70)?;
+                Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(rhs),
+                }
+            }
+            Token::Not => {
+                self.bump();
+                let rhs = self.parse_expr(25)?;
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(rhs),
+                }
+            }
+            Token::LParen => {
+                self.bump();
+                let inner = self.parse_expr(0)?;
+                self.expect(&Token::RParen, "')'")?;
+                inner
+            }
+            Token::Ident(name) => {
+                self.bump();
+                if self.eat(&Token::LParen) {
+                    let distinct = self.eat(&Token::Distinct);
+                    let (wildcard, args) = if self.eat(&Token::Star) {
+                        (true, Vec::new())
+                    } else if *self.peek_tok() == Token::RParen {
+                        (false, Vec::new())
+                    } else {
+                        let mut a = Vec::new();
+                        loop {
+                            a.push(self.parse_expr(0)?);
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        (false, a)
+                    };
+                    self.expect(&Token::RParen, "')'")?;
+                    Expr::FuncCall {
+                        name: name.to_ascii_uppercase(),
+                        distinct,
+                        wildcard,
+                        args,
+                    }
+                } else if self.eat(&Token::Dot) {
+                    let col = self.expect_ident()?;
+                    Expr::Column {
+                        table: Some(name),
+                        name: col,
+                    }
+                } else {
+                    Expr::Column { table: None, name }
+                }
+            }
+            other => {
+                return Err(self.syntax_err(format!("unexpected token in expression: {other:?}")));
+            }
+        };
+
+        loop {
+            // Postfix `IS [NOT] NULL`
+            if *self.peek_tok() == Token::Is && min_bp <= 30 {
+                self.bump();
+                let negated = self.eat(&Token::Not);
+                self.expect(&Token::Null, "NULL")?;
+                lhs = Expr::IsNull {
+                    expr: Box::new(lhs),
+                    negated,
+                };
+                continue;
+            }
+
+            let Some((op, l_bp, r_bp)) = infix_binding_power(self.peek_tok()) else {
+                break;
+            };
+            if l_bp < min_bp {
+                break;
+            }
+            self.bump();
+            let rhs = self.parse_expr(r_bp)?;
+            lhs = Expr::Binary {
+                left: Box::new(lhs),
+                op,
+                right: Box::new(rhs),
+            };
+        }
+
+        Ok(lhs)
+    }
+}
+
+fn infix_binding_power(tok: &Token) -> Option<(BinaryOp, u8, u8)> {
+    match tok {
+        Token::Or => Some((BinaryOp::Or, 10, 11)),
+        Token::And => Some((BinaryOp::And, 20, 21)),
+        Token::Eq => Some((BinaryOp::Eq, 30, 31)),
+        Token::Ne => Some((BinaryOp::Ne, 30, 31)),
+        Token::Lt => Some((BinaryOp::Lt, 30, 31)),
+        Token::Le => Some((BinaryOp::Le, 30, 31)),
+        Token::Gt => Some((BinaryOp::Gt, 30, 31)),
+        Token::Ge => Some((BinaryOp::Ge, 30, 31)),
+        Token::Like => Some((BinaryOp::Like, 30, 31)),
+        Token::Concat => Some((BinaryOp::Concat, 40, 41)),
+        Token::Plus => Some((BinaryOp::Add, 50, 51)),
+        Token::Minus => Some((BinaryOp::Sub, 50, 51)),
+        Token::Star => Some((BinaryOp::Mul, 60, 61)),
+        Token::Slash => Some((BinaryOp::Div, 60, 61)),
+        Token::Percent => Some((BinaryOp::Mod, 60, 61)),
+        _ => None,
+    }
+}
