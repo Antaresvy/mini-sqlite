@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod io;
 pub mod pager;
+pub mod slotted;
 
 pub use cache::{MainDbCache, WalFrameCache};
 pub use io::{
@@ -8,3 +9,7 @@ pub use io::{
     sync_parent_dir,
 };
 pub use pager::{InMemoryWriteTx, PageReader, PageWriter, Pager};
+pub use slotted::{
+    BtreePageType, SlottedPageRef, build_compacted_page, cell_slot_footprint, cells_fit_in_page,
+    required_page_bytes,
+};
