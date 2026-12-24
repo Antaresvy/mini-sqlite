@@ -54,10 +54,7 @@ impl FileStorage {
         let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             let err = io::Error::last_os_error();
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::EWOULDBLOCK) | Some(libc::EAGAIN)
-            ) {
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
                 return Err(Error::DatabaseLocked);
             }
             return Err(Error::Io(err));
