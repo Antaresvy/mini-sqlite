@@ -1,3 +1,4 @@
+pub mod balance;
 pub mod cell;
 pub mod cursor;
 pub mod page;
@@ -8,6 +9,10 @@ pub enum BtreeKind {
     Table,
     Index,
 }
+
+pub use balance::{
+    TableSplitResult, init_empty_table_root, table_btree_delete, table_btree_insert,
+};
 
 pub use cell::{
     IndexInteriorCellRef, IndexLeafCellRef, TableInteriorCellRef, TableLeafCellRef,
