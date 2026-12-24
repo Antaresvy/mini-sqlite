@@ -134,3 +134,32 @@ fn invalid_utf8_in_text_operations_fails_explicitly() {
         );
     }
 }
+
+#[test]
+fn one_extremum_with_two_rowid_spellings() {
+    for query in [
+        "SELECT v,max(id) FROM t HAVING max(rowid)>0",
+        "SELECT v,max(rowid) FROM t ORDER BY max(id)",
+    ] {
+        compare(&format!(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY,v); INSERT INTO t VALUES(1,'a'),(2,'b'); {query}"
+        ));
+    }
+}
+
+#[test]
+fn repeated_qualifier_requires_unique_column() {
+    let db = Database::open_in_memory().unwrap();
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)")
+        .unwrap();
+    assert!(db.execute("SELECT a.id FROM t a JOIN t a ON 1").is_err());
+}
+
+#[test]
+fn repeated_qualifier_resolves_disjoint_columns() {
+    for list in ["a.*", "a.y", "a.y,a.x"] {
+        compare(&format!(
+            "CREATE TABLE t(x);INSERT INTO t VALUES(7);CREATE TABLE s(y);INSERT INTO s VALUES(8);SELECT {list} FROM t a JOIN s a ON 1"
+        ));
+    }
+}

@@ -144,38 +144,24 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
 
     for item in &stmt.projection {
         match item {
-            SelectItem::Wildcard => {
+            SelectItem::Wildcard | SelectItem::TableWildcard(_) => {
+                // A qualifier may be shared by several sources. Expand all
+                // visible matches in FROM order, never hidden base names.
+                let start = projection.len();
                 for bt in &tables {
-                    for (ci, col) in bt.meta.columns.iter().enumerate() {
-                        projection.push((
-                            col.name.clone(),
-                            BoundExpr::Column(BoundColumnRef {
-                                scope_idx: bt.scope_idx,
-                                col_idx: ci,
-                                is_rowid_alias: col.is_rowid_alias,
-                                affinity: col.affinity,
-                                display_name: col.name.clone(),
-                            }),
-                        ));
+                    if let SelectItem::TableWildcard(name) = item
+                        && !bt.alias.eq_ignore_ascii_case(name)
+                    {
+                        continue;
+                    }
+                    for (i, col) in bt.meta.columns.iter().enumerate() {
+                        projection.push((col.name.clone(), bind_column_at(bt, i)));
                     }
                 }
-            }
-            SelectItem::TableWildcard(tname) => {
-                let bt = tables
-                    .iter()
-                    .find(|t| t.alias.eq_ignore_ascii_case(tname))
-                    .ok_or_else(|| Error::Schema(format!("no such table/alias: {tname}")))?;
-                for (ci, col) in bt.meta.columns.iter().enumerate() {
-                    projection.push((
-                        col.name.clone(),
-                        BoundExpr::Column(BoundColumnRef {
-                            scope_idx: bt.scope_idx,
-                            col_idx: ci,
-                            is_rowid_alias: col.is_rowid_alias,
-                            affinity: col.affinity,
-                            display_name: col.name.clone(),
-                        }),
-                    ));
+                if projection.len() == start
+                    && let SelectItem::TableWildcard(name) = item
+                {
+                    return Err(Error::Schema(format!("no such table/alias: {name}")));
                 }
             }
             SelectItem::Expr { expr, alias } => {
@@ -338,29 +324,31 @@ fn bind_expr_with_aliases(
         Expr::Literal(v) => Ok(BoundExpr::Literal(v.clone())),
         Expr::Boolean(v) => Ok(BoundExpr::Literal(Value::Integer(i64::from(*v)))),
         Expr::Column { table, name } => {
-            if let Some(tname) = table {
-                let bt = tables
-                    .iter()
-                    .find(|t| t.alias.eq_ignore_ascii_case(tname))
-                    .ok_or_else(|| Error::Schema(format!("no such table/alias: {tname}")))?;
-                resolve_column_in_table(bt, name)
-            } else {
-                let mut matches = Vec::new();
-                for bt in tables {
-                    if let Ok(bound) = resolve_column_in_table(bt, name) {
-                        matches.push(bound);
-                    }
+            let mut found = None;
+            for bt in tables {
+                if table
+                    .as_ref()
+                    .is_some_and(|t| !bt.alias.eq_ignore_ascii_case(t))
+                {
+                    continue;
                 }
-                match matches.len() {
-                    0 => aliases
-                        .iter()
-                        .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
-                        .map(|(_, expr)| expr.clone())
-                        .ok_or_else(|| Error::Schema(format!("no such column: {name}"))),
-                    1 => Ok(matches.into_iter().next().unwrap()),
-                    _ => Err(Error::Schema(format!("ambiguous column name: {name}"))),
+                if let Ok(column) = resolve_column_in_table(bt, name)
+                    && found.replace(column).is_some()
+                {
+                    return Err(Error::Schema(format!("ambiguous column name: {name}")));
                 }
             }
+            if let Some(column) = found {
+                return Ok(column);
+            }
+            if let Some(tname) = table {
+                return Err(Error::Schema(format!("no such column: {tname}.{name}")));
+            }
+            aliases
+                .iter()
+                .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+                .map(|(_, expr)| expr.clone())
+                .ok_or_else(|| Error::Schema(format!("no such column: {name}")))
         }
         Expr::Unary { op, expr } => Ok(BoundExpr::Unary {
             op: *op,
@@ -417,17 +405,27 @@ fn bind_expr_with_aliases(
     }
 }
 
+fn bind_column_at(bt: &BoundTable, index: usize) -> BoundExpr {
+    let col = &bt.meta.columns[index];
+    BoundExpr::Column(BoundColumnRef {
+        scope_idx: bt.scope_idx,
+        col_idx: index,
+        is_rowid_alias: col.is_rowid_alias,
+        affinity: col.affinity,
+        display_name: col.name.clone(),
+    })
+}
+
 fn resolve_column_in_table(bt: &BoundTable, col_name: &str) -> Result<BoundExpr> {
-    if let Some((ci, col)) = bt.meta.find_column(col_name) {
-        return Ok(BoundExpr::Column(BoundColumnRef {
-            scope_idx: bt.scope_idx,
-            col_idx: ci,
-            is_rowid_alias: col.is_rowid_alias,
-            affinity: col.affinity,
-            display_name: col.name.clone(),
-        }));
+    if let Some((i, _)) = bt.meta.find_column(col_name) {
+        return Ok(bind_column_at(bt, i));
     }
     if col_name.eq_ignore_ascii_case("rowid") {
+        // Use one identity for MAX(id) and MAX(rowid). A declared column
+        // actually named rowid was already resolved above and shadows it.
+        if let Some(i) = bt.meta.rowid_alias_col {
+            return Ok(bind_column_at(bt, i));
+        }
         return Ok(BoundExpr::Column(BoundColumnRef {
             scope_idx: bt.scope_idx,
             col_idx: usize::MAX,

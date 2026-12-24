@@ -235,3 +235,58 @@ fn active_writers_stop_when_log_names_no_longer_identify_their_locked_files() {
         assert!(db.close_for_handoff().is_err());
     }
 }
+
+#[test]
+fn recovered_commits_survive_checkpoint_failure_at_each_page_boundary() {
+    let mut count = 0;
+    for prefix in [false, true] {
+        for cp in [CheckpointMode::Truncate, CheckpointMode::Passive] {
+            for stage in 1..=5 {
+                for extent in [1, 4095, 4096, 6000, 8192, 11000, 12288] {
+                    let [main, jr, wal]: [Arc<FaultInjectionStorage>; 3] =
+                        std::array::from_fn(|_| Arc::new(FaultInjectionStorage::new()));
+                    let open = || {
+                        Database::open_with_storages(
+                            main.clone(),
+                            jr.clone(),
+                            wal.clone(),
+                            JournalMode::RollbackJournal,
+                        )
+                    };
+                    let db = open().unwrap();
+                    db.execute("CREATE TABLE a(v); CREATE TABLE b(v); INSERT INTO a VALUES(0); INSERT INTO b VALUES(0); PRAGMA journal_mode=WAL").unwrap();
+                    if prefix {
+                        db.execute("UPDATE b SET v=3").unwrap();
+                    }
+                    wal.set_fail_on_sync(Some(1));
+                    assert!(
+                        db.execute("BEGIN; UPDATE a SET v=10; UPDATE b SET v=11; COMMIT")
+                            .is_err()
+                    );
+                    drop(db);
+                    let rec = open().unwrap();
+                    match stage {
+                        1..=3 => main.set_fail_on_write(Some(stage)),
+                        4 => main.set_fail_on_set_len(Some(1)),
+                        _ => main.set_fail_on_sync(Some(1)),
+                    }
+                    assert!(rec.wal_checkpoint(cp).is_err());
+                    drop(rec);
+                    main.simulate_torn_write_and_power_loss(0, extent);
+                    wal.simulate_power_loss();
+                    jr.simulate_power_loss();
+                    let rec = open().unwrap();
+                    assert_eq!(
+                        rec.execute("SELECT a.v,b.v FROM a JOIN b ON 1")
+                            .unwrap()
+                            .to_sqlite_list(),
+                        "10|11"
+                    );
+                    rec.close_for_handoff().unwrap();
+                    count += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(count, 140);
+}
