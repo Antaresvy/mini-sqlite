@@ -163,3 +163,40 @@ fn repeated_qualifier_resolves_disjoint_columns() {
         ));
     }
 }
+#[test]
+fn star_must_not_silently_duplicate_an_ambiguous_binding() {
+    let db = Database::open_in_memory().unwrap();
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY);INSERT INTO t VALUES(1)")
+        .unwrap();
+    for list in ["u.*", "*"] {
+        assert!(
+            db.execute(&format!("SELECT {list} FROM t u JOIN t u ON 1"))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn like_exhaustive_small_strings() {
+    let mut inputs = vec![String::new()];
+    for n in 1..=3 {
+        for mut key in 0..4usize.pow(n) {
+            let mut word = String::new();
+            for _ in 0..n {
+                word.push(['a', 'A', '%', '_'][key % 4]);
+                key /= 4;
+            }
+            inputs.push(word);
+        }
+    }
+    assert_eq!(inputs.len(), 85);
+    let values = inputs
+        .iter()
+        .map(|s| format!("('{s}')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    compare(&format!(
+        "CREATE TABLE words(v TEXT); INSERT INTO words VALUES {values};
+        SELECT t.v LIKE p.v FROM words t JOIN words p ON 1 ORDER BY t.rowid,p.rowid"
+    ));
+}

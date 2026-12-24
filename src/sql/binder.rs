@@ -148,6 +148,7 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
                 // A qualifier may be shared by several sources. Expand all
                 // visible matches in FROM order, never hidden base names.
                 let start = projection.len();
+                let mut expanded = std::collections::HashSet::new();
                 for bt in &tables {
                     if let SelectItem::TableWildcard(name) = item
                         && !bt.alias.eq_ignore_ascii_case(name)
@@ -155,6 +156,16 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
                         continue;
                     }
                     for (i, col) in bt.meta.columns.iter().enumerate() {
+                        // Each star expands to qualified references. Reusing a
+                        // qualifier is valid only while each name stays unique.
+                        if !expanded
+                            .insert((bt.alias.to_ascii_lowercase(), col.name.to_ascii_lowercase()))
+                        {
+                            return Err(Error::Schema(format!(
+                                "ambiguous column name: {}.{}",
+                                bt.alias, col.name
+                            )));
+                        }
                         projection.push((col.name.clone(), bind_column_at(bt, i)));
                     }
                 }
