@@ -145,6 +145,9 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
     for item in &stmt.projection {
         match item {
             SelectItem::Wildcard | SelectItem::TableWildcard(_) => {
+                if tables.is_empty() && matches!(item, SelectItem::Wildcard) {
+                    return Err(Error::Schema("no tables specified".into()));
+                }
                 // A qualifier may be shared by several sources. Expand all
                 // visible matches in FROM order, never hidden base names.
                 let start = projection.len();
@@ -335,22 +338,38 @@ fn bind_expr_with_aliases(
         Expr::Literal(v) => Ok(BoundExpr::Literal(v.clone())),
         Expr::Boolean(v) => Ok(BoundExpr::Literal(Value::Integer(i64::from(*v)))),
         Expr::Column { table, name } => {
+            let matching_tables = || {
+                tables.iter().filter(|bt| {
+                    table
+                        .as_ref()
+                        .is_none_or(|t| bt.alias.eq_ignore_ascii_case(t))
+                })
+            };
+            // Resolve declared columns across the entire matching scope first.
+            // SQLite only considers an implicit ROWID when no actual column
+            // matches; an early hidden rowid in another table must not make a
+            // later explicit column named rowid ambiguous. Actual duplicate
+            // names (and multiple implicit rowids without any actual match)
+            // remain ambiguous.
             let mut found = None;
-            for bt in tables {
-                if table
-                    .as_ref()
-                    .is_some_and(|t| !bt.alias.eq_ignore_ascii_case(t))
-                {
-                    continue;
-                }
-                if let Ok(column) = resolve_column_in_table(bt, name)
-                    && found.replace(column).is_some()
+            for bt in matching_tables() {
+                if let Some((index, _)) = bt.meta.find_column(name)
+                    && found.replace(bind_column_at(bt, index)).is_some()
                 {
                     return Err(Error::Schema(format!("ambiguous column name: {name}")));
                 }
             }
             if let Some(column) = found {
                 return Ok(column);
+            }
+            if name.eq_ignore_ascii_case("rowid") {
+                let mut candidates = matching_tables();
+                if let Some(bt) = candidates.next() {
+                    if candidates.next().is_some() {
+                        return Err(Error::Schema(format!("ambiguous column name: {name}")));
+                    }
+                    return Ok(bind_implicit_rowid(bt));
+                }
             }
             if let Some(tname) = table {
                 return Err(Error::Schema(format!("no such column: {tname}.{name}")));
@@ -427,28 +446,19 @@ fn bind_column_at(bt: &BoundTable, index: usize) -> BoundExpr {
     })
 }
 
-fn resolve_column_in_table(bt: &BoundTable, col_name: &str) -> Result<BoundExpr> {
-    if let Some((i, _)) = bt.meta.find_column(col_name) {
-        return Ok(bind_column_at(bt, i));
+fn bind_implicit_rowid(bt: &BoundTable) -> BoundExpr {
+    // Use one identity for MAX(id) and MAX(rowid). The declared-column
+    // pass has already established that no real column named rowid matches.
+    if let Some(i) = bt.meta.rowid_alias_col {
+        return bind_column_at(bt, i);
     }
-    if col_name.eq_ignore_ascii_case("rowid") {
-        // Use one identity for MAX(id) and MAX(rowid). A declared column
-        // actually named rowid was already resolved above and shadows it.
-        if let Some(i) = bt.meta.rowid_alias_col {
-            return Ok(bind_column_at(bt, i));
-        }
-        return Ok(BoundExpr::Column(BoundColumnRef {
-            scope_idx: bt.scope_idx,
-            col_idx: usize::MAX,
-            is_rowid_alias: true,
-            affinity: TypeAffinity::Integer,
-            display_name: "rowid".into(),
-        }));
-    }
-    Err(Error::Schema(format!(
-        "no such column: {}.{}",
-        bt.alias, col_name
-    )))
+    BoundExpr::Column(BoundColumnRef {
+        scope_idx: bt.scope_idx,
+        col_idx: usize::MAX,
+        is_rowid_alias: true,
+        affinity: TypeAffinity::Integer,
+        display_name: "rowid".into(),
+    })
 }
 
 pub fn expr_contains_agg(expr: &BoundExpr) -> bool {

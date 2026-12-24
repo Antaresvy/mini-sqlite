@@ -224,42 +224,60 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_declared_type(&mut self) -> Result<String> {
-        let mut type_parts = Vec::new();
+        let start = self.peek().span.start;
+        let first_quoted = match self.peek_tok() {
+            Token::QuotedIdent(name) => Some(name.clone()),
+            _ => None,
+        };
+        let mut parts = 0usize;
         while self.peek_tok().is_identifier()
             && !self.at_ddl_word("CONSTRAINT")
             && !self.at_ddl_word("COLLATE")
             && !self.at_unsupported_column_clause()
         {
-            type_parts.push(self.expect_ident()?);
+            self.expect_ident()?;
+            parts += 1;
         }
-        let mut declared_type = type_parts.join(" ");
-        if !declared_type.is_empty() && self.eat(&Token::LParen) {
-            // SQLite type names may include one or two signed numeric parameters
-            // (e.g. DECIMAL(10,2)). They influence affinity text, not a CHECK.
-            declared_type.push('(');
+        if parts == 0 {
+            return Ok(String::new());
+        }
+        let has_parameters = self.eat(&Token::LParen);
+        if has_parameters {
+            // Validate one or two signed numeric parameters without rebuilding
+            // the declaration: SQLite affinity sees its original SQL span.
             for parameter in 0..2 {
-                if self.eat(&Token::Minus) {
-                    declared_type.push('-');
-                } else if self.eat(&Token::Plus) {
-                    declared_type.push('+');
+                if !self.eat(&Token::Minus) {
+                    self.eat(&Token::Plus);
                 }
                 let num = self.bump();
-                match num.token {
-                    Token::Integer(_) | Token::Float(_) => {
-                        declared_type.push_str(&self.src[num.span.start..num.span.end]);
-                    }
-                    _ => return Err(self.syntax_err("expected numeric type parameter")),
+                if !matches!(num.token, Token::Integer(_) | Token::Float(_)) {
+                    return Err(self.syntax_err("expected numeric type parameter"));
                 }
                 if parameter == 0 && self.eat(&Token::Comma) {
-                    declared_type.push(',');
-                } else {
-                    break;
+                    continue;
                 }
+                break;
             }
             self.expect(&Token::RParen, "')' after type parameters")?;
-            declared_type.push(')');
         }
-        Ok(declared_type)
+        if let Some(name) = first_quoted {
+            // A single quoted type is dequoted as one name, preserving its
+            // whitespace. SQLite's dequoting of a larger span can discard
+            // trailing tokens; do not guess its affinity or rowid alias.
+            // Also reject an explicitly empty/space-only quoted type: unlike
+            // an omitted type it has NUMERIC affinity, not BLOB.
+            if parts != 1 || has_parameters || name.trim().is_empty() {
+                return Err(Error::UnsupportedFeature(
+                    "complex or empty quoted column type".into(),
+                ));
+            }
+            return Ok(name);
+        }
+        // SQLite derives affinity from the raw declared-type span up to the
+        // final grammar token, including interior comments and whitespace.
+        // A comment after the last type token is not part of the declaration.
+        let end = self.tokens[self.pos - 1].span.end;
+        Ok(self.src[start..end].to_owned())
     }
 
     fn parse_table_columns(&mut self) -> Result<Vec<ColumnDef>> {
