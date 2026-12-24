@@ -140,13 +140,17 @@ def chapter_menu(chapters: list[dict], current: int | None) -> str:
     result = ['<a class="home-link' + (' current' if current is None else '') +
               '" href="index.html">书籍首页</a>']
     for label, name, numbers in PARTS:
-        result.append(f'<div class="part-label"><span>{label}</span>{name}</div>')
+        opened = " open" if current in numbers else ""
+        result.append(f'<details class="part-group"{opened}><summary class="part-label">'
+                      f'<span>{label}</span><strong>{name}</strong><i aria-hidden="true">›</i></summary>'
+                      '<div class="part-chapters">')
         for index in numbers:
             ch = chapters[index]
             active = ' class="current" aria-current="page"' if index == current else ""
             num = "序" if index == 0 else ("A" if index == 25 else "B" if index == 26 else f"{index:02d}")
             result.append(f'<a{active} href="{ch["path"]}"><span class="chapter-no">{num}</span>'
                           f'<span>{esc(chapter_title(ch))}</span></a>')
+        result.append('</div></details>')
     return "\n".join(result)
 
 
@@ -156,6 +160,7 @@ def shell(chapters, current, title, contents, sections=""):
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="用 Rust 实现 SQLite：从字节到并发事务。24 章渐进式数据库内核实战。">
+<meta name="theme-color" content="#f9f9fc">
 <title>{esc(title)} · Mini-SQLite</title>
 <link rel="stylesheet" href="reader.css">
 <script src="reader.js" defer></script>
@@ -163,10 +168,12 @@ def shell(chapters, current, title, contents, sections=""):
 <body data-chapter="{current if current is not None else 'home'}">
 <a class="skip" href="#main">跳到正文</a>
 <header class="topbar">
-  <button type="button" id="menu-toggle" aria-controls="sidebar" aria-expanded="false" aria-label="章节目录">☰</button>
-  <a class="brand" href="index.html"><span class="mark" aria-hidden="true">▦</span><span>Mini-SQLite <small>在线教材</small></span></a>
+  <div class="top-left">
+  <button type="button" id="menu-toggle" aria-controls="sidebar" aria-expanded="false" aria-label="显示或收起章节目录"><span class="menu-icon" aria-hidden="true"></span></button>
+  <a class="brand" href="index.html"><span class="mark" aria-hidden="true">m<span>.</span></span><span>Mini-SQLite <small>技术电子书</small></span></a>
+  </div>
   <div class="top-actions">
-    <button id="open-search" type="button" class="top-button" aria-label="搜索全书">⌕ <span>搜索全书</span><kbd>/</kbd></button>
+    <button id="open-search" type="button" class="top-button" aria-label="搜索全书"><span class="search-icon" aria-hidden="true"></span><span class="search-label">搜索全书</span><kbd>/</kbd></button>
     <a class="top-link" href="mini-sqlite-book.pdf">PDF</a>
     <a class="top-link github-link" href="{REPO}">GitHub ↗</a>
     <button id="theme-toggle" type="button" class="top-button icon" aria-label="切换阅读主题">◐</button>
@@ -205,22 +212,36 @@ def render_home(chapters: list[dict]) -> str:
                       f'<h2>{title}</h2></div><ul>{links}</ul></section>')
     main = f"""<div class="home-content">
     <section class="hero">
-      <div class="hero-label"><span></span> DATABASE INTERNALS <b> / </b> RUST 2024</div>
-      <h1>用 Rust 实现 SQLite</h1>
-      <p class="hero-subtitle">从字节到并发事务</p>
-      <p class="hero-lede">从一个真实 SQLite 数据库文件出发，逐步构建页式存储、B-Tree、SQL 编译器、字节码虚拟机与崩溃恢复机制。</p>
-      <div class="hero-actions"><a class="primary" href="{chapters[0]["path"]}">开始阅读&nbsp; →</a>
-      <a class="secondary" href="mini-sqlite-book.pdf" download>下载 PDF ↓</a>
-      <a class="text-action" href="{REPO}">浏览源码 ↗</a></div>
-      <a id="resume" class="resume" hidden></a>
+      <div class="hero-copy">
+        <div class="hero-label"><span></span> 开源技术电子书 <b>/</b> RUST 2024</div>
+        <h1>用 Rust 实现<br class="desktop-break"> SQLite</h1>
+        <p class="hero-subtitle">从字节到并发事务</p>
+        <p class="hero-lede">从一个真实的数据库文件出发，亲手构建页式存储、B-Tree、SQL 编译器、字节码虚拟机与崩溃恢复机制。</p>
+        <div class="hero-actions"><a class="primary" href="{chapters[0]["path"]}">开始阅读 <span>→</span></a>
+        <a class="secondary" href="mini-sqlite-book.pdf" download>下载 PDF <span>↓</span></a>
+        <a class="text-action" href="{REPO}">源码 ↗</a></div>
+        <a id="resume" class="resume" hidden></a>
+      </div>
+      <div class="book-cover" aria-label="Mini-SQLite 封面：从 SQL 到持久化存储">
+        <div class="cover-kicker"><span>MINI-SQLITE</span><span>01 — 24</span></div>
+        <div class="cover-title">DATABASE<br>INTERNALS<span>.</span></div>
+        <div class="cover-stack" aria-hidden="true">
+          <div><span class="cover-index">01</span><span>SQL</span><span>Parser</span></div>
+          <div><span class="cover-index">02</span><span>VDBE</span><span>VM</span></div>
+          <div><span class="cover-index">03</span><span>B-TREE</span><span>Storage</span></div>
+          <div><span class="cover-index">04</span><span>WAL</span><span>Recovery</span></div>
+        </div>
+        <div class="cover-footer"><span>FROM BYTES TO TRANSACTIONS</span><span>RUST</span></div>
+      </div>
     </section>
     <div class="stats"><div><strong>24</strong><span>渐进章节</span></div>
-      <div><strong>06</strong><span>核心篇章</span></div>
+      <div><strong>6</strong><span>核心篇章</span></div>
       <div><strong>Rust</strong><span>真实代码实验</span></div>
       <div><strong>SQLite</strong><span>文件格式与 SQL 子集</span></div></div>
     <div class="note"><strong>修订候选稿 · {EDITION.upper()}</strong><p>教学工程，待独立复审；通过测试不等同于生产安全保证。在线版与仓库中原始教材内容同步。</p></div>
-    <div class="section-heading"><span class="eyebrow">TABLE OF CONTENTS</span><h2>全书目录</h2><p>从前言开始，按章节独立检出、运行并验证代码。</p></div>
-    <div class="part-grid">{''.join(groups)}</div>
+    <div class="section-heading"><span class="eyebrow">目录 / CONTENTS</span><h2>从第一字节开始</h2><p>六篇连续的课程，每一章都有独立源码和可运行实验。</p></div>
+    <a class="preface-link" href="{chapters[0]["path"]}"><small>序言</small><span>{esc(chapter_title(chapters[0]))}</span><b>→</b></a>
+    <div class="contents-list">{''.join(groups)}</div>
     <section class="appendices"><h2>参考与速查</h2>
       <a href="{chapters[25]["path"]}">{esc(chapters[25]["title"])}</a>
       <a href="{chapters[26]["path"]}">{esc(chapters[26]["title"])}</a></section>
@@ -240,13 +261,17 @@ def render_chapter(chapters: list[dict], ch: dict, tags: dict[int, str]) -> str:
             f'<strong>{esc(chapter_title(chapters[i - 1]))}</strong></a>') if i > 0 else '<a class="prev" href="index.html"><small>← 返回</small><strong>书籍首页</strong></a>'
     next_link = (f'<a class="next" href="{chapters[i + 1]["path"]}"><small>下一章 →</small>'
                  f'<strong>{esc(chapter_title(chapters[i + 1]))}</strong></a>') if i + 1 < len(chapters) else '<a class="next" href="index.html"><small>阅读完成 →</small><strong>返回目录</strong></a>'
-    sections = '<div class="section-inner"><div class="eyebrow">本章内容</div><nav aria-label="本章小节">' + "".join(
-        f'<a class="depth-{level}" href="#{aid}">{esc(label)}</a>'
-        for level, aid, label in ch["headings"] if level > 1) + '</nav><a class="back-top" href="#main">↑ 返回顶部</a></div>'
+    nav_links = "".join(f'<a class="depth-{level}" href="#{aid}">{esc(label)}</a>'
+                        for level, aid, label in ch["headings"] if level > 1)
+    sections = '<div class="section-inner"><div class="eyebrow">本章内容</div><nav aria-label="本章小节">' + nav_links + '</nav><a class="back-top" href="#main">↑ 返回顶部</a></div>'
+    inline = '<details class="inline-outline"><summary>本章内容</summary><nav aria-label="本章小节">' + nav_links + '</nav></details>'
+    article = ch["content"].replace("</h1>", "</h1>" + inline, 1)
+    kind = f"CHAPTER {i:02d} / 24" if 1 <= i <= 24 else "PREFACE" if i == 0 else f"APPENDIX {'A' if i == 25 else 'B'}"
     content = f"""<div class="reader">
-      <div class="breadcrumb"><a href="index.html">首页</a><span> / </span>{esc(scope)}<span> / </span>{i:02d}</div>
-      <div class="chapter-tools">{''.join(controls)}</div>
-      <article class="prose">{ch["content"]}</article>
+      <div class="breadcrumb"><a href="index.html">书籍首页</a><span> / </span>{esc(scope)}</div>
+      <div class="reading-meta"><span class="chapter-kicker">{kind}</span><div class="chapter-tools">{''.join(controls)}
+        <div class="font-controls" role="group" aria-label="正文字号"><button type="button" id="font-decrease" aria-label="缩小正文字号">A−</button><button type="button" id="font-increase" aria-label="放大正文字号">A+</button></div></div></div>
+      <article class="prose">{article}</article>
       <nav class="pager" aria-label="章节切换">{prev}{next_link}</nav>
       <footer class="book-footer">Mini-SQLite · {EDITION.upper()} 候选稿 · <a href="mini-sqlite-book.pdf">完整 PDF</a></footer>
     </div>"""

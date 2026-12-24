@@ -13,15 +13,55 @@ $("theme-toggle").addEventListener("click", () => {
   store.set("theme", root.dataset.theme);
 });
 
+const home = document.body.dataset.chapter === "home";
+const narrow = matchMedia("(max-width: 760px)");
+let desktopOpen = store.get("sidebar") !== "closed";
+const drawer = () => home || narrow.matches;
 function setMenu(open) {
-  document.body.classList.toggle("menu-open", open);
+  const overlay = drawer();
+  document.body.classList.toggle("menu-open", overlay && open);
+  document.body.classList.toggle("sidebar-hidden", !desktopOpen);
   $("menu-toggle").setAttribute("aria-expanded", String(open));
-  $("backdrop").hidden = !open;
+  $("backdrop").hidden = !overlay || !open;
+  $("sidebar").inert = !open;
 }
-$("menu-toggle").addEventListener("click", () => setMenu(!document.body.classList.contains("menu-open")));
-$("backdrop").addEventListener("click", () => setMenu(false));
-document.querySelectorAll("#sidebar a").forEach(a => a.addEventListener("click", () => setMenu(false)));
-document.addEventListener("keydown", e => { if (e.key === "Escape") setMenu(false); });
+function resetMenu() { setMenu(drawer() ? false : desktopOpen); }
+resetMenu();
+$("menu-toggle").addEventListener("click", () => {
+  if (drawer()) setMenu(!document.body.classList.contains("menu-open"));
+  else {
+    desktopOpen = !desktopOpen;
+    store.set("sidebar", desktopOpen ? "open" : "closed");
+    setMenu(desktopOpen);
+  }
+});
+narrow.addEventListener("change", resetMenu);
+$("backdrop").addEventListener("click", () => { if (drawer()) setMenu(false); });
+document.querySelectorAll("#sidebar a").forEach(a => a.addEventListener("click", () => {
+  if (drawer()) setMenu(false);
+}));
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && drawer() && document.body.classList.contains("menu-open")) {
+    setMenu(false); $("menu-toggle").focus();
+  }
+});
+const fontDown = $("font-decrease"), fontUp = $("font-increase");
+if (fontDown && fontUp) {
+  let font = Number(store.get("font")) || 16;
+  function applyFont() {
+    font = Math.max(14, Math.min(22, font));
+    root.style.setProperty("--reader-font", font + "px");
+    fontDown.disabled = font === 14;
+    fontUp.disabled = font === 22;
+    store.set("font", String(font));
+  }
+  fontDown.addEventListener("click", () => { font--; applyFont(); });
+  fontUp.addEventListener("click", () => { font++; applyFont(); });
+  applyFont();
+}
+document.querySelectorAll(".inline-outline a").forEach(a => a.addEventListener("click", () => {
+  a.closest("details").open = false;
+}));
 const activeChapter = document.querySelector(".chapter-menu [aria-current=page]");
 if (activeChapter) {
   // Scroll only the chapter sidebar, never the reader itself.

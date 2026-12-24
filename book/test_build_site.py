@@ -90,6 +90,19 @@ class OnlineBookTests(unittest.TestCase):
         self.assertIn("<ul>", excerpt)
         self.assertEqual(excerpt.count("<li>"), 3)
 
+    def test_editorial_cover_and_reader_navigation(self):
+        home = self.pages["index.html"]
+        chapter = self.pages["ch12-pratt-parser.html"]
+        self.assertIn('class="book-cover"', home)
+        self.assertIn('class="contents-list"', home)
+        self.assertIn('class="part-group" open', chapter)
+        self.assertEqual(chapter.count('class="part-group"'), 8)
+        self.assertIn('class="inline-outline"', chapter)
+        self.assertIn('id="font-decrease"', chapter)
+        self.assertIn('id="font-increase"', chapter)
+        self.assertIn('aria-controls="sidebar"', chapter)
+        self.assertIn('class="reading-meta"', chapter)
+
     def test_navigation_and_no_external_assets(self):
         home = self.pages["index.html"]
         self.assertIn("ch01-hex-repl.html", home)
