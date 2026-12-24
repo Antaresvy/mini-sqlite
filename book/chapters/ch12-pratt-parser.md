@@ -7,7 +7,7 @@
 本章我们将构建 SQL 编译器的第二道核心关卡：**语法分析器（Parser）**，由 `src/sql/ast.rs`（强类型抽象语法树）和 `src/sql/parser.rs`（混合解析引擎）共同构成：
 - **外层语句（DDL / DML / 事务控制）**：采用直观、易调试的**递归下降（Recursive Descent）**解析 `CREATE TABLE`、`CREATE INDEX`、`DROP TABLE`、`INSERT`、`SELECT`（含 `JOIN` / `GROUP BY` / `HAVING` / `ORDER BY` / `LIMIT` / `OFFSET`）、`UPDATE`、`DELETE`、`BEGIN/COMMIT/ROLLBACK`、`EXPLAIN`、`PRAGMA`；
 - **内层表达式（Expressions）**：采用优雅、无左递归膨胀的 **Pratt 运算符优先级解析（Top-Down Operator Precedence Parsing）**，用一张 15 行的绑定力表统一处理一元前缀、二元中缀与 `IS [NOT] NULL` 后缀运算符；
-- **SQLite 兼容契约守卫**：利用第 11 章的 `Span` 字节偏移原样提取 `raw_sql` 写入 `sqlite_schema`，并在 `CREATE TABLE` 执行边界主动拦截隐式 `UNIQUE` / `INT PRIMARY KEY` 自动索引陷阱，确保永不产出损坏的 `.db` 文件。
+- **SQLite 兼容契约守卫**：利用第 11 章的 `Span` 字节偏移原样提取 `raw_sql` 写入 `sqlite_schema`，并在 `CREATE TABLE` 执行边界主动拦截隐式 `UNIQUE` / `INT PRIMARY KEY` 自动索引陷阱，避免已知的隐式索引遗漏问题。
 
 ---
 
@@ -327,7 +327,7 @@ impl<'a> Parser<'a> {
 
 ### 捕获 `raw_sql` 字节切片存入 `sqlite_schema`
 
-在 SQLite 中，`sqlite_schema` 的第 5 列 `sql` 存储的是**建表/建索引的原始 DDL 文本**（去掉末尾分号）。当用户写 `CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);` 时，我们完全不需要把 AST 费力地重新 pretty-print 成字符串，只需在 `parse_create` 开头记录 `start_byte = self.peek().span.start`，在末尾吃掉闭合括号 `end_tok = self.expect(&Token::RParen, "')'")?` 后，直接对源码做切片：
+在 SQLite 中，`sqlite_schema` 的第 5 列 `sql` 存储的是**可重解析的 CREATE DDL 文本**，官方会规范化一部分 DDL（例如 `create table if not exists t(v)` 存为 `CREATE TABLE t(v)`）。mini 保存经验证的输入片段，不承诺与官方目录字节完全相同。当用户写 `CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);` 时，我们完全不需要把 AST 费力地重新 pretty-print 成字符串，只需在 `parse_create` 开头记录 `start_byte = self.peek().span.start`，在末尾吃掉闭合括号 `end_tok = self.expect(&Token::RParen, "')'")?` 后，直接对源码做切片：
 
 ```rust
     fn parse_create(&mut self) -> Result<Statement> {
@@ -740,7 +740,31 @@ cargo test --offline --locked --test schema_dml_regression index_type_is_parsed_
         }
 ```
 
-随后 `parse_select` 按 SQL 标准子句顺序依次解析 `FROM`、`[INNER | LEFT [OUTER]] JOIN ... ON ...`、`WHERE`、`GROUP BY`、`HAVING`、`ORDER BY ... [ASC | DESC]`、`LIMIT`、`OFFSET`，把每一段表达式都委托给 `self.parse_expr(0)?`。
+随后 `parse_select` 依次解析 `FROM`、`[INNER | LEFT [OUTER]] JOIN ... ON ...`、`WHERE`、`GROUP BY`、`HAVING`、`ORDER BY ... [ASC | DESC]`、`LIMIT`、`OFFSET`，把每一段表达式都委托给 `self.parse_expr(0)?`。
+
+**V9 复核：保证子句依赖，而不只是排列顺序。** 第十轮审查发现 v8 会静默接受无 FROM 的 JOIN 和无 LIMIT 的 OFFSET。现在 `src/sql/parser.rs` 在识别 JOIN 子句及 OFFSET 子句时分别验证前置条件：
+
+```rust
+// 位于 JOIN 循环的 kind 判定之后、读取右表之前。
+if from.is_none() {
+    return Err(self.syntax_err("JOIN requires a FROM clause"));
+}
+let right = self.parse_table_ref()?;
+self.expect(&Token::On, "ON")?;
+```
+
+```rust
+let offset = if self.eat(&Token::Offset) {
+    if limit.is_none() {
+        return Err(self.syntax_err("OFFSET requires a LIMIT clause"));
+    }
+    Some(self.parse_expr(0)?)
+} else {
+    None
+};
+```
+
+独立对照 SQLite 3.55.0，`SELECT 1 JOIN missing_table ON 0;`、`SELECT 1 LEFT JOIN missing_table ON 1;` 与 `SELECT 1 OFFSET 1;` 均被拒绝，不再悄悄丢掉 JOIN 或偏移。其余语法仍受本书的 SQL 子集限制。注意这里检查的是 **是否写出了 LIMIT 子句**，不是 LIMIT 数值是否非负。所以 `LIMIT -1 OFFSET 1` 合法，负 LIMIT 在 Binder 中才归一化为不限制行数。完整引擎回归见 `cargo test --offline --locked --test v9_sql` 的 `joins_require_a_from_clause_even_for_constant_projection` 与 `offset_requires_a_limit_clause`。
 
 ---
 
@@ -825,13 +849,14 @@ x = y < z                  1 + 2 || 3
                 self.bump();
                 Expr::Literal(Value::Null)
             }
-            Token::True => {
+            // TRUE/FALSE are identifiers, except that a bare spelling
+            // may fall back to a boolean literal during name resolution.
+            Token::Ident(name)
+                if (name.eq_ignore_ascii_case("true") || name.eq_ignore_ascii_case("false"))
+                    && !matches!(self.peek_ahead(1), Token::Dot | Token::LParen) =>
+            {
                 self.bump();
-                Expr::Boolean(true)
-            }
-            Token::False => {
-                self.bump();
-                Expr::Boolean(false)
+                Expr::Boolean(name.eq_ignore_ascii_case("true"))
             }
             Token::Plus => {
                 self.bump();
@@ -842,18 +867,31 @@ x = y < z                  1 + 2 || 3
             }
             Token::Minus => {
                 self.bump();
-                // SQLite recognizes the exact decimal spelling of i64::MIN.
+                // SQLite recognizes the exact decimal spelling of i64::MIN,
+                // including an operand wrapped in parentheses or unary plus.
                 // A general Float token may round to the same value, so check
-                // the original token text before treating it as an INTEGER.
-                let span = self.peek().span;
-                if matches!(self.peek_tok(), Token::Float(_))
-                    && self.src[span.start..span.end].trim_start_matches('0')
-                        == "9223372036854775808"
+                // the tokens consumed by the operand, not merely its f64 value.
+                let start = self.pos;
+                let rhs = self.parse_expr(70)?;
+                let mut magnitude_seen = false;
+                let exact_magnitude = self.tokens[start..self.pos].iter().all(|token| match token
+                    .token
                 {
-                    self.bump();
+                    Token::LParen | Token::RParen | Token::Plus => true,
+                    Token::Float(_)
+                        if !magnitude_seen
+                            && self.src[token.span.start..token.span.end]
+                                .trim_start_matches('0')
+                                == "9223372036854775808" =>
+                    {
+                        magnitude_seen = true;
+                        true
+                    }
+                    _ => false,
+                }) && magnitude_seen;
+                if exact_magnitude {
                     Expr::Literal(Value::Integer(i64::MIN))
                 } else {
-                    let rhs = self.parse_expr(70)?;
                     Expr::Unary {
                         op: UnaryOp::Neg,
                         expr: Box::new(rhs),
@@ -1006,8 +1044,22 @@ fn infix_binding_power(tok: &Token) -> Option<(BinaryOp, u8, u8)> {
 
 同时，在 `Catalog::load`（`src/catalog/schema.rs`）打开外部 `.db` 文件时，如果检测到官方 `sqlite3` 生成的 `sql IS NULL` 的 `sqlite_autoindex_*` 记录，也会对称地返回 `Error::UnsupportedFeature`，严守“绝不静默破坏数据”的工程红线。
 
-> **💡 SQLite 内核揭秘：为什么 `TRUE` 和 `FALSE` 在 AST 里直接变成了 `Value::Integer(1)` 和 `Value::Integer(0)`？**
-> SQLite 没有独立的 Boolean 存储类！在 SQLite 3.23.0 引入 `TRUE`/`FALSE` 关键字之前，人们一直用 `1` 和 `0` 表示布尔值；引入后，官方文档明确规定 `TRUE` 就是整数字面量 `1` 的语法糖，`FALSE` 就是 `0` 的语法糖。你可以用官方 `sqlite3` 验证：`SELECT typeof(TRUE), TRUE + 1;` 输出 `integer|2`。但 AST 不应该提前丢失词法区别：GROUP BY TRUE 是布尔常量，GROUP BY 1 是第一个结果列的序号。因此 V3 Parser 将真值保留为 `Expr::Boolean`，绑定器再生成整数 1/0 的运行期 Value。一元 `+` 也保留为独立 AST 节点，既支持 GROUP BY +1，又可在普通表达式中消除列亲和性。对于 `-9223372036854775808`，检查负号后 Token 的原始十进制拼写以产生精确的 i64::MIN；不能仅检查已经丢失精度的 Float 值。
+> **💡 SQLite 内核揭秘：为什么 TRUE/FALSE 不应当在词法阶段直接变成整数？**
+>
+> SQLite 没有独立的 Boolean 存储类。未绑定到名称的 TRUE/FALSE 可表示整数 1/0，但实际列名、限定列名和结果别名必须优先依照各子句的解析规则处理。因此 v8 Lexer 不再生成独立 True/False Token，Parser 仅对未限定、非函数名的裸拼写构造 `Expr::Boolean`。Binder 发现真实列或别名时，不直接返回整数，而是重新走正常名字绑定；没有名称时才作为布尔字面量。GROUP BY TRUE 是布尔常量（除非实际名字遮蔽），GROUP BY 1 则是第一个结果列的序号。
+
+两引擎运行真实 SQL：
+
+```sql
+CREATE TABLE t(true INTEGER,false INTEGER);
+INSERT INTO t VALUES(9,8);
+SELECT true,false FROM t;
+SELECT TRUE,FALSE;
+```
+
+第一条 SELECT 的行值为 9|8，第二条（无 FROM）为 1|0。普通列与布尔回退的区别也会影响 JOIN ON、GROUP BY 与 ORDER BY。最终版用 `cargo test --offline --locked --test v8_sql` 验证包含布尔别名与真实输入列优先级的多处回归。
+
+另一个词法与语义协作的边界是 i64 最小值：`-9223372036854775808` 的正数部分在 Lexer 中已成为 Float。v8 Parser 根据右操作数**已消费的完整 token 原始拼写**识别只有括号或一元正号包裹的精确十进制 magnitude，而不是只检查下一个 token 的 f64。否则 `-(9223372036854775808)` 与 `-+9223372036854775808` 会丢失整数类型，近邻的超界整数字面量亦可能由于 f64 舍入被误判。真实 SQLite 和 v8 对这两个表达式均返回精确整数下界；可运行 `cargo test --offline --locked --test v8_sql signed_minimum_literal`，其中还检查关闭交接后由 SQLite 读取的真实类型，不能仅凭打印的数字判断。这里的整数**字面量**解析与 DML 的主键类型校验是不同机制。v9 进一步修复了由 TEXT 转换后仍为 REAL 的负零与最小整数边界不得赋给 INTEGER PRIMARY KEY 的规则；真正的 REAL -0.0 与 -2^63 则可赋值（见第 15 章）。这不意味着完整 SQLite 的全部类型和约束语法都已实现。
 
 ---
 
@@ -1073,7 +1125,7 @@ fn parser_precedence_and_raw_sql_capture() {
 
 本章对应教学标签：**`ch12`**。我们在 `src/sql/ast.rs` 与 `src/sql/parser.rs` 中完成了从扁平 Token 流到结构化 AST 的跨越：
 - 用 `Box<Expr>` 解决了 Rust 递归枚举 `E0072` 问题，定义了覆盖 DDL/DML/查询全子句的强类型 AST；
-- 用递归下降处理外层语句与 `t.*` 前瞻消歧，并借助 `Span` 字节偏移零拷贝捕获 `raw_sql`；
+- 用递归下降处理外层语句与 `t.*` 前瞻消歧，并借助 `Span` 字节偏移截取 `raw_sql` 并复制为有所有权的 String；
 - 用一张 15 行的 Pratt 绑定力表优雅处理了算术、拼接、比较、`IS [NOT] NULL` 后缀、`NOT`/`-` 前缀以及 `AND`/`OR` 优先级；
 - 在建表边界严密拦截隐式 `sqlite_autoindex_*` 陷阱，守住了二进制互操作底线。
 
@@ -1163,6 +1215,50 @@ fn declared_type_retains_sql_span_and_rejects_unsound_quoted_forms() {
     assert_eq!(table.columns[0].declared_type, "FOO /* TEXT */ BAR");
     assert!(parse_one_statement(r#"CREATE TABLE t(x "FOO" "TEXT")"#).is_err());
     assert!(parse_one_statement(r#"CREATE TABLE t(x "")"#).is_err());
+}
+
+#[test]
+fn exact_minimum_and_contextual_boolean_parse() {
+    use mini_sqlite::{
+        sql::{Expr, ast::SelectItem},
+        types::Value,
+    };
+    let Statement::Select(q) =
+        parse_one_statement("SELECT -(+9223372036854775808), true, t.false FROM t").unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        &q.projection[0],
+        SelectItem::Expr {
+            expr: Expr::Literal(Value::Integer(i64::MIN)),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &q.projection[1],
+        SelectItem::Expr {
+            expr: Expr::Boolean(true),
+            ..
+        }
+    ));
+    assert!(
+        matches!(&q.projection[2],SelectItem::Expr{expr:Expr::Column{table:Some(t),name},..} if t=="t"&&name=="false")
+    );
+    assert!(parse_one_statement("CREATE TABLE t(true INTEGER,false TEXT)").is_ok());
+}
+
+#[test]
+fn join_and_offset_require_their_own_leading_clauses() {
+    for sql in [
+        "SELECT 1 JOIN missing_table ON 0",
+        "SELECT 1 LEFT JOIN missing_table ON 1",
+        "SELECT 1 OFFSET 1",
+    ] {
+        assert!(parse_one_statement(sql).is_err(), "{sql}");
+    }
+    assert!(parse_one_statement("SELECT 1 LIMIT -1 OFFSET 1").is_ok());
+    assert!(parse_one_statement("SELECT a.x FROM a JOIN b ON a.x=b.y").is_ok());
 }
 ```
 

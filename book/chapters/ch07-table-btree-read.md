@@ -16,15 +16,13 @@
 
 ### 为什么内部页绝不存行数据？算一笔扇出（Fanout）账！
 
-假设每行平均 200 字节。如果内部页也存完整行数据（普通 B-Tree），一个 4096 字节的内部页最多放 `4084 / 206 ≈ 19` 个分支；要存 1000 万行数据需要 6~7 层树高。
+假设每行平均 200 字节，忽略溢出，按每行约 206 字节的页内成本估算，一个普通 4096B 叶页最多容纳约 19 行。若内部页也存完整行数据，扇出同样会受行大小制约。
 
-而在 SQLite 的 **Table B+Tree** 中，一个 `TableInterior` Cell 只有 `[left_child: 4B][key: varint_i64]`（通常仅 5~9 字节），加上 2 字节指针槽位，每条路由项仅占 **7~11 字节**！因此一个 4096 字节的内部页能容纳约 **400~500 个子页分支**：
-- **树高 = 1（仅 1 个叶页）**：约 20~200 行；
-- **树高 = 2（1 个根内部页 + ~450 个叶页）**：约 1 万~9 万行；
-- **树高 = 3（根 → 中间层 → 叶层）**：超过 **400 万~4000 万行**（数百 GB 数据）！
-- **树高 = 4**：轻松突破 **TB 级**！
+SQLite 的 **Table B+Tree** 中，内部 Cell 只有 4 字节左子页指针和 1–9 字节 RowId Varint，再加 2 字节槽位：每条路由项共占 **7–15 字节**，负 RowId 的 Varint 固定为 9 字节。内部页页头为 12 字节，普通页有 4084 字节可放这些项；若每项 9 字节，最多放 453 个 Cell，另有最右子页，最多 454 个分支。这是满载估算，不是每页的实际利用率或固定扇出。
 
-这就是为什么 `src/storage/btree/page.rs` 中将最大深度上限设为 `MAX_BTREE_DEPTH = 32`——任何合法的 SQLite 表树高几乎不可能超过 8 层，32 层已经足够安全地兜住所有损坏文件引起的环路！
+若每层按约 450 分支、每叶约 19 行估算：树高 2 可存约 8550 行，树高 3 可达约 385 万行（仅行数据约 770MB）。实际树高取决于数据大小、RowId 编码、页面利用率以及溢出页分布，因此不能从行数直接保证具体页数或树高。
+
+`MAX_BTREE_DEPTH = 32` 是 mini-sqlite 的保护性深度上限。它限制一次下潜的路径长度；其他校验还需要检查重复页引用、页型、路由范围和叶页深度。Page 1 特殊虚根规则见第 9–10 章。
 
 ### Table B+Tree 路由不变量（极其重要！）
 
@@ -219,10 +217,10 @@ fn scan_recursive(reader: &impl PageReader, pid: PageId, out: &mut Vec<Row>) -> 
 }
 ```
 
-递归写法在真实的数据库执行引擎（尤其是第 14 章的 VDBE 虚拟机与第 18 章的 Nested Loop Join）中存在**三个无法调和的硬伤**：
+递归写法在真实的数据库执行引擎（尤其是第 14 章的 VDBE 虚拟机与第 18 章的 Nested Loop Join）中存在**三个实际问题**：
 
 1. **无法暂停与恢复（Not Suspendable）**：
-   设想用户执行 `SELECT * FROM logs LIMIT 5;`，或者在 Join 中驱动表每吐出 1 行就需要探测一次内表。递归函数一旦开始就会一口气把几百万行全部物化到 `Vec` 里，瞬间撑爆内存，根本无法做到 Volcano / VDBE 级别的**拉取式流执行（Pull-based Streaming）**——执行引擎需要的是 `cursor.rewind()` → `cursor.current_row()` → `cursor.advance()` 这样随时可暂停的状态机！
+   设想用户执行 `SELECT * FROM logs LIMIT 5;`，或者在 Join 中驱动表每吐出 1 行就需要探测一次内表。上面的朴素递归函数一旦开始便会把所有行物化到 `Vec` 里，瞬间撑爆内存，根本无法做到 Volcano / VDBE 级别的**拉取式流执行（Pull-based Streaming）**——执行引擎需要的是 `cursor.rewind()` → `cursor.current_row()` → `cursor.advance()` 这样随时可暂停的状态机！
 2. **Rust 借用生命周期的“自引用陷阱”**：
    有人想把游标写成 `struct Cursor<'a> { pager: &'a Pager, pages: Vec<SlottedPageRef<'a>> }`。很快 Rust 借用检查器就会无情拒绝你：
    - 第一，如果游标长期持有 `&'a Pager` 或 `&'a mut WriteTx` 的借用，那么在 `UPDATE t SET x = x + 1` 或 `DELETE` 期间，游标和写事务无法同时共存；
@@ -359,7 +357,7 @@ pub struct TableBtreeCursor {
 
 请留意第 141~151 行对 **空叶页（`count == 0`）** 的妥善处理：
 - 如果整张表是空的（根页本身是 `0` 条 Cell 的空叶页），`advance_from_exhausted_leaf()` 会弹出栈帧、置 `self.exhausted = true` 并优雅返回 `Ok(false)`；
-- 如果外部 `sqlite3` 数据库在大量删除后暂时留下了一个空叶页，游标也不会错误地停在空页上，而是自动向右爬升并跳过它，直到找到下一个非空叶页！
+- 当前游标也有跳过空叶页的防御分支。不过普通非根空叶不是合法的已提交树结构；最终引擎的完整性检查明确报告它。Page 1 唯一的特殊情况是零 Cell **内部**虚根指向非空子页，并非普通非根空叶合法。
 
 ### 3. 单步前进与回溯爬升：`advance()` & `advance_from_exhausted_leaf()`
 
@@ -415,7 +413,7 @@ pub struct TableBtreeCursor {
 - **跨页回溯路径**：叶页耗尽后，沿着 `stack` 向上弹出已走完的帧；遇到第一个还有右侧兄弟分支的内部页（`next_slot <= frame.cell_count`），当 `next_slot < cell_count` 时取 `cell[next_slot].left_child`，当 `next_slot == cell_count` 时取 `right_most_child`，把更新后的 `frame` 压回栈，再调用 `descend_leftmost()` 一路下潜到新子树的最左叶页！
 
 > **💡 SQLite 内核揭秘：SQLite 的 B+Tree 叶页之间没有“双向链表兄弟指针”！**
-> 许多教材（如 MySQL InnoDB）会在每个 B+Tree 叶页头部放 `prev_leaf` 和 `next_leaf` 指针，便于范围扫描直接横向跳跃。但 **SQLite 的叶页头只有 8 字节，根本没有兄弟指针！** 原因有二：其一，省去了叶页分裂/合并时额外修改左右相邻叶页并写入日志的 I/O 开销；其二，所有内部祖先页本来就常驻在显式栈 `stack`（和 Pager Cache）的 RAM 里，向上回溯一层再下潜到下一个兄弟叶页的 CPU 开销只有几十纳秒，几乎零成本！
+> 许多教材（如 MySQL InnoDB）会在每个 B+Tree 叶页头部放 `prev_leaf` 和 `next_leaf` 指针，便于范围扫描直接横向跳跃。但 **SQLite 的叶页头只有 8 字节，根本没有兄弟指针！** 原因有二：其一，省去了叶页分裂/合并时额外修改左右相邻叶页并写入日志的 I/O 开销；其二，所有内部祖先页本来就常驻在显式栈 `stack`（和 Pager Cache）的 RAM 里，向上回溯一层再下潜到下一个兄弟叶页的 不必额外维护叶页链指针，但跨页访问的成本仍取决于缓存、页面校验和 I/O！
 
 ### 4. 范围起点二分定位：`seek_ge()`
 
@@ -627,12 +625,12 @@ pub fn max_table_rowid(reader: &impl PageReader, root_page: PageId) -> Result<Op
 }
 ```
 
-看看这个效率：哪怕表里有 1000 万行，查找最大 `rowid` 只需要读 **3 个页面**（树高 = 3），且在叶页中直接 $O(1)$ 读取 `count - 1` 槽位，完全不需要二分查找！此外，我们在第 10 章删除合并节点后刷新父节点分隔键时，也会反复用到 `max_table_rowid()`。
+例如树高恰好为 3 时，查找最大 `rowid` 只需访问 3 个树页。定位最后一条 Cell 不用二分，但进入每页时 `SlottedPageRef::parse` 仍会检查各槽位与 freeblock 链，因此 O(h) 描述页访问量，而不是保证每页全部解析成本为 O(1)。此外，我们在第 10 章删除合并节点后刷新父节点分隔键时，也会反复用到 `max_table_rowid()`。
 
 
 ### 3. 两种极值状态：最大值存在与行号空间饱和
 
-自动 rowid 分配依赖这个最大值查询，但 `None` 表示空表，而某个最大值无法加一不表示空表。第 15 章 V4 修复将它们拆开。若最大值等于 i64::MAX，则改用最多 100 次随机正整数探测；游标的 `seek_ge` 与 `current_rowid` 可以在不解码整条 Record 载荷的情况下判定候选是否已占用。生成随机候选不应直接取代唯一性检查。探测预算与错误传播参见第 15 章的 `allocate_table_rowid`。
+自动 rowid 分配依赖这个最大值查询，但 `None` 表示空表，而某个最大值无法加一不表示空表。v4 修复已将两者拆开；本章源码提供 `allocate_table_rowid` 底层方法，章末实验实际检查最大 RowId 已占用时的正数探测，第 15 章再将它接入 INSERT 执行路径。若最大值等于 i64::MAX，则改用最多 100 次随机正整数探测；游标的 `seek_ge` 与 `current_rowid` 可以在不解码整条 Record 载荷的情况下判定候选是否已占用。生成随机候选不应直接取代唯一性检查。探测预算与错误传播参见第 15 章的 `allocate_table_rowid`。
 
 此外，当前 `TableBtreeCursor::current_row` 返回的是**物理 Record**，不保证和更晚变更后的 schema 列数完全一致。SQLite 的 ADD COLUMN 可能让多个历史 Record 拥有更短尾部。第 14、15 章根据快照 TableMeta 思考逻辑行物化，绝不为了适配新 schema 在底层偷偷伪造字段或改变物理编码。
 
@@ -657,7 +655,7 @@ pub fn max_table_rowid(reader: &impl PageReader, root_page: PageId) -> Result<Op
 | `advance()` #4 | `P4` 耗尽 → 弹 `P4` → `P2.slot` 升至 `2 == cell_count` → 取 `right_most_child = P5` → `[Frame(P2, slot=2, int), Frame(P5, slot=0, leaf)]` | `25` | `Ok(true)` |
 | `advance()` #5 | `P5` 耗尽 → 弹 `P5` → `P2.next_slot = 3 > 2` → 弹 `P2` → 栈空，置 `exhausted = true` | — | `Ok(false)` |
 
-整个过程没有任何递归函数调用，栈内存占用恒为 $O(\text{tree\_height})$（通常只有 2~4 个 `StackFrame`），随时可以在任意一行停下来把控制权交还给调用方！
+对于上面这种合法非空叶的遍历，祖先路径由显式栈管理，路径帧空间为 $O(\text{tree\_height})$，能在任意一行暂停。为检测重复页引用，`visited_pages` 集合额外占用与访问过的 B-Tree 页数成比例的空间。还要注意：处理损坏文件中的空叶页时，`descend_leftmost` 与 `advance_from_exhausted_leaf` 会相互调用，不能宣称任意输入都完全无递归或只占固定内存。
 
 ---
 
@@ -761,7 +759,7 @@ mod tests {
 ## 7.10 本章小结与动手练习
 
 本章我们把单页存储升级为了多级 Table B+Tree 引擎：
-- 剖析了 Table B+Tree 内部页 `0x05` 仅存路由键带来 400+ 高扇出的威力，并明确了 SQLite 左子树 `rowid <= key` 的关键路由不变量。
+- 剖析了 Table B+Tree 内部页 `0x05` 仅存路由键带来 窄路由项带来的高扇出，并明确了 SQLite 左子树 `rowid <= key` 的关键路由不变量。
 - 实现了零拷贝解析器 `TableLeafCellRef<'a>` 与 `TableInteriorCellRef<'a>`。
 - 论证了递归扫描与借用式游标在 Rust 中的死局，并用显式栈 `Vec<StackFrame>`（持有 `Arc<PageBuf>`）构建了可暂停、无生命周期负担、带 `MAX_BTREE_DEPTH` 与 `visited_pages` 双重防环守卫的 `TableBtreeCursor`。
 - 实现了 $O(\log N)$ 点查 `seek_table_rowid()`、最右极值探测 `max_table_rowid()`，并一次性通过了官方 `sqlite3` 多级溢出数据库的互测。
@@ -844,6 +842,30 @@ fn allocate_after_max_rowid_finds_positive_gap() {
     let chosen = allocate_table_rowid(&p, root).unwrap();
     assert!(chosen.get() > 0);
     assert!(seek_table_rowid(&p, root, chosen).unwrap().is_none());
+}
+
+#[test]
+fn rowid_seek_respects_signed_bounds() {
+    use mini_sqlite::{
+        storage::btree::table::seek_table_rowid,
+        types::{RowId, Value},
+    };
+    let f = NamedTempFile::new().unwrap();
+    assert!(
+        Command::new("sqlite3")
+            .arg(f.path())
+            .arg("CREATE TABLE t(v);INSERT INTO t(rowid,v) VALUES(-7,'old'),(8,'new')")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let root = PageId::new(2).unwrap();
+    assert!(
+        seek_table_rowid(&p, root, RowId(-7)).unwrap().unwrap()[0]
+            .bit_identical(&Value::Text("old".into()))
+    );
+    assert!(seek_table_rowid(&p, root, RowId(0)).unwrap().is_none());
 }
 ```
 

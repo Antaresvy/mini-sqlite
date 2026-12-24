@@ -10,7 +10,7 @@
 
 | 验证防线 | 对应测试文件 | 核心验证目标与不变量 |
 | :--- | :--- | :--- |
-| 全库结构自检 | `src/integrity/mod.rs` | 全量页归属唯一性（无孤儿页/无双重引用）、Freelist 闭环、二级索引的完整键、rowid 一一对应及 UNIQUE 前缀；索引树平衡和页归属 |
+| 全库结构自检 | `src/integrity/mod.rs` | 全量页归属唯一性（无孤儿页/无双重引用）、Freelist 无环、表树分隔符范围与叶深度、二级索引完整键与 rowid 一一对应、UNIQUE 前缀 |
 | 十二项回归验收 | `tests/acceptance_review.rs` | 12 场真实世界边界事故：WAL 重开覆盖、阻塞交接、隐式索引、`CHECK` 防护、读错误不截断等 |
 | 审核参考基准 | `tests/review_reference_cases.rs` | 1200B 索引溢出、1000 行索引内部键中序遍历、SQL 5 项比较边界、WAL 旧读者阻断 Checkpoint |
 | B+Tree 属性模型 | `tests/btree_proptest.rs` | `1800/3000/1800` 三路分裂 + 对标 `BTreeMap`（强制 `tree_height >= 3`）+ 根收缩与 Freelist |
@@ -27,14 +27,15 @@
 新版完整性检查有相互独立的验证层：
 
 - 物理页归属：从系统表、Freelist、所有表树、所有索引树及 overflow 链访问页。在 `owners` 中重复登记时报告问题并立即停止沿该重复引用继续递归，以抵御恶意循环及别名。最后对 (1..=total_pages) 扫描，缺少归属说明孤立页泄漏。
-- 表记录行号：逐叶单调性与整个表树物理扫描顺序均检查，不能只看一个叶页。
+- 表记录行号与形状：逐叶及整个表树物理扫描严格递增；内节点 divider 和所有后代必须落在从祖先继承的下开上闭范围，所有叶深度一致，非根空页或普通零键内根非法。Page 1 因固定 100 字节数据库头可有零键内根、唯一子页的特殊布局；divider 不必等于删除后左子树仍存在的最大 rowid。
 - 索引结构：通过独立递归检查非根索引页非空、所有索引叶深度一致、内节点及叶节点 overflow 归属正确；通过中序游标检查完整键（索引列＋rowid）的严格全序，以及索引列数量符合 schema。
-- 索引和表一一对应：为表的每条物理记录独立抽取索引列值，特殊处理 INTEGER PRIMARY KEY 对应的 rowid；每个索引条目都验证指向的表行与索引键相等，并禁止同一 rowid 重复出现。每条表记录都必须出现一次，计数核对只是额外检查。
+- 索引和表一一对应：先根据 TableMeta 物化表记录（检查形状、可空短尾及 REAL 还原），再为每条记录独立抽取索引列值，特殊处理 INTEGER PRIMARY KEY 对应的 rowid；每个索引条目都验证指向的表行与索引键相等，并禁止同一 rowid 重复出现。每条表记录都必须出现一次，计数核对只是额外检查。
 - 唯一约束检查：对 UNIQUE 索引本身的中序键序列，相邻非 NULL 前缀不得相等；还对表推导出的全部键独立排序并验证相同约束。比较只看索引列，不含 rowid。两层同时检查，意味着“索引与表均存在重复且彼此完全匹配”也必须报告问题。
 
 下面是真正执行的当前 `src/integrity/mod.rs` 核心函数与语义辅助函数，而不是旧版的计数示意。
 
 ```rust
+// src/integrity/mod.rs：当前函数原文
 pub fn run_integrity_check(reader: &impl PageReader) -> Result<Vec<String>> {
     let mut problems = Vec::new();
     let total_pages = reader.page_count();
@@ -45,7 +46,8 @@ pub fn run_integrity_check(reader: &impl PageReader) -> Result<Vec<String>> {
         reader,
         PageId::ROOT,
         "sqlite_schema",
-        0,
+        TableBounds::default(),
+        &mut None,
         &mut owners,
         &mut problems,
     )?;
@@ -64,8 +66,19 @@ pub fn run_integrity_check(reader: &impl PageReader) -> Result<Vec<String>> {
     let catalog = Catalog::load(reader)?;
     for tbl in &catalog.tables {
         let tag = format!("table '{}'", tbl.name);
-        walk_table_pages(reader, tbl.root_page, &tag, 0, &mut owners, &mut problems)?;
-        let table_rows = scan_table_all(reader, tbl.root_page)?;
+        walk_table_pages(
+            reader,
+            tbl.root_page,
+            &tag,
+            TableBounds::default(),
+            &mut None,
+            &mut owners,
+            &mut problems,
+        )?;
+        let table_rows = scan_table_all(reader, tbl.root_page)?
+            .into_iter()
+            .map(|(rid, values)| Ok((rid, tbl.materialize_row(values)?)))
+            .collect::<Result<Vec<_>>>()?;
         if table_rows.windows(2).any(|w| w[0].0 >= w[1].0) {
             problems.push(format!(
                 "out-of-order or duplicate rowid in table {}",
@@ -209,7 +222,7 @@ fn has_duplicate_unique_prefix(keys: &[(Vec<Value>, RowId)], orders: &[SortOrder
 物理递归层实现如下：
 
 ```rust
-/// Returns `true` if `pid` was newly claimed, or `false` if already visited (caller MUST stop recursing!).
+// src/integrity/mod.rs：真实的物理层辅助函数节选
 fn claim_page(
     owners: &mut BTreeMap<u32, String>,
     pid: PageId,
@@ -247,14 +260,41 @@ fn walk_overflow_pages(
     Ok(())
 }
 
+/// Bounds inherited from all ancestors. Table dividers route rowids
+/// `<= key` to the left and `> key` to the right. A divider need not
+/// equal the surviving left subtree's maximum after deletion.
+#[derive(Clone, Copy, Default)]
+struct TableBounds {
+    depth: usize,
+    lower_exclusive: Option<RowId>,
+    upper_inclusive: Option<RowId>,
+}
+
+impl TableBounds {
+    fn contains(self, rowid: RowId) -> bool {
+        self.lower_exclusive.is_none_or(|lower| rowid > lower)
+            && self.upper_inclusive.is_none_or(|upper| rowid <= upper)
+    }
+
+    fn child(self, lower_exclusive: Option<RowId>, upper_inclusive: Option<RowId>) -> Self {
+        Self {
+            depth: self.depth + 1,
+            lower_exclusive,
+            upper_inclusive,
+        }
+    }
+}
+
 fn walk_table_pages(
     reader: &impl PageReader,
     pid: PageId,
     owner: &str,
-    depth: usize,
+    bounds: TableBounds,
+    leaf_depth: &mut Option<usize>,
     owners: &mut BTreeMap<u32, String>,
     problems: &mut Vec<String>,
 ) -> Result<()> {
+    let depth = bounds.depth;
     if depth >= MAX_BTREE_DEPTH {
         problems.push(format!("Table B-Tree depth exceeded at {pid} in {owner}"));
         return Ok(());
@@ -264,8 +304,23 @@ fn walk_table_pages(
     }
     let buf = reader.read_page(pid)?;
     let view = parse_table_page(pid, &buf)?;
+    // Empty root leaves are legitimate. Page 1 alone may also be a
+    // zero-key interior virtual root, because its 100-byte database
+    // header leaves less space than its ordinary-page child.
+    if view.cell_count() == 0
+        && (depth > 0 || (view.page_type().is_interior() && !pid.is_root_page()))
+    {
+        problems.push(format!("invalid empty table page {pid} in {owner}"));
+    }
     match view.page_type() {
         BtreePageType::TableLeaf => {
+            if let Some(expected_depth) = *leaf_depth {
+                if depth != expected_depth {
+                    problems.push(format!("unbalanced table leaf at {pid} in {owner}"));
+                }
+            } else {
+                *leaf_depth = Some(depth);
+            }
             let mut prev_rowid = None;
             for i in 0..view.cell_count() {
                 let c = TableLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
@@ -274,20 +329,43 @@ fn walk_table_pages(
                 {
                     problems.push(format!("out-of-order rowid on {pid} in {owner}"));
                 }
+                if !bounds.contains(c.rowid) {
+                    problems.push(format!(
+                        "rowid {} outside table separator bounds on {pid} in {owner}",
+                        c.rowid
+                    ));
+                }
                 prev_rowid = Some(c.rowid);
                 walk_overflow_pages(reader, c.first_overflow, owner, owners, problems)?;
             }
         }
         BtreePageType::TableInterior => {
+            let mut lower = bounds.lower_exclusive;
             for i in 0..view.cell_count() {
                 let c = TableInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                walk_table_pages(reader, c.left_child, owner, depth + 1, owners, problems)?;
+                if !bounds.contains(c.key) || lower.is_some_and(|l| c.key <= l) {
+                    problems.push(format!(
+                        "out-of-order or out-of-bounds table separator {} on {pid} in {owner}",
+                        c.key
+                    ));
+                }
+                walk_table_pages(
+                    reader,
+                    c.left_child,
+                    owner,
+                    bounds.child(lower, Some(c.key)),
+                    leaf_depth,
+                    owners,
+                    problems,
+                )?;
+                lower = Some(c.key);
             }
             walk_table_pages(
                 reader,
                 view.right_most_child().unwrap(),
                 owner,
-                depth + 1,
+                bounds.child(lower, bounds.upper_inclusive),
+                leaf_depth,
                 owners,
                 problems,
             )?;
@@ -371,6 +449,8 @@ cargo test --offline --locked --test index_integrity_v3 integrity_check_rejects_
 cargo test --offline --locked --test index_integrity_v3
 ```
 
+第七轮回归 tests/v7_btree.rs 刻意破坏表树一处分隔符但保持叶序、制造不等深或空非根页，并验证一个可合法保留的大子页 Page 1 零键内根；另验证删除后的旧 divider 仍然可用。这些实验防止把全扫描有序误认为按键查找也正确。
+
 注意，这仍然是支持的 SQLite 格式/SQL 子集内的物理和语义检查，不表示遍历了工业级 SQLite 所有可能的文件损坏模式。超过支持范围的 schema 或读取失败会返回明确错误，而不是模拟成功。以独立 SQLite oracle 的完整性检查和实际查询差分作为交叉门禁。
 
 ## 24.3 十二场真实回归战役：`acceptance_review.rs` 深度复盘
@@ -386,10 +466,10 @@ cargo test --offline --locked --test index_integrity_v3
 | 5 | `unique_ddl_must_create_autoindex_or_reject` | `CREATE TABLE t(v TEXT UNIQUE)` 被静默接受却未创建 `sqlite_autoindex`，导致官方 `sqlite3` 校验报错 | 严格边界策略：显式拒绝不支持的隐式索引 DDL（`Error::UnsupportedFeature`），且保证 `sqlite_schema` 不留残留 |
 | 6 | `int_pk_must_create_autoindex_or_reject` | `INT PRIMARY KEY` 并非 `INTEGER PRIMARY KEY`（不是 `rowid` 别名），SQLite 要求为其建立自动唯一索引 | 同上：精确区分 `INTEGER PRIMARY KEY` 与 `INT PRIMARY KEY`，对后者显式拒绝而非静默错建 |
 | 7 | `protect_official_check_constraint` | 打开官方 `sqlite3` 创建的含 `CHECK(v>0)` 表后，若忽略 `CHECK` 写入 `-1`，会破坏官方库的数据约束 | `Catalog::load` 解析表 DDL 中的 `CHECK` 约束标记，遇到未实现的约束时拒绝破坏性写入 |
-| 8 | `index_must_preserve_affinity` | `CREATE INDEX ix ON t(v)` 后执行 `WHERE v='0'`，索引查找直接拿 `Text("0")` 比对 `Integer(0)` 导致漏行 | 在 `IdxSeek` 前发射 `ApplyAffinity { reg, affinity }`，先按索引列亲和性转换查找键 |
+| 8 | `index_must_preserve_affinity` | `CREATE INDEX ix ON t(v)` 后执行 `WHERE v='0'`，索引查找直接拿 `Text("0")` 比对 `Integer(0)` 导致漏行 | 单表索引常量边界由 optimizer::comparison_key 归一化，保留残余谓词；索引嵌套循环 JOIN 在 IdxSeek 前执行 ApplyAffinity |
 | 9 | `sort_by_aggregate` | `SELECT v, count(*) FROM t GROUP BY v ORDER BY count(*) DESC` 的 `ORDER BY` 含聚合表达式，排序器无法对原始行求值 | 将 `ORDER BY` 表达式并入 `AggBufEval` 分组求值阶段，产出 `(order_keys, proj_row)` 后交由 `EphemeralSorter` 排序 |
 | 10 | `update_collision_must_abort` | `UPDATE t SET id = id + 1` 在主键冲突时部分修改已落入写集，未整句回滚 | 两阶段更新配合 `StatementGuard` 保存点，冲突时整句 `ABORT`，原 `(1, 2)` 完好无损 |
-| 11 | `wal_read_error_must_not_truncate_committed_frames` | WAL 恢复读取首帧遇到瞬时 `Error::Io` 时，误把 I/O 错当成“尾帧损坏”直接把 `-mini-wal` 截断归零 | 严格区分 `Error::Io`（向上传播、绝不截断）与字节级 CRC/格式截断（安全截断尾帧） |
+| 11 | `wal_read_error_must_not_truncate_committed_frames` | WAL 恢复读取首帧遇到瞬时 `Error::Io` 时，误把 I/O 错当成“尾帧损坏”直接把 `-mini-wal` 截断归零 | Error::Io 向上传播，完整坏帧（任意位置的 CRC/格式/salt/保留位异常）报 Corrupt 并保留日志；仅已验证前缀之后确定的不完整或未提交尾部可安全截断 |
 | 12 | `aborted_multi_page_commit_must_not_leak_into_next_transaction` | 回滚日志提交写入第 3 页失败后，连接若未及时从 Hot-Journal 恢复就接受下一条 DDL，新事务会把半截脏页持久化 | 提交失败后立即执行原地 Hot-Journal 恢复或将连接标记为需恢复，阻断脏页泄露 |
 
 这 12 场战役中，第 11 项和第 12 项最具系统编程教科书价值。我们来看看第 11 项是如何用不到 25 行自定义 `Storage` 包装器精准复现瞬时磁盘读故障的：
@@ -442,10 +522,10 @@ fn aborted_multi_page_commit_must_not_leak_into_next_transaction() {
 }
 ```
 
-再看第 2 项（`handoff_must_report_blocked_checkpoint`）：在 Level 2 离线互操作模式下，应用层调用 `db.prepare_for_sqlite3()` 的语义契约是“请把所有 WAL 变更彻底落盘回主 `.db` 文件，接下来我要把 `.db` 交给官方 `sqlite3` 或直接拷贝发布”。如果此时仍有未释放的读快照 `old` 阻断 Checkpoint，而 `prepare_for_sqlite3()` 却静默返回 `Ok(())`，调用方拷贝出的 `published.db` 里读到的就是旧值 `0` 而不是已提交的新值 `1`。因此验收测试明确断言：一旦 `prepare_for_sqlite3()` 返回 `Ok(())`，主库副本必须立刻能被官方 `sqlite3` 读出 `1`；否则必须返回错误（`Error::DatabaseLocked`），待 `drop(old)` 后再次交接才允许成功。
+再看第 2 项（`handoff_must_report_blocked_checkpoint`）：在 Level 2 离线互操作模式下，应用层调用 `db.prepare_for_sqlite3()` 的语义契约是“请把所有 WAL 变更彻底落盘回主 `.db` 文件，接下来我要把 `.db` 交给官方 `sqlite3` 或直接拷贝发布”。如果此时仍有未释放的读快照 `old` 阻断 Checkpoint，而 `prepare_for_sqlite3()` 却静默返回 `Ok(())`，调用方拷贝出的 `published.db` 里读到的就是旧值 `0` 而不是已提交的新值 `1`。因此验收测试在受控、没有新写入的条件下检查成功准备后的主库副本，或要求明确返回错误（DatabaseLocked），待 drop(old) 后重试。生产调用方必须保证准备成功后不再写入并释放最后的所有连接、快照和存储句柄，再由官方 SQLite 打开；优先选择可报告失败且消费最后 Database 所有者的 close_for_handoff。
 
 > **Rust 惯用法：用 `Error` 变体边界区分“不可恢复故障”与“可截断尾帧”**
-> 在恢复代码中，切忌写 `if let Err(_) = read_frame(...) { truncate(); break; }` 这种吞掉错误类型的懒惰分支。必须显式匹配：I/O 错误（`Error::Io`）立即 `?` 向上返回，保留现场等待重试；只有明确解析出 `salt` 不匹配、CRC 校验不匹配或长度不足一帧时，才视为未完成尾帧执行安全截断。
+> 在恢复代码中，切忌写 `if let Err(_) = read_frame(...) { truncate(); break; }` 这种吞掉错误类型的懒惰分支。必须显式区分：I/O 错误（`Error::Io`）立即 `?` 向上返回；非空短头、完整坏头、任意完整帧的 salt/CRC/帧格式/保留位/提交页号异常均报告 `Error::Corrupt` 并保留日志，不能根据错误在末尾就认定未提交。只有已验证的完整未提交尾帧和合法前缀后不足一整帧的字节才可以裁去；即使 WAL 当前为空或完整合法前缀未裁剪，也必须成功 sync 后才能发布恢复状态。
 
 ## 24.4 B+Tree 属性模型测试：以 `BTreeMap` 为预言机且强制 `tree_height >= 3`
 
@@ -475,10 +555,12 @@ assert_eq!(stat_text.trim(), "internal|1\nleaf|3");
 
 第二个测试 `property_test_table_btree_against_btreemap_height_ge_3_and_root_shrink` 使用标准库 `BTreeMap<i64, Vec<Value>>` 作为无懈可击的数学预言机（Reference Model），以固定随机种子 `StdRng::seed_from_u64(0x517E_2026_CAFE_BEEF)` 保证 100% 可复现，分三个阶段对 B+Tree 施加高强度压力：
 
-- **阶段 1（强制突破 3 层树高 + 溢出页 + 极值 `rowid`）**：显式注入 `i64::MIN`, `-1_000_000_000_000`, `-1`, `0`, `1`, `i64::MAX` 与 1,144 个随机键，记录长度在 `2100..2600B` 之间，且每 20 行插入一条 `4800B` 溢出记录（触发 `> 4061B` Overflow 链）。为什么这组参数在数学上必然迫使树高达到 3 层？
-  - 每页 4096 字节扣除 8 字节叶页头后剩余 4088 字节，每条 `2100..2600B` 的记录单页最多容纳 1~2 条，因此 1,150 行会产生 **超过 550 个叶节点**；
-  - 单个 `TableInterior`（`0x05`）内部页中，每条路由 Cell 为 `4B left_child + 1..9B rowid varint`（平均 ~7B），加上 2B 指针槽共约 9B，单页至多容纳 `4084 / 9 ≈ 453` 个子节点指针；
-  - 当叶节点数突破 453 个时，唯一的内部根节点必然溢出并触发**内部节点递归分裂**，整棵 B+Tree 真实进入 `tree_height == 3`！
+- **阶段 1（强制达到至少 3 层树高 + 溢出页 + 极值 `rowid`）**：显式注入 `i64::MIN`, `-1_000_000_000_000`, `-1`, `0`, `1`, `i64::MAX` 与 1,144 个随机键，记录长度在 `2100..2600B` 之间，且每 20 行插入一条 `4800B` 溢出记录（触发 `> 4061B` Overflow 链）。为什么这组参数在数学上必然迫使树高达到 3 层？
+  - 每个 4096B 叶页扣除 8B 页头后至多剩 4088B。除了每 20 条一个溢出记录（共 58 条），其余至少 1,092 条文本都超过 2100B 或等于该下界；记录头与槽位还会增加开销，任意两条这种完全内联的记录不会同页，因此至少需要 1,092 个叶页。
+  - 单个普通 `TableInterior`（`0x05`）页的 12B 页头之外，每条路由 Cell 和指针槽至少需要 4B + 1B + 2B = 7B；即使每个 rowid varint 都只有 1B，也最多有 `floor(4084/7)=583` 个路由键，即 584 个子页指针。
+  - 1,092 大于 584，因此全部叶页不可能直接挂在唯一根节点下，必须出现内部节点的分裂，树高至少为 3。固定种子实测并断言实际最大高度，不依赖 varint 平均尺寸的估计。
+
+下面节选保留测试逻辑，叶页容量的注释按上述严格字节下界重新表述。
 
 ```rust
 let mut keys: Vec<i64> = vec![i64::MIN, -1_000_000_000_000, -1, 0, 1, i64::MAX];
@@ -491,7 +573,7 @@ while keys.len() < 1_150 {
 for (step, k) in keys.into_iter().enumerate() {
     let text_len = match step % 20 {
         0 => 4800,                      // 触发 >4061B Overflow 溢出页链！
-        _ => rng.gen_range(2100..2600), // 每叶 1~2 行 -> >550 叶 -> 强制 tree_height >= 3！
+        _ => rng.gen_range(2100..2600), // 大型内联记录不能两条同页，强制高树！
     };
     let body = format!("k={k}:{}", "R".repeat(text_len));
     let row = vec![Value::Null, Value::Integer(step as i64), Value::Text(body)];
@@ -525,7 +607,7 @@ verify_sqlite3_integrity_ok(tmp.path());
 - 如果图省事把结果塞进 `HashSet<String>`，又会**丢弃重复行计数**——假如 `mini-sqlite` 把本该出现 2 次的 `Alice|50` 错算成了 1 次或 3 次，`HashSet` 会完全放过！
 
 因此，我们在 `tests/differential.rs` 中将查询严格划分为两类：
-1. **有序查询（含确定性 `ORDER BY` 或单行标量聚合）**：直接断言 `assert_eq!(mini_rows, ref_rows)`，验证行序、空表聚合行为（无 `GROUP BY` 返回 `0|0|NULL`，有 `GROUP BY` 返回 0 行）以及 `LIMIT / OFFSET` 完全一致。
+1. **有序查询（含确定性 `ORDER BY` 或单行标量聚合）**：直接断言 `assert_eq!(mini_rows, ref_rows)`，验证本组确定性查询行序、空表聚合行为（这里无 GROUP BY 且无 HAVING/LIMIT 过滤，返回 0|0|NULL；有 GROUP BY 返回 0 行）与已有正 LIMIT/OFFSET 用例。
 2. **无序查询（`INNER JOIN`、`LEFT JOIN`、`DISTINCT` 等）**：转换为**保留重复计数的多重集** `BTreeMap<&str, usize>` 再断言相等：
 
 ```rust
@@ -538,30 +620,13 @@ fn to_multiset(rows: &[String]) -> BTreeMap<&str, usize> {
 }
 ```
 
-对于带 `ORDER BY` 但排序键存在并列（Tie Group）的查询（例如 `SELECT dept, name FROM users ORDER BY dept ASC`，同一 `dept` 下有多名员工且未指定次级排序键），最严谨的差分比对器会将结果按排序键切分为连续的并列分组——组与组之间严格校验顺序，同一并列组内部校验多重集计数相等：
+带 ORDER BY 但排序键存在并列时，例如仅按 dept 排序，同一 dept 内顺序未保证；测试可按类型正确解码的排序键切分连续等价组，在组间核对全序、组内核对有重复计数的多重集。如果 LIMIT 截断并列组，不能强求相同代表行；若需要确定结果，增加唯一的最终排序键。
 
-```rust
-fn assert_ordered_with_ties(mini_rows: &[String], ref_rows: &[String], key_col: usize) {
-    assert_eq!(mini_rows.len(), ref_rows.len());
-    let group_by_key = |rows: &[String]| -> Vec<(String, BTreeMap<String, usize>)> {
-        let mut groups: Vec<(String, BTreeMap<String, usize>)> = Vec::new();
-        for row in rows {
-            let key = row.split('|').nth(key_col).unwrap_or("").to_string();
-            if groups.last().is_some_and(|(k, _)| k == &key) {
-                *groups.last_mut().unwrap().1.entry(row.clone()).or_insert(0) += 1;
-            } else {
-                let mut bag = BTreeMap::new();
-                bag.insert(row.clone(), 1);
-                groups.push((key, bag));
-            }
-        }
-        groups
-    };
-    assert_eq!(group_by_key(mini_rows), group_by_key(ref_rows));
-}
-```
+这里的 list 文本仅适合受控样本，不能将 `split('|')` 当成可靠通用解码器。不同的 ('a|b','c') 与 ('a','b|c') 会被官方和 mini CLI 同样打印为 a|b|c；NULL 与字符串 'NULL' 在 -nullvalue NULL 下也显示一样。真实差分工具应带存储类型、无歧义转义或长度编码，并在比较键中使用精确的数值等价与 Collation。必要时单独携带未投影的排序键；不能从显示文本猜它。
 
-此外，`tests/differential.rs` 还在末尾专门执行了两阶段 `UPDATE users SET id = id + 10;`（验证不存在万圣节问题），并通过 `prepare_for_sqlite3()` 将文件交接给官方 `sqlite3`，确认 `PRAGMA integrity_check` 返回 `ok` 且 `SELECT id FROM users ORDER BY id ASC` 精确输出 `11..15`。
+**跨日志模式的验收也必须是独立预言机。** 若两个私有日志同时非空，说明模式切换的先后历史存在歧义，不能先清理某一个再猜另一个是新日志。本版在打开阶段、实际重放前检查两者长度，报告 Corrupt 并保留双方与主库，参见 `tests/journal_recovery_extended.rs::simultaneous_nonempty_rollback_and_wal_preserve_both_in_ambiguous_legacy_state`。这一保护不同于检测官方 SQLite 侧车；后者另报 ExternalJournalPresent。
+
+此外，`tests/differential.rs` 还在末尾专门执行了两阶段 `UPDATE users SET id = id + 10;`（验证不存在万圣节问题），在测试中先检查 prepare_for_sqlite3 成功，再释放最后的 Database 句柄，之后才让官方 sqlite3 打开，确认 `PRAGMA integrity_check` 返回 `ok` 且 `SELECT id FROM users ORDER BY id ASC` 精确输出 `11..15`。
 
 > **动手与 sqlite3 互测：在终端里亲眼见证双引擎差分**
 > 你可以在仓库根目录执行以下命令单独运行差分测试与审核参考基准：
@@ -740,7 +805,7 @@ assert_eq!(cp_final.log_frames, 0);
 
 ## 24.8 十一类损坏文件防御与静态门禁（`clippy -D warnings`）
 
-面向不可信磁盘文件，存储引擎必须奉行**零信任解析原则**：无论输入字节多么扭曲，都只能返回明确的 `Error::Corrupt` / `Error::UnsupportedFeature` / `Error::ExternalJournalPresent`，绝不允许 `panic`、数组越界、整数溢出、死循环或 OOM 预分配。
+面向不可信磁盘文件，零信任解析的设计目标是明确报错而非 panic、越界、整数回绕、死循环或不受控预分配。下列测试覆盖具体反例，不证明任意字节均满足该目标。
 
 下表汇总了 `mini-sqlite` 在解析层与 `tests/corruption.rs` 中布防的 **11 类典型损坏/越界输入**：
 
@@ -945,6 +1010,73 @@ cargo test --offline --locked --test v6_independent_storage
 
 恢复实验同时读取两张表。写入前后的合法组合分别是 `(2,0)` 和 `(1,1)`，单独看一列无法识别 `(2,1)`。文件实验在临时目录中检查交接后的主库长度和真实内容。SQL 实验调用本机 SQLite 比较结果，并在关闭 Rust 句柄后运行完整性检查。上述断电均由故障注入后端模拟。 独立复审进一步覆盖声明类型原文、同名限定符中实际列优先于隐式 rowid、无 FROM 通配符，以及快照跨 Database 所有者生命周期保留全部文件锁。
 
+### 第八、九轮引擎修复：将兼容性边界写进回归
+
+第九轮引擎修复对应历史提交 916eecf。在包含这些修复的完整代码中分别运行：
+
+```bash
+cargo test --offline --locked --test v7_btree
+cargo test --offline --locked --test v7_page_count
+cargo test --offline --locked --test v7_sql
+cargo test --offline --locked --test v8_sql
+cargo test --offline --locked --test v8_limit_zero
+cargo test --offline --locked --test v8_api
+```
+
+| 新增回归 | 检查的真实边界 |
+| --- | --- |
+| v7_btree | 表树分隔符祖先范围、叶等深、空非根页及 Page 1 虚拟内根；删除后仍可能存在合法的宽松 separator |
+| v7_page_count | 合法陈旧 Page 1 页数字段必须从物理完整长度推导快照，Rollback Journal/WAL 提交及官方接收后 20,000 字节原值仍在 |
+| v7_sql | 数值存储边界、TRUE/FALSE 与真实列或名称绑定 |
+| v8_sql | 结果别名包括上下文布尔值、JOIN ON 右向作用域拒绝、精确 signed i64::MIN 与负零比较/存储、带符号 LIMIT/OFFSET |
+| v8_limit_zero | 零限制仍绑定合法表达式及列名，但不读取待查询数据页，也不计算会溢出的聚合 |
+| v8_api | 批次保留最后结果表（包括零行）；默认会话元数据不泄漏其他未提交事务并尊重固定旧快照 |
+
+这些属于第八、九轮已验证的引擎修复，不是所有 SQLite 语法/日志行为的证明。更进一步独立审查候选 916eecf 时，发现新的六类明确反例；下面的 v9 整改保留其历史失败并引入实际回归，而不是更改预言机或把旧失败解释为正确行为。
+
+### 第十轮引擎整改：六类历史反例与回归
+
+当前完整引擎 v9（引擎修正提交 `0d47298`）处理了第十轮审查中确认的六类缺陷。任何一次代码修订都应说明之前测试为何没有覆盖、如何保留最小失败输入、修复后是否仍满足相邻正向情形。
+
+| 第十轮曾复现的缺陷（916eecf） | v9 实际修正及需要保持的对照 | 新回归 |
+| --- | --- | --- |
+| INTEGER PRIMARY KEY 接受本应报错的负零/最小整数的 REAL 形式文本 | `integer_rowid` 只允许原始 REAL 类型进入区间内的整型浮点分支；TEXT 必须经亲和性成功转为 INTEGER。直接 REAL -0.0 和 -2^63 仍可成为整数行号；普通 INTEGER/NUMERIC 列保留 v7/v8 语义。多行 INSERT/UPDATE 中途错误须整句 ABORT，索引不残留。 | `v9_sql` |
+| 未声明的隐式 `_rowid_` / `oid` 被输出别名覆盖而静默错筛 | Binder 统一处理 `rowid`、`_rowid_`、`oid`，先解析真实声明列、再找隐式行号、再找别名；真实列歧义仍为错误，简单 ORDER BY 保留输出别名优先。 | `v9_sql` |
+| 无 FROM 的 JOIN、没有 LIMIT 的 OFFSET 误被接受 | Parser 直接检查子句依赖；负 LIMIT 仍是合法的 LIMIT 子句（绑定归一化为不限行）。 | `v9_sql` |
+| 流式正 LIMIT 输出满额后继续扫描/投影、OFFSET 跳过的行仍计算投影 | 无 DISTINCT 的流式查询先 LimitCheck 后 EvalExpr，DISTINCT 必须先投影去重再计算分页；LimitCheck 标记最后一个结果，ResultRow 在返回前直接将 PC 置为停机目标，不再读取或筛选下一候选。 | `v9_execution` |
+| HAVING 拒绝分组时吞掉实际 SUM 溢出 | 在未被安全的精确分组键条件排除的组上，先收集并终结投影/HAVING/ORDER BY 依赖的聚合调用，再执行剩余 HAVING，最后才计算投影外围标量表达式。保留 `HAVING g=2` 对 `GROUP BY g` 的安全提前排除对照；不任意把列 g 当成分组键 g+0。 | `v9_execution` |
+| BEGIN 与并发 COMMIT 交错造成当前快照被误认旧版本 | 同一提交门闩下发布提交版本和逻辑页数，读者登记时同时捕获版本、水位及页数；会话基线来自该快照，而非先另取数据库版本。真正旧快照仍被拒绝；rollback/checkpoint/模式切换不递增提交版本。 | `v9_snapshot` |
+
+在最终完整代码中运行：
+
+```bash
+cargo test --offline --locked --test v9_sql
+cargo test --offline --locked --test v9_execution
+cargo test --offline --locked --test v9_snapshot
+```
+
+实际冻结后的专项回归分别通过 14/14、7/7、6/6（共 27 项），正向和错误分支均使用确定性断言。另有执行器定向回归 63 项全部通过（包括既有用例，不能与新增 27 项简单相加）。SQL 新增测试在 rollback/WAL 两种模式下检查多行主键错误的语句回滚，并在释放句柄、正式移交后交由官方 SQLite 3.55.0 核验原数据及索引完整性。BEGIN 的自然竞态对照各模式三轮四百次，共 2,400 次，观察到新快照被误拒 0 次（旧 916eecf 复现 65 次）；实际的竞争写者、旧快照拒绝及成功新快照升级仍作为控制，不能把有限的调度试验等同于穷尽时序证明。 0d47298 最终引擎全套 Rust 测试实际 275/275 通过，格式与严格 Clippy 检查通过；另独立重放 46 个 SQLite 差分场景，均符合预期。这里的 46 为差分场景数，不与 Rust 测试数量直接合并。
+
+例如，以下两种先前引擎成功返回错误结果或报错的例子，现在与官方 SQLite 一致：
+
+```sql
+CREATE TABLE t(x);
+INSERT INTO t VALUES(1),(2);
+SELECT 7 AS _rowid_,x FROM t WHERE _rowid_=7 ORDER BY x;
+```
+
+WHERE 中实际隐式行号只有 1、2，返回零行，不再将输出别名 7 错当成行号。
+
+```sql
+CREATE TABLE t(x);
+INSERT INTO t VALUES(X'41'),(X'FF');
+SELECT x||'' AS text FROM t LIMIT 1;
+```
+
+两边都只返回 A，而不是计算被 LIMIT 排除的第二条非 UTF-8 文本。若第二条值实际需要计算，仍应报告不支持的非 UTF-8 文本，不能用提前停机掩盖必要求值的错误。
+
+**尚不承诺的执行顺序边界**：正 ORDER BY/GROUP BY 和某些聚合 LIMIT 仍可能在产生结果前物化输入/计算更多组；官方优化器可能通过特定索引、分组键、LIMIT 或额外常量折叠减少求值，故不保证所有可优化的溢出或错误发生时机相同。聚合 DISTINCT 与隐藏排序键组合仍采用先排序组再去重，重复投影却具有不同隐藏排序键时，不应宣称等同 SQLite 的代表选择或行序。精细的优化器等价性、非法 UTF-8 文本支持、生产级跨进程 SQLite 锁协议等仍在本教学子集之外或需要进一步验证。
+
 <!-- measured:24 -->
 
 **本机实测**　两台引擎各自建库，核对最后一条查询。这里保留 Rust 的列标题。
@@ -1046,6 +1178,54 @@ fn handoff_keeps_blob_concatenation_as_text() {
         b"ABc
 "
     );
+}
+
+#[test]
+fn transaction_batch_keeps_last_query_result_through_commit() {
+    let db = Database::open_in_memory().unwrap();
+    db.execute("CREATE TABLE t(v);INSERT INTO t VALUES(42)")
+        .unwrap();
+    let result = db.execute("BEGIN;SELECT v FROM t;COMMIT").unwrap();
+    assert_eq!(result.columns, ["v"]);
+    assert_eq!(result.to_sqlite_list(), "42");
+    let result = db
+        .execute("SELECT v FROM t;SELECT v AS empty FROM t WHERE v=0;BEGIN;ROLLBACK")
+        .unwrap();
+    assert_eq!(result.columns, ["empty"]);
+    assert!(result.rows.is_empty());
+}
+
+#[test]
+fn full_dml_rejects_invalid_text_rowid_atomically_and_keeps_epoch() {
+    let db = Database::open_in_memory().unwrap();
+    for mode in [JournalMode::RollbackJournal, JournalMode::Wal] {
+        db.set_journal_mode(mode).unwrap();
+        db.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT); INSERT INTO t VALUES(1,'original')",
+        )
+        .unwrap();
+        let version = db.begin_read_snapshot().unwrap().committed_version();
+        assert!(
+            db.execute("INSERT INTO t VALUES(2,'good'),('-0.0','bad')")
+                .is_err()
+        );
+        assert_eq!(
+            db.begin_read_snapshot().unwrap().committed_version(),
+            version
+        );
+        assert_eq!(
+            db.execute("SELECT id,v FROM t ORDER BY id")
+                .unwrap()
+                .to_sqlite_list(),
+            "1|original"
+        );
+        db.execute("INSERT INTO t VALUES(-0.0,'real')").unwrap();
+        assert_eq!(
+            db.begin_read_snapshot().unwrap().committed_version(),
+            version + 1
+        );
+        db.execute("DROP TABLE t").unwrap();
+    }
 }
 ```
 

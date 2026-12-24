@@ -48,7 +48,7 @@ GROUP BY dept;
 2. **Sort-Based Grouping（排序分组）**：先按分组键执行与 SQLite 完全一致的全序比较排序（`compare_storage_values`），把所有等价的分组键物理上聚拢成连续切片 `[A, A, A, B, B, C]`，再线性扫描切分相邻等价组。
 
 > **💡 SQLite 内核揭秘：为什么 SQLite 偏爱 Sort-Based Grouping？**
-> 官方 SQLite 至今没有 Hash Join，也没有通用的 Hash Aggregate，而是坚定地采用 **Sorter + Sort-Based Grouping**。原因有三：第一，SQLite 的嵌入式内存预算极紧，外部归并排序（External Merge Sort）可以平滑溢写到临时文件，内存上限完全可控；第二，若分组键上恰好存在 B-Tree 索引，优化器甚至可以直接省略排序步骤，退化为真正的零内存流式分组；第三，复用全序比较函数 `compare_storage_values` 天然保证了 `1` 与 `1.0`、以及自定义 `Collation` 下的等价性，彻底杜绝哈希不一致 Bug。
+> 官方 SQLite 至今没有 Hash Join，也没有通用的 Hash Aggregate，而是坚定地采用 **Sorter + Sort-Based Grouping**。原因有三：第一，SQLite 的嵌入式内存预算极紧，外部归并排序（External Merge Sort）可以平滑溢写到临时文件，内存上限完全可控；第二，若分组键上恰好存在 B-Tree 索引，优化器甚至可以直接省略排序步骤，退化为有界辅助状态的流式分组（仍需保存当前键、累加器和必要的值）；第三，复用全序比较函数 `compare_storage_values` 天然保证了 `1` 与 `1.0`、以及自定义 `Collation` 下的等价性，彻底杜绝哈希不一致 Bug。
 
 ---
 
@@ -56,7 +56,7 @@ GROUP BY dept;
 
 在动手写代码之前，必须把 SQL 标准的逻辑求值顺序刻进骨子里。很多人把 `LIMIT` 放到 `ORDER BY` 之前，或者在 `WHERE` 里误算聚合函数，导致结果南辕北辙。
 
-一条完整的 `SELECT` 查询在 `mini-sqlite` 中严格遵循以下 7 步管线：
+以下七步描述 SELECT 的逻辑结果，而不是每条查询都必须执行的物理轨迹。优化器可以在保持语义时改变工作顺序，零 LIMIT 等例外可直接停止。
 
 ```text
 [1] FROM / JOIN        ── 驱动表扫描与连接，产出原始宽行 ScopeRows
@@ -83,7 +83,7 @@ GROUP BY dept;
 请特别留意步骤 `[4]`、`[6]`、`[7]` 之间的微妙关系：
 - **隐藏排序列**：`SELECT name FROM users ORDER BY age DESC` 中，`age` 并不在 `SELECT` 投影列表里！如果先投影丢弃了 `age`，到第 6 步就无从排序。因此排序器必须把 **`(sort_keys, payload_row)`** 成对暂存。
 - **聚合后按聚合值排序**：`SELECT v, COUNT(*) FROM t GROUP BY v ORDER BY COUNT(*) DESC`，或者更极端地 `SELECT v FROM t GROUP BY v ORDER BY SUM(x) DESC`——排序键本身是一个**只能在分组内部求值的聚合表达式**！这正是本章第 19.6 节真实踩坑案例 **P1-2** 的核心主角。
-- **`LIMIT / OFFSET` 必须在 `ORDER BY` 之后**：否则取到的是未排序前任意物理页顺序的前 N 行。
+- **结果分页必须依据最终排序次序**：对正 LIMIT 的排序查询不能先截断任意物理行再排序。当前常规投影先去重后排序；聚合路径在 AggBufEval 内排序，然后按投影去重。若重复投影的隐藏排序键各不相同，应避免依赖该实现与 SQLite 选择的代表组一致。
 
 ---
 
@@ -412,11 +412,12 @@ cargo test --offline --locked --test numeric_v3 aggregate_text_blob_and_compensa
 
 `AggBufPush` 先把所有输入行保存在内存中。`AggBufEval` 对分组键排序，再按相邻的等价键生成分组。设输入行数为 N，平均保留宽度为 W。仅输入缓冲就占 O(NW) 空间，另有排序键、当前组的副本和输出缓冲。比较成本固定时，排序需要 O(N log N) 时间。即使只查询 `COUNT(*)`，当前执行路径也先收集输入。
 
-当结果中有一个不同的 `MIN` 或 `MAX` 调用时，`Group::new` 会在过滤分组前选出代表行，再让 `HAVING`、投影和排序复用这次计算。输入为 `('a',2)` 和 `('b',5)` 时，`SELECT x,MAX(y)` 应该给出 `b` 和 `5`。如果只保留第一行，就会把 `a` 和 `5` 拼到一起。
+V9 的 Group::new 收集投影、HAVING 与排序中所有不同的实际聚合调用，先完成累计与 finalize，再让 HAVING、投影和排序复用计算；不提前执行外围的普通投影表达式。当只有一个不同的 MIN 或 MAX 调用时，它还选出该极值的代表行。输入为 `('a',2)` 和 `('b',5)` 时，`SELECT x,MAX(y)` 应该给出 `b` 和 `5`。如果只保留第一行，就会把 `a` 和 `5` 拼到一起。
 
-并列非空极值保留本次遍历最早遇到的记录。整组都是 NULL 时选最后一行。多个不同极值并存时，本实现采用组首行，应用不应依赖这个选择。想稳定选行，可以在应用中增加确定性的排序条件并限制行数。
+对简单、可从明确分组键判定的 HAVING 条件，在组求值前先滤掉与之不符的组（仍已收集分组输入，并非存储扫描的 WHERE 下推）；不能把任意普通列或表达式当作分组键，不能跳过全局聚合。并列非空极值保留本次遍历最早遇到的记录。整组都是 NULL 时选最后一行。多个不同极值并存时，本实现采用组首行，应用不应依赖这个选择。想稳定选行，可以在应用中增加确定性的排序条件并限制行数。
 
 ```rust
+// src/vdbe/vm.rs：当前分组求值函数与辅助类型原文
 fn eval_sort_group_aggregate_with_order(
     scope_rows: &[ScopeRows],
     group_by: &[BoundExpr],
@@ -435,9 +436,32 @@ fn eval_sort_group_aggregate_with_order(
     {
         extremum = None;
     }
+    let mut calls = Vec::new();
+    for expr in projection.iter().chain(having).chain(order_exprs) {
+        collect_aggregate_calls(expr, &mut calls);
+    }
+    let mut key_filters = Vec::new();
+    if !group_by.is_empty()
+        && let Some(h) = having
+    {
+        collect_group_key_filters(h, group_by, &mut key_filters);
+    }
     let mut out = Vec::new();
     let mut emit_group = |rows: &[ScopeRows]| -> Result<()> {
-        let group = Group::new(rows, extremum)?;
+        // Simple predicates on the actual GROUP BY keys can reject a group
+        // before its aggregates are evaluated, as a WHERE pushdown would.
+        // Never skip a global aggregate or other row-dependent HAVING terms.
+        if let Some(row) = rows.first() {
+            for filter in &key_filters {
+                if !to_truth(&eval_expr(filter, row)?).is_true() {
+                    return Ok(());
+                }
+            }
+        }
+        // Finalize all bound aggregate calls even if HAVING rejects the group.
+        // An overflow in a projection or ORDER BY aggregate is not hidden by
+        // lazy evaluation. Do not evaluate outer scalar projection here.
+        let group = Group::new(rows, extremum, &calls)?;
         if let Some(h) = having
             && !to_truth(&group.eval(h)?).is_true()
         {
@@ -500,38 +524,129 @@ fn record_single_extremum<'a>(expr: &'a BoundExpr, found: &mut Option<&'a BoundE
     }
 }
 
+/// Collect the distinct aggregate calls shared by projection, HAVING and
+/// ORDER BY. Nested aggregates have already been rejected by the binder.
+fn collect_aggregate_calls<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
+    match expr {
+        BoundExpr::AggCall { .. } => {
+            if !out.contains(&expr) {
+                out.push(expr);
+            }
+        }
+        BoundExpr::Unary { expr, .. } | BoundExpr::IsNull { expr, .. } => {
+            collect_aggregate_calls(expr, out);
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            collect_aggregate_calls(left, out);
+            collect_aggregate_calls(right, out);
+        }
+        _ => {}
+    }
+}
+
+/// Recognize conservative HAVING terms made from the exact group key(s)
+/// and scalar constants. Group-key comparisons and NULL/truth tests are
+/// invariant within those groups. Avoid inferring equivalence of arbitrary
+/// scalar expressions (e.g. grouping by g+0 does not make bare g a key).
+/// Some(false) denotes a constant; it does not by itself authorize pushdown.
+fn group_key_term(expr: &BoundExpr, keys: &[BoundExpr]) -> Option<bool> {
+    if keys.contains(expr) {
+        return Some(true);
+    }
+    match expr {
+        BoundExpr::Literal(_) => Some(false),
+        BoundExpr::IsNull { expr, .. } => group_key_term(expr, keys),
+        BoundExpr::Unary { op, expr } => {
+            let key = group_key_term(expr, keys)?;
+            if *op == UnaryOp::Not || !key {
+                Some(key)
+            } else {
+                None
+            }
+        }
+        BoundExpr::Binary { left, op, right } => {
+            let key = group_key_term(left, keys)? | group_key_term(right, keys)?;
+            if !key
+                || matches!(
+                    op,
+                    BinaryOp::And
+                        | BinaryOp::Or
+                        | BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                )
+            {
+                Some(key)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_group_key_filters<'a>(
+    expr: &'a BoundExpr,
+    keys: &[BoundExpr],
+    out: &mut Vec<&'a BoundExpr>,
+) {
+    if let BoundExpr::Binary {
+        left,
+        op: BinaryOp::And,
+        right,
+    } = expr
+    {
+        collect_group_key_filters(left, keys, out);
+        collect_group_key_filters(right, keys, out);
+    } else if group_key_term(expr, keys) == Some(true) {
+        out.push(expr);
+    }
+}
+
 struct Group<'a> {
-    rows: &'a [ScopeRows],
     representative: Option<&'a ScopeRows>,
-    extremum: Option<(&'a BoundExpr, Value)>,
+    aggregates: Vec<(&'a BoundExpr, Value)>,
 }
 
 impl<'a> Group<'a> {
-    fn new(rows: &'a [ScopeRows], extremum: Option<&'a BoundExpr>) -> Result<Self> {
+    fn new(
+        rows: &'a [ScopeRows],
+        extremum: Option<&'a BoundExpr>,
+        calls: &[&'a BoundExpr],
+    ) -> Result<Self> {
         let mut group = Self {
-            rows,
             representative: rows.first(),
-            extremum: None,
+            aggregates: Vec::with_capacity(calls.len()),
         };
-        let Some(
-            call @ BoundExpr::AggCall {
+        for &call in calls {
+            let BoundExpr::AggCall {
                 func,
-                arg: Some(arg),
-                ..
-            },
-        ) = extremum
-        else {
-            return Ok(group);
-        };
-        // Accumulate once before HAVING, so all clauses share the winning
-        // row and references to the same MIN/MAX reuse its result.
-        let mut acc = Accumulator::new(*func, false);
-        for row in rows {
-            if acc.step_extremum(&eval_expr(arg, row)?) {
-                group.representative = Some(row);
+                wildcard,
+                arg,
+            } = call
+            else {
+                unreachable!("collected expression is an aggregate call");
+            };
+            let mut acc = Accumulator::new(*func, *wildcard);
+            let selects_representative = extremum == Some(call);
+            for row in rows {
+                let value = match arg {
+                    Some(a) => eval_expr(a, row)?,
+                    None => Value::Integer(1),
+                };
+                if selects_representative {
+                    if acc.step_extremum(&value) {
+                        group.representative = Some(row);
+                    }
+                } else {
+                    acc.step(&value);
+                }
             }
+            group.aggregates.push((call, acc.finalize()?));
         }
-        group.extremum = Some((call, acc.finalize()?));
         Ok(group)
     }
 
@@ -541,26 +656,12 @@ impl<'a> Group<'a> {
 
     fn eval(&self, expr: &BoundExpr) -> Result<Value> {
         match expr {
-            BoundExpr::AggCall {
-                func,
-                wildcard,
-                arg,
-            } => {
-                if let Some((call, value)) = &self.extremum
-                    && *call == expr
-                {
-                    return Ok(value.clone());
-                }
-                let mut acc = Accumulator::new(*func, *wildcard);
-                for sr in self.rows {
-                    let v = match arg {
-                        Some(a) => eval_expr(a, sr)?,
-                        None => Value::Integer(1),
-                    };
-                    acc.step(&v);
-                }
-                acc.finalize()
-            }
+            BoundExpr::AggCall { .. } => self
+                .aggregates
+                .iter()
+                .find(|(call, _)| *call == expr)
+                .map(|(_, value)| value.clone())
+                .ok_or_else(|| Error::Execution("aggregate result was not finalized".into())),
             BoundExpr::Unary { op, expr } => {
                 let v = self.eval(expr)?;
                 let wrapped = BoundExpr::Unary {
@@ -733,7 +834,7 @@ Opcode::DistinctSkipIfSeen {
 ### 2. `LimitCheck`：一条指令同时搞定 `OFFSET` 跳过与 `LIMIT` 提前停机
 
 ```rust
-// src/vdbe/vm.rs
+// src/vdbe/vm.rs（实际 match 分支）
 Opcode::LimitCheck {
     counter_reg,
     offset,
@@ -745,23 +846,78 @@ Opcode::LimitCheck {
         Value::Integer(n) => *n,
         _ => 0,
     };
-    self.registers.set(counter_reg, Value::Integer(cur + 1));
+    self.registers
+        .set(counter_reg, Value::Integer(cur.saturating_add(1)));
     if cur < offset {
         self.pc = jump_skip;
-    } else if let Some(lim) = limit
-        && (cur - offset) >= lim
-    {
-        self.pc = jump_halt;
+    } else if let Some(lim) = limit {
+        let emitted = cur - offset;
+        if emitted >= lim {
+            self.pc = jump_halt;
+        } else if emitted == lim - 1 {
+            // The following ResultRow completes the limit.
+            // Terminate without reading/evaluating another candidate.
+            self.halt_after_result = Some(jump_halt);
+        }
     }
+}
+
+Opcode::ResultRow { start_reg, count } => {
+    if let Some(target) = self.halt_after_result.take() {
+        self.pc = target;
+    }
+    return Ok(StepResult::Row(self.registers.slice(start_reg, count)));
 }
 ```
 
-看看 `LimitCheck` 如何与编译器里的回填（Backpatching）配合：
-- 进入循环前，编译器分配一个计数寄存器 `counter_reg` 并发射 `LoadConst { dest_reg: counter_reg, value: Value::Integer(0) }`。
-- 每产出一行（已通过 `WHERE` 和 `DISTINCT`），`LimitCheck` 先把计数器自增 1，再判断旧值 `cur`：
-  - 若 `cur < offset`，跳转到 `jump_skip`（跳过 `ResultRow`，直接推进下一行）；
-  - 若 `(cur - offset) >= lim`，跳转到 `jump_halt`（直接跳出整个扫描/排序循环到 `Halt`，连后续未读的 B-Tree 页都不再触碰！）。
-- 在非排序流式查询（`SELECT * FROM big_table LIMIT 5`）中，这种提前停机机制意味着即使表里有 100 万行，VM 在吐出第 5 行后第 6 次进入 `LimitCheck` 就会瞬间 `jump_halt` 退出！
+编译器进入循环前准备计数寄存器 counter_reg，从零计数。对普通流式投影，符合 WHERE 后先调用 LimitCheck，再求输出列；若有 DISTINCT 则先求投影并去重，再计数。LimitCheck 当 cur < offset 时跳过当前候选；当已超额时跳往 Halt。对于即将发出的最后一行，它把 Halt 目标保存到 halt_after_result，ResultRow 发出该行前改写 pc，下一次 step 直接结束。无需处理另一个候选来探测配额是否耗尽。
+
+排序或聚合仍经过物化阶段，LimitCheck 不会让已发生的排序/累计凭空变成有界输入扫描。
+
+### 第九版边界：signed LIMIT/OFFSET 与零 LIMIT
+
+本实现仍只接纳绑定可识别的带符号整数常量，而不宣称完整 SQLite 的任意 LIMIT 表达式。负 LIMIT 表示不设上限；负 OFFSET 按零处理（包括最小 i64）。真实 Binder 节选如下。
+
+```rust
+// Accept signed integer literals in this SQL subset. SQLite treats a
+// negative LIMIT as unlimited and a negative OFFSET as zero.
+let limit = bind_signed_integer_term(stmt.limit.as_ref(), "LIMIT")?.filter(|n| *n >= 0);
+let offset = bind_signed_integer_term(stmt.offset.as_ref(), "OFFSET")?.map(|n| n.max(0));
+```
+
+LIMIT 0 先绑定、验证合法 SQL 和输出列，再在编译阶段仅保留列名，不打开输入游标、不计算 SUM。以下是编译器实际节选，外层随后添加 Halt。
+
+```rust
+// Binding has already validated all expressions and resolved the output
+// columns. A zero LIMIT is an empty query, even when the planned input
+// would read pages or evaluate an overflowing aggregate. Emit metadata
+// only; the enclosing compiler emits Halt without opening any cursors.
+if matches!(limit_cfg, Some((Some(0), _))) {
+    if let PhysicalPlan::SortGroupAggregate { projection, .. }
+    | PhysicalPlan::Project { projection, .. } = cur
+    {
+        self.columns = projection.iter().map(|(n, _)| n.clone()).collect();
+    }
+    return;
+}
+```
+
+`SELECT SUM(x) FROM t LIMIT 0` 即使输入的整数 SUM 会溢出，也应返回空行集（普通不带 LIMIT 的 SUM 仍报错）。`tests/v8_limit_zero.rs` 实测绑定失败仍报错、零行列名正确、输入页实际读取次数为零，以及 DISTINCT、ORDER BY、HAVING 和 GROUP BY 的零限制。
+
+### V9 执行修复：正 LIMIT 与 HAVING
+
+第十轮的三个原始差分路径已在 `tests/v9_execution.rs` 通过 SQLite 3.55.0 对照：
+
+- 表 t(x) 含 X'41'、X'FF'，SELECT x||'' AS text FROM t LIMIT 1 两台引擎均返回 A；反向插入两值，LIMIT 1 OFFSET 1 也只求值返回 A 的投影。DISTINCT 必须先求投影以去重，但满额后同样不再访问下一候选。非法 UTF-8 的实际求值仍应显式拒绝。
+- 表 t(x) 含 9223372036854775807 与 1，SELECT SUM(x) FROM t HAVING COUNT(*)=0 在两台引擎中均报整数溢出；聚合 SUM 若出现在 ORDER BY 中也不能被 HAVING 跳过。组内真实聚合调用预先收集/完成累计并缓存最终值，无需重复计算同一项。
+- 表 t(g,x) 含 (1, 9223372036854775807)、(1, 1)、(2, 3)，SELECT g,SUM(x) FROM t GROUP BY g HAVING COUNT(*)=1 两台都报溢出；改为 HAVING g=2 或 HAVING g>1 AND COUNT(*)=1 时均正常返回 2|3，因为可以先根据实际分组键条件拒绝第一组。不能以“总是提前计算所有组”简单修复。
+
+仍须区分 SQL 逻辑语义与 SQLite 的特殊优化器求值时机。当前正 LIMIT 的排序聚合一般先物化所有组，SQLite 在某些按组键排序 LIMIT 1 的计划中可避免后续组；HAVING 中特定常量折叠（例如与字面量整数 0 的 AND）也可能引起不同的求值路径，这些未作为完全等同的保证。重复投影组具有不同的隐藏排序键时，`CREATE TABLE t(g,x); INSERT INTO t VALUES('a',100),('b',25),('b',25),('c',1); SELECT DISTINCT COUNT(*) AS n FROM t GROUP BY g ORDER BY SUM(x);` 在 SQLite 3.55.0 输出 2、1，而当前 mini 先排序再 DISTINCT，输出 1、2；请选择由投影唯一决定的排序键，不依赖这种代表组差异。
+
+```bash
+cargo test --offline --locked --test v8_limit_zero
+cargo test --offline --locked --test v9_execution
+```
 
 > **🦀 Rust 惯用法与避坑：`SorterSort` 之后的游标重置**
 > 观察 `src/vdbe/vm.rs` 的 `Opcode::SorterSort`、`SorterData`、`SorterNext` 三条指令的协作：
@@ -849,10 +1005,10 @@ v|COUNT(*)
 | 不变量编号 | 核心不变量 | 所在文件 |
 | :---: | :--- | :--- |
 | **I-19.1** | `EphemeralSorter` 必须严格使用 `compare_storage_values` 并按列独立反转 `DESC` | `src/vdbe/sorter.rs` |
-| **I-19.2** | 无 `GROUP BY` 空表恒返回 1 行；有 `GROUP BY` 空表恒返回 0 行 | `src/vdbe/vm.rs` |
-| **I-19.3** | `SUM` 遇到全 `NULL` 返回 `NULL`，纯整数溢出返回错误，REAL 输入切换近似路径且绝不 panic | `src/vdbe/aggregate.rs` |
+| **I-19.2** | 无 GROUP BY 空输入生成一个全局聚合组，有 GROUP BY 空输入生成零组；最终输出还受 HAVING 与 LIMIT 影响 | `src/vdbe/vm.rs` |
+| **I-19.3** | 实际聚合调用在 HAVING 前完成求值；纯整数溢出返回错误，REAL 输入为近似路径；明确分组键谓词可预先拒绝组，特殊优化器边界见 19.7 | `src/vdbe/aggregate.rs` |
 | **I-19.4** | 聚合查询的 `ORDER BY` 表达式必须在 `AggBufEval` 内随每组切片同步求值 | `src/vdbe/compiler.rs`, `src/vdbe/vm.rs` |
-| **I-19.5** | `LIMIT / OFFSET` 永远在 `DISTINCT` 和 `ORDER BY` 之后执行，并在达到上限时立刻停机 | `src/vdbe/compiler.rs`, `src/vdbe/vm.rs` |
+| **I-19.5** | 逻辑分页依据最终结果；零 LIMIT 在绑定后直接 Halt；非 DISTINCT 流先处理 OFFSET，满额后 ResultRow 直接定位 Halt；排序与聚合仍有物化和优化器差异 | `src/vdbe/compiler.rs`, `src/vdbe/vm.rs` |
 
 本章对应教学标签：`ch19`。从下一章开始，我们将迈入全书最硬核的 **Part 5：事务、崩溃恢复与并发控制**！
 
@@ -973,6 +1129,73 @@ fn maximum_and_its_source_row() {
     let p = compile_plan_to_bytecode(&plan, bound.tables.len());
     let mut vm = Vm::new(p, &reader);
     assert_eq!(vm.run().unwrap().to_sqlite_list(), "b|5");
+}
+
+#[test]
+fn empty_limit_skips_overflowing_aggregate_but_keeps_column() {
+    let f = NamedTempFile::new().unwrap();
+    assert!(
+        Command::new("sqlite3")
+            .arg(f.path())
+            .arg("CREATE TABLE t(v);INSERT INTO t VALUES(9223372036854775807),(1)")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let reader = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&reader).unwrap();
+    let Statement::Select(q) =
+        parse_one_statement("SELECT SUM(v) AS total FROM t LIMIT 0").unwrap()
+    else {
+        panic!()
+    };
+    let bound = bind_select(&cat, &q).unwrap();
+    let plan = build_physical_plan(&cat, &bound);
+    let result = Vm::new(compile_plan_to_bytecode(&plan, bound.tables.len()), &reader)
+        .run()
+        .unwrap();
+    assert!(result.rows.is_empty());
+    assert_eq!(result.columns, ["total"]);
+}
+
+#[test]
+fn group_aggregate_errors_and_distinct_limit_follow_execution_boundary() {
+    let f = NamedTempFile::new().unwrap();
+    assert!(Command::new("sqlite3").arg(f.path()).arg("CREATE TABLE t(g,x);INSERT INTO t VALUES(1,9223372036854775807),(1,1),(2,3); CREATE TABLE s(x); INSERT INTO s VALUES(X'41'),(X'41'),(X'42'),(X'FF')").status().unwrap().success());
+    let p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&p).unwrap();
+    let run = |sql: &str| {
+        let Statement::Select(q) = parse_one_statement(sql).unwrap() else {
+            panic!()
+        };
+        let b = bind_select(&cat, &q).unwrap();
+        let plan = build_physical_plan(&cat, &b);
+        Vm::new(compile_plan_to_bytecode(&plan, b.tables.len()), &p).run()
+    };
+    assert!(
+        run("SELECT SUM(x) FROM t HAVING COUNT(*)=0")
+            .unwrap_err()
+            .to_string()
+            .contains("integer overflow")
+    );
+    assert!(
+        run("SELECT g,SUM(x) FROM t GROUP BY g HAVING COUNT(*)=1")
+            .unwrap_err()
+            .to_string()
+            .contains("integer overflow")
+    );
+    assert_eq!(
+        run("SELECT g,SUM(x) FROM t GROUP BY g HAVING g=2")
+            .unwrap()
+            .to_sqlite_list(),
+        "2|3"
+    );
+    assert_eq!(
+        run("SELECT DISTINCT x||'' FROM s LIMIT 1 OFFSET 1")
+            .unwrap()
+            .to_sqlite_list(),
+        "B"
+    );
 }
 ```
 

@@ -310,7 +310,7 @@ PhysicalPlan::Filter { input, predicate } => {
 
 我们采用经典的**占位 + 回填（Backpatching）**机制：
 1. 局部向前跳转：先以 `0` 作为占位地址发射指令并记录指令索引 `addr`，等循环体或分支体生成完毕后拿到 `let after = self.ops.len();`，再把 `self.ops[addr]` 覆盖为真实目标地址。
-2. 跨层提前终止（`LIMIT`）：流式查询中，`LimitCheck` 位于 `on_row` 回调最内层，当它达到 `limit` 时需要直接跳到整个查询末尾的 `Halt` 之前（而不是只跳出当前一次循环）。为此，`Compiler` 维护了一个 `limit_halt_patches: Vec<(usize, usize, i64, Option<i64>, usize)>` 列表，待 `compile_row_producer` 全部返回、确定了 `done_addr` 后，再统一批量回填所有 `LimitCheck` 的 `jump_halt`！
+2. 跨层提前终止（`LIMIT`）：流式查询中，`LimitCheck` 位于 `on_row` 回调最内层，它检查当前候选是否跳过或超额，并为最后有效结果登记 query 级 Halt 地址（而不是只跳出当前一次循环）。为此，`Compiler` 维护了一个 `limit_halt_patches: Vec<(usize, usize, i64, Option<i64>, usize)>` 列表，待 `compile_row_producer` 全部返回、确定了 `done_addr` 后，再统一批量回填所有 `LimitCheck` 的 `jump_halt`！
 
 ```rust
 // src/vdbe/compiler.rs (流式 LIMIT 回填节选)
@@ -374,6 +374,8 @@ pub struct Vm<'r, R: PageReader> {
     sorters: Vec<Option<EphemeralSorter>>,
     distinct_sets: Vec<Vec<Vec<Value>>>,
     agg_buffers: Vec<AggBuffer>,
+    /// LimitCheck can identify the final result before it is emitted.
+    halt_after_result: Option<usize>,
     /// Execution trace of visited PCs (for bytecode trajectory verification & debugging).
     pub trace_pcs: Vec<usize>,
 }
@@ -413,7 +415,7 @@ fn materialize_cursor_row(
 
 ### 14.5.2 逐段走查 `Vm::step()` 分发循环
 
-`Vm::step()` 的设计哲学与 `sqlite3_step()` 完全一致：**在一个无限 `loop` 中持续取指执行，直到遇到 `Opcode::ResultRow`（立即挂起并返回 `Ok(StepResult::Row(...))`，此时 `self.pc` 已经指向下一条指令，下次调用 `step()` 会无缝续跑）或遇到 `Opcode::Halt`（返回 `Ok(StepResult::Done)`）**。
+`Vm::step()` 的设计哲学与 `sqlite3_step()` 完全一致：**在一个无限 `loop` 中持续取指执行，直到遇到 `Opcode::ResultRow`（立即挂起并返回 `Ok(StepResult::Row(...))`，通常 self.pc 已指向下一条指令；若本行达到 LIMIT 上限，则已被改为 Halt 的 PC，下次 step 不再遍历输入）或遇到 `Opcode::Halt`（返回 `Ok(StepResult::Done)`）**。
 
 来看核心分发逻辑（`src/vdbe/vm.rs`）：
 
@@ -531,6 +533,9 @@ pub fn step(&mut self) -> Result<StepResult> {
                 }
             }
             Opcode::ResultRow { start_reg, count } => {
+                if let Some(target) = self.halt_after_result.take() {
+                    self.pc = target;
+                }
                 return Ok(StepResult::Row(self.registers.slice(start_reg, count)));
             }
             // ... 其余索引、排序、去重、聚合指令见完整源码
@@ -541,7 +546,7 @@ pub fn step(&mut self) -> Result<StepResult> {
 
 这里有三个值得细品的工程细节：
 
-1. **先递增 `pc`，再执行指令**：`self.pc += 1;` 发生在 `match op` 之前。这样做有两个好处：一是非跳转指令无需各自维护 `pc`；二是当 `ResultRow` 触发早退 `return Ok(StepResult::Row(...))` 时，`self.pc` 已经稳妥地指向了 `ResultRow` 之后的指令（通常是 `Next` 或 `Goto`），下一次调用 `vm.step()` 时不会重复吐出同一行！
+1. **先递增 `pc`，再执行指令**：`self.pc += 1;` 发生在 `match op` 之前。这样做有两个好处：一是非跳转指令无需各自维护 `pc`；二是当 `ResultRow` 触发早退 `return Ok(StepResult::Row(...))` 时，`self.pc` 已经稳妥地指向了 `ResultRow` 之后的指令（通常是 `Next` 或 `Goto`）；如果该行恰好满足正 LIMIT 的最后一个输出额度，`halt_after_result` 会把 pc 改到停机目标。下一次调用 `vm.step()` 不会重复输出同一行，也无需继续读取候选。
 2. **三值逻辑与 `IfZero`**：在 SQLite 中，条件判断需要正确处理 `NULL`（`TruthValue::Unknown`）。`IfZero` 并不是简单判断 `val == 0`，而是调用 `!to_truth(val).is_true()`——无论是 `False` 还是 `Unknown (NULL)`，都会触发跳转跳过该行，从而精确遵守 `WHERE NULL` 不返回行的 SQL 语义。
 3. **`snapshot_scope_rows` 与 `null_row` 标志**：当 `EvalExpr` 需要读取当前各张表的列值时，`Vm` 会根据 `scope_cursors` 从游标表中提取 `(RowId, Vec<Value>)` 快照。一旦某个表游标被执行了 `Opcode::NullRow`（第 18 章 `LEFT JOIN` 未匹配时），`null_row: true` 会让 `snapshot_scope_rows` 为该表返回 `None`，表达式求值器随即将该表的所有列解析为 `Value::Null`。
 
@@ -661,40 +666,67 @@ fn compile_row_producer(&mut self, plan: &PhysicalPlan, on_row: &dyn Fn(&mut Sel
 
 ## 14.7 与系统其余模块的集成：`EXPLAIN` 与事务执行路径
 
-在 `src/database.rs` 中，VDBE 虚拟机通过两条完全对称的路径接入整个数据库引擎：
+在 `src/database.rs` 中，执行查询与 EXPLAIN 都采用调用者会话对应的 Catalog：
 
-1. **常规 `SELECT` 执行路径**（`Database::execute_statement`）：
-   - 如果当前连接处于显式事务（`BEGIN ... COMMIT`）中，使用 `&atx.tx`（`WriteTransaction`）作为 `PageReader`，从而让本事务内尚未提交的 `INSERT/UPDATE/DELETE` 对自己立即可见（Read-Your-Own-Writes）；
-   - 如果不在显式事务中，则从 WAL 引擎获取一个只读 MVCC 快照 `snap = self.inner.wal.begin_read()?`，将其作为 `PageReader` 传入 `execute_physical_plan(&snap, &plan, bound.tables.len())`。
-2. **`EXPLAIN SELECT` 诊断路径**（`Database::execute_explain`）：
+1. 活动事务中的 SELECT 以 `&handle.tx` 作为 PageReader，使用该事务的 Catalog，未提交的修改对本会话可见；活动事务的 EXPLAIN 也使用同一 Catalog。
+2. 自动提交 SELECT 和 EXPLAIN 则先经 `begin_read_snapshot()` 取得只读快照，并从该快照加载 Catalog。这不是无条件为活动事务另开 WAL 快照。
+3. SELECT 经 Planner 与查询字节码编译器。INSERT/UPDATE/DELETE 的 EXPLAIN 经独立的 DML 编译器，只显示程序而不执行写操作。
+
+下面是完整引擎的实际自动提交 EXPLAIN 入口及公共编译函数（省略模块导入）：
 
 ```rust
-// src/database.rs 第 416-437 行
+// Database impl 内的方法
 fn execute_explain(&self, inner: &Statement) -> Result<QueryResult> {
-    let Statement::Select(sel) = inner else {
-        return Err(Error::Execution("EXPLAIN currently supports SELECT".into()));
-    };
-    let snap = self.inner.wal.begin_read()?;
+    let snap = self.begin_read_snapshot()?;
     let catalog = Catalog::load(&snap)?;
-    let bound = bind_select(&catalog, sel)?;
-    let plan = build_physical_plan(&catalog, &bound);
-    let plan_text = explain_plan(&plan, 0);
-    let compiled = compile_plan_to_bytecode(&plan, bound.tables.len());
-    let combined = format!(
-        "-- Physical Plan --\n{plan_text}\n-- VDBE Bytecode --\n{}",
-        format_bytecode(&compiled.ops)
-    );
+    explain_with_catalog(&catalog, inner)
+}
+
+// 模块中的公共编译入口
+fn explain_with_catalog(catalog: &Catalog, inner: &Statement) -> Result<QueryResult> {
+    let combined = match inner {
+        Statement::Select(sel) => {
+            let bound = bind_select(catalog, sel)?;
+            let plan = build_physical_plan(catalog, &bound);
+            let plan_text = explain_plan(&plan, 0);
+            let compiled = compile_plan_to_bytecode(&plan, bound.tables.len());
+            format!(
+                "-- Physical Plan --\n{plan_text}\n-- VDBE Bytecode --\n{}",
+                format_bytecode(&compiled.ops)
+            )
+        }
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
+            format!(
+                "-- DML Bytecode --\n{}",
+                compile_dml(catalog, inner)?.explain()
+            )
+        }
+        _ => {
+            return Err(Error::Execution(
+                "EXPLAIN supports SELECT, INSERT, UPDATE, DELETE".into(),
+            ));
+        }
+    };
     Ok(QueryResult {
         columns: vec!["plan".into()],
         rows: combined
             .lines()
-            .map(|l| vec![Value::Text(l.to_string())])
+            .map(|line| vec![Value::Text(line.to_string())])
             .collect(),
     })
 }
 ```
 
-可以看到，无论是 `EXPLAIN` 还是实际查询，都会严格经过 `bind_select -> build_physical_plan -> compile_plan_to_bytecode`。用户在 `EXPLAIN` 里看到的每一条地址、每一个寄存器号、每一次 `IdxSeek` 或 `SeekRowid`，就是 `Vm::step()` 接下来会逐条踩过的真实指令。
+这两条路径都编译同样的 SELECT 字节码；活动会话分支直接调用 `explain_with_catalog(&handle.tx.catalog, inner)`。可在完整 CLI 观察未提交的表：
+
+```sql
+BEGIN;
+CREATE TABLE t(x);
+EXPLAIN SELECT x FROM t;
+ROLLBACK;
+```
+
+本版会返回 TableScan 计划及真实字节码；换作 `EXPLAIN INSERT INTO t VALUES(1)` 则返回 DML 指令。这里返回 EXPLAIN 的结果而不是 ROLLBACK 的空结果，来自 v8 对 `Database::execute` / `Connection::execute` 的修订：多语句调用返回最后一个带列元数据的结果表（即使零行），其后无结果的 COMMIT/ROLLBACK 不覆盖它。第 15 章再观察写侧流程。
 
 ---
 
@@ -779,6 +811,97 @@ fn vdbe_vm_step_executes_real_bytecode_and_matches_explain() {
 >
 > 本机实际计划为 IndexNestedLoopJoin (Left) right=orders using index=idx_orders_uid。Rust 代码的指令含 Init、Rewind、IdxSeek、SeekRowid、NullRow、SorterInsert、SorterSort、ResultRow 和 Halt。SQLite 的 opcode 粒度和优化路径不同；两者不应逐条对应。测试独立验证真实 VM 轨迹与 JOIN 结果，而 `EXPLAIN` 命令用于直接观察编译结果。
 
+### V8/V9：LIMIT 0 的特殊编译与正 LIMIT 的输出边界
+
+LIMIT/OFFSET 中支持有符号整数直接量；负 LIMIT 表示不限额，负 OFFSET 按 0 处理。零 LIMIT 必须经过 Binder 完成名称和表达式验证，但不应打开游标、读取记录或求值聚合，仅保留列元数据。完整引擎编译器在正式生成输入程序前增加了这一短路：
+
+```rust
+// Binding has already validated all expressions and resolved the output
+// columns. A zero LIMIT is an empty query, even when the planned input
+// would read pages or evaluate an overflowing aggregate. Emit metadata
+// only; the enclosing compiler emits Halt without opening any cursors.
+if matches!(limit_cfg, Some((Some(0), _))) {
+    if let PhysicalPlan::SortGroupAggregate { projection, .. }
+    | PhysicalPlan::Project { projection, .. } = cur
+    {
+        self.columns = projection.iter().map(|(n, _)| n.clone()).collect();
+    }
+    return;
+}
+```
+
+以含有若干行的表 t 为例，`EXPLAIN SELECT x FROM t LIMIT 0` 实际 VDBE 指令只有：
+
+```text
+0000  Init { jump_to: 1 }
+0001  Transaction { write: false }
+0002  Halt
+```
+
+正 LIMIT 的流式执行也在 V9 改进。对三行的数据表，`EXPLAIN SELECT x FROM t LIMIT 2` 的主循环实际为：
+
+```text
+0005  LimitCheck { counter_reg: 2, offset: 0, limit: Some(2), jump_skip: 8, jump_halt: 10 }
+0006  EvalExpr -> r[1]
+0007  ResultRow { start_reg: 1, count: 1 }
+0008  Next { cursor: 0, jump_to: 5 }
+0010  Halt
+```
+
+非 DISTINCT 流式查询中，LimitCheck 先于投影，OFFSET 可跳过已满足 WHERE 但落在偏移范围内的候选行的投影计算。DISTINCT 需要先得到投影并去重，之后才能计入 OFFSET/LIMIT；ORDER BY 和聚合仍一般在输入物化之后分页。新的 VM 实际通过以下两个分支在最后一个有效结果处更新 PC：
+
+```rust
+// src/vdbe/vm.rs （match 的实际分支节选）
+Opcode::LimitCheck {
+    counter_reg,
+    offset,
+    limit,
+    jump_skip,
+    jump_halt,
+} => {
+    let cur = match self.registers.get(counter_reg) {
+        Value::Integer(n) => *n,
+        _ => 0,
+    };
+    self.registers
+        .set(counter_reg, Value::Integer(cur.saturating_add(1)));
+    if cur < offset {
+        self.pc = jump_skip;
+    } else if let Some(lim) = limit {
+        let emitted = cur - offset;
+        if emitted >= lim {
+            self.pc = jump_halt;
+        } else if emitted == lim - 1 {
+            // The following ResultRow completes the limit.
+            // Terminate without reading/evaluating another candidate.
+            self.halt_after_result = Some(jump_halt);
+        }
+    }
+}
+
+Opcode::ResultRow { start_reg, count } => {
+    if let Some(target) = self.halt_after_result.take() {
+        self.pc = target;
+    }
+    return Ok(StepResult::Row(self.registers.slice(start_reg, count)));
+}
+```
+
+旧版本第 N 行产出后仍可能 Next 到另一个候选，并求值其投影或过滤谓词。V9 的 halt_after_result 记录查询末尾地址；最后一个合法 ResultRow 读出连续结果寄存器的同时把 PC 改为 Halt，下次调用 step 不再触碰额外候选。此处没有新增 opcode。
+
+第十轮审查曾复现：
+
+```sql
+CREATE TABLE t(x);
+INSERT INTO t VALUES(X'41'),(X'FF');
+SELECT x||'' AS text FROM t LIMIT 1;
+```
+
+SQLite 3.55.0 返回 A，旧版因计算第二行的非 UTF-8 拼接错误退出。V9 已与官方结果一致，换成先插入 X'FF' 再插入 X'41' 并加 LIMIT 1 OFFSET 1 也返回 A。非法 UTF-8 本身仍属于执行表达式的拒绝边界，不应把修复说成支持任意 TEXT 字节。新增 `tests/v9_execution.rs` 还覆盖极端带符号限制、独立 LEFT JOIN 分支、DISTINCT 计数与排序分页；`tests/v8_limit_zero.rs` 保留零限制回归。
+
+HAVING 聚合的原反例也获得了执行修复：组内真实聚合调用在 HAVING 前完成；对可从明确分组键判定的谓词先拒绝无关组（见第 19 章）。不声称与 SQLite 的所有优化器求值顺序完全一样；例如正排序聚合仍可能先计算最终不输出的组。
+
+
 ---
 
 ## 14.9 本章小结
@@ -786,7 +909,7 @@ fn vdbe_vm_step_executes_real_bytecode_and_matches_explain() {
 本章完成了数据库执行层的核心抽象——VDBE 寄存器字节码虚拟机：
 
 1. **统一编译产物**：`CompiledProgram` 将 `EXPLAIN` 反汇编展示与 `Vm::run()` 实际执行彻底绑定为同一份指令流，消除了“计划与执行两张皮”的隐患。
-2. **可挂起的逐行执行**：`Vm::step()` 借助显式 `pc`、`RegisterFile` 和 `Vec<VmCursor>` 实现了与 `sqlite3_step()` 等价的拉取式（Pull-based）增量产出，天然支持 `LIMIT` 提前停机与按需流式读取。
+2. **可挂起的逐行执行**：`Vm::step()` 借助显式 `pc`、`RegisterFile` 和 `Vec<VmCursor>` 实现了与 `sqlite3_step()` 相似的拉取式（Pull-based）增量产出；零 LIMIT 在编译期结束；正 LIMIT 流式路径在最后有效 ResultRow 后直接指向 Halt，并可在无 DISTINCT 时先处理 OFFSET；排序和聚合仍可能先物化输入。
 3. **CPS 编译器与 Rust 类型工程**：通过 `compile_row_producer(&mut self, plan, &dyn Fn(&mut Self))` 配合跳转地址回填，将任意深度的物理算子树平铺为紧凑的线性字节码，同时以零堆分配的方式规避了 Rust 泛型闭包无限单态化递归。
 
 有了可执行查询引擎的骨架之后，下一章我们将把目光转向**数据变更（DDL/DML）**：看 `CREATE TABLE`、`DROP TABLE`、`INSERT`、`UPDATE`、`DELETE` 如何在 B-Tree 与事务守卫之上安全落地，以及如何彻底驯服数据库历史上著名的“万圣节问题（Halloween Problem）”。
@@ -796,7 +919,7 @@ fn vdbe_vm_step_executes_real_bytecode_and_matches_explain() {
 ## 14.10 动手练习与思考题
 
 1. **指令细化练习**：当前 `Opcode::EvalExpr` 在单条指令内递归求值整棵 `BoundExpr`。尝试为简单的列读取与算术加法新增 `Opcode::Column { cursor, col_idx, dest_reg }` 和 `Opcode::Add { lhs_reg, rhs_reg, dest_reg }`，观察 `EXPLAIN` 输出的变化，并思考粒度过粗与过细各自的权衡。
-2. **调试器扩展**：利用 `Vm::trace_pcs`，为 `Vm` 实现一个 `debug_trace(&self) -> String` 方法，将每次执行的 `(step_no, pc, opcode)` 打印出来。对一条带 `LIMIT 2` 的全表扫描查询跑一遍轨迹，验证 `Vm` 确实在产出第 2 行后立刻跳到了 `Halt`，而没有继续扫描表尾。
+2. **调试器扩展**：利用 `Vm::trace_pcs`，为 `Vm` 实现一个 `debug_trace(&self) -> String` 方法，将每次执行的 `(step_no, pc, opcode)` 打印出来。对三行表执行 LIMIT 2 并追踪 PC，验证输出第 2 行后下次 step 直接取 Halt，而非 Next 或 EvalExpr；对比旧版，并用非法 UTF-8 尾行、OFFSET、DISTINCT、有过滤的查询验证新控制流。
 3. **思考题（寄存器生命周期复用）**：目前 `Compiler::alloc_reg()` 只增不减（类似 SSA 虚拟寄存器分配）。如果一个复杂查询包含 20 层嵌套 `Filter`，会分配 20 个 `pred_reg`。请思考：在什么情况下可以安全复用同一个临时寄存器？为什么 `matched_reg`（JOIN 匹配标志）和 `counter_reg`（LIMIT 计数器）在循环内绝对不能被其他表达式覆盖？
 4. **思考题（错误中断与资源清理）**：如果 `Vm::step()` 在执行到第 50 行时，因为某条记录底层磁盘页损坏而返回 `Err(Error::Corrupt(...))`，此时 `Vm` 中已经打开的 `cursors` 和 `sorters` 会发生资源泄漏吗？请结合 Rust 的所有权与 `Drop` 机制给出分析。
 
@@ -896,6 +1019,13 @@ fn wildcard_is_still_a_wildcard_when_data_starts_with_percent() {
         right: Box::new(BoundExpr::Literal(Value::Text("%".into()))),
     };
     assert_eq!(eval_expr(&expression, &vec![]).unwrap(), Value::Integer(1));
+}
+
+#[test]
+fn numeric_literal_evaluation_preserves_real_sign_bit() {
+    use mini_sqlite::{sql::binder::BoundExpr, vdbe::expr_eval::eval_expr};
+    let v = eval_expr(&BoundExpr::Literal(Value::from_f64(-0.0)), &vec![]).unwrap();
+    assert!(v.bit_identical(&Value::Real(-0.0)));
 }
 ```
 

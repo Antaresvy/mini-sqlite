@@ -297,7 +297,7 @@ LEFT OUTER JOIN table_ref ON expr
 
 普通 JOIN 被视为 INNER JOIN；每一段连接都由右侧表引用和 ON 表达式组成。随后才解析 WHERE、GROUP BY、HAVING、ORDER BY 等部分。这里的 ON 不是投影表达式或全局过滤器的一部分，而是每个 JoinClause 自己的数据。
 
-有一点必须说明：SQLite 官方支持的完整语法比这个教学子集更丰富，包括 USING、NATURAL、RIGHT、FULL、子查询及其他组合形式。本实现不应通过吞掉未知关键字来假装支持它们；本章的全部公开实验只使用上述已实现的显式 ON 形式。使用 `EXPLAIN` 来检查支持的查询计划，不要试图以本章未涉及的语法断言所有 SQLite 的 SELECT 语义都已兼容。
+有一点必须说明：SQLite 官方支持的完整语法比这个教学子集更丰富，包括 USING、NATURAL、RIGHT、FULL、子查询及其他组合形式。本实现不应通过吞掉未知关键字来假装支持它们；本章的全部公开实验只使用上述已实现的显式 ON 形式。使用 `EXPLAIN` 来检查支持的查询计划，不要试图以本章未涉及的语法断言所有 SQLite 的 SELECT 语义都已兼容。第十轮审查亦发现 v8 对畸形输入 `SELECT 1 JOIN missing_table ON 0`（缺少 FROM）误返回 1。V9 在 Parser 中修复子句依赖：这条语句和无 FROM 的 LEFT JOIN 均与 SQLite 一样在语法阶段拒绝。完整引擎回归见 `cargo test --offline --locked --test v9_sql joins_require_a_from_clause_even_for_constant_projection`。
 
 ### 18.3.2 表实例和表本身不是一个概念
 
@@ -352,38 +352,90 @@ ORDER BY a.id,b.id;
 
 自连接实验的结果共有 10 行：1 的 ID 小于 2、3、4、5；2 的 ID 小于 3、4、5；3 的 ID 小于 4、5；4 的 ID 小于 5。这与五个元素中任选两个不同元素的计数一致。算法不需要专门为自连接添加不同的存储逻辑，只需要确保作用域与游标分离。
 
-### 18.3.3 绑定每次加入右表时可见的列
+### 18.3.3 先绑定完整名称作用域，再验证连接执行作用域
 
-`bind_select` 先寻找 FROM 的表元数据，然后逐个处理 JOIN。下面是其主要逻辑的摘录：
+在 v6 中，`bind_select` 在每加入一个右表时立即绑定该段 ON。第九轮审查发现这样做无法正确识别 JOIN ON 的投影别名，也可能漏掉后续表中的同名列，甚至把名为 TRUE/FALSE 的列或别名提前降为布尔常量。V8 改为两步：先收集 FROM 链上的全部表元数据，再绑定投影和 ON。
+
+第一步是收集所有表实例（下面两个代码段节选自 `src/sql/binder.rs`，省略 FROM 首表与投影绑定细节）：
 
 ```rust
 for jc in &stmt.joins {
     let meta = catalog
         .find_table(&jc.right.name)
-        .ok_or_else(|| Error::Schema(
-            format!("no such table: {}", jc.right.name)
-        ))?
+        .ok_or_else(|| Error::Schema(format!("no such table: {}", jc.right.name)))?
         .clone();
     let scope_idx = tables.len();
-    let alias = jc.right.alias
-        .clone()
-        .unwrap_or_else(|| meta.name.clone());
+    let alias = jc.right.alias.clone().unwrap_or_else(|| meta.name.clone());
+    tables.push(BoundTable {
+        scope_idx,
+        meta,
+        alias,
+    });
+}
+```
 
-    tables.push(BoundTable { scope_idx, meta, alias });
-    let on = bind_expr(&tables, &jc.on)?;
+第二步在投影别名已经收集后执行：使用完整的 `tables` 来解析名字、检查歧义、优先匹配真实列；若需要回退到投影别名，则使用已经绑定的表达式。
+
+```rust
+// Result aliases are visible in SQLite JOIN ON (after input
+// columns), and contextual TRUE/FALSE must not fall back to a literal
+// just because the result aliases have not yet been collected.
+//
+// Resolve against the complete FROM scope for ambiguity/precedence, then
+// check that the bound expression only uses rows available at this join.
+// This executor evaluates joins left-to-right rather than reordering them;
+// even INNER JOIN forward references must be rejected rather than read as
+// NULL or be mistaken for a TRUE/FALSE constant.
+for (idx, jc) in stmt.joins.iter().enumerate() {
+    let right_scope = idx + 1;
+    let on = bind_expr_with_aliases(&tables, &jc.on, &aliases)?;
     reject_aggregate(&on, "JOIN ON")?;
-
+    if references_later_scope(&on, right_scope) {
+        return Err(Error::UnsupportedFeature(
+            "JOIN ON references a table to its right".into(),
+        ));
+    }
     joins.push(BoundJoin {
         kind: jc.kind,
-        right_scope: scope_idx,
+        right_scope,
         on,
     });
 }
 ```
 
-在三张表的 FROM 链中，第一段 ON 可见 scope 0 与 1，第二段 ON 可见 scope 0、1、2。借助逐步绑定，我们不依赖优化器事后猜测某个表达式引用了哪个表。形式化一点，连接第 i 个右表时，ON 的自由列引用必须属于当时已经出现的作用域。它不应该读取还没有参加连接的将来表实例。
+这里的 `references_later_scope` 递归检查表达式是否依赖仍未参加连接的表实例：
 
-投影与 WHERE 则在所有表均加入之后绑定。对于未限定的列名，Binder 遍历已经绑定的表：没有同名列是错误；只有一个匹配则采用它；多个匹配则返回 ambiguous column name。对于限定名，绑定器只匹配 `BoundTable.alias`。没有显式别名时，该字段才使用表名。一旦绑定成功，VM 求值不再重复查表名。
+```rust
+fn references_later_scope(expr: &BoundExpr, available: usize) -> bool {
+    match expr {
+        BoundExpr::Column(c) => c.scope_idx > available,
+        BoundExpr::Unary { expr, .. } | BoundExpr::IsNull { expr, .. } => {
+            references_later_scope(expr, available)
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            references_later_scope(left, available) || references_later_scope(right, available)
+        }
+        BoundExpr::AggCall { arg: Some(arg), .. } => references_later_scope(arg, available),
+        _ => false,
+    }
+}
+```
+
+**完整名称作用域与运行期可用作用域不同**。在三张表的左深 FROM 链中，名称解析需要看完整的 0、1、2；第一段连接实际运行时只有 scope 0、1 可用，第二段才可以读取 0、1、2。因此先解析、再拒绝将来作用域的引用，不能先在不完整的名字集合里误绑定。对于完整 SQLite，某些 INNER JOIN 可通过重排支持向其右侧表的引用；本版执行器不做重排，连 INNER JOIN 也显式拒绝该情况，而不是把未准备好的游标当成 NULL。
+
+有无结果别名会切实改变谓词：
+
+```sql
+CREATE TABLE a(x);
+CREATE TABLE b(y);
+INSERT INTO a VALUES(7);
+INSERT INTO b VALUES(2);
+SELECT a.x AS true,b.y FROM a JOIN b ON true=7;
+```
+
+本版与 SQLite 3.55.0 都返回 `7|2`。本版优先解析实际输入列；两个输入均没有同名 true 列，才解析输出别名，未命中才回退裸布尔字面量。如果再引入第三表 c 并执行第一段 `ON c.z=1`、第二段 `JOIN c ON 1`，SQLite 可重排 INNER JOIN 正常求值，而本版报告 `JOIN ON references a table to its right`。这属于明示不支持的优化能力。相关回归见完整引擎 `tests/v8_sql.rs`。
+
+对于限定名，绑定器只匹配 `BoundTable.alias`；没有显式别名才使用原表名。对于未限定列名，真实的重复匹配仍是歧义错误；一旦绑定成功，VM 求值不再反复查表名。V9 还让 `rowid`、`_rowid_`、`oid` 三种隐式行号名称遵循相同的输入列优先规则。在两个都没有实际 oid 列的表上执行 `SELECT 1 AS oid FROM a JOIN b ON oid=1`，SQLite 与 V9 均报告歧义，而不是回退到输出常量 1。若限定为 `a.oid`，即可选定左表真实行号。见完整引擎 `tests/v9_sql.rs` 中的 `ambiguous_hidden_rowids_do_not_fall_back_to_result_alias` 与 `hidden_rowid_spellings_participate_in_join_and_delete_filter`。
 
 用我们的数据运行：
 
@@ -815,7 +867,7 @@ inner.ops[skip_addr] = Opcode::IfZero {
 
 ### 18.6.4 SELECT 的 step 接口
 
-第 14 章中的 `Vm::step()` 在执行到 ResultRow 时返回一行，并保留 PC、寄存器与游标状态。下一次调用 step 会从 ResultRow 后继续，例如随后执行内层 Next。没有必要每次请求下一行都从外层第一条记录重新开始。
+第 14 章中的 `Vm::step()` 在执行到 ResultRow 时返回一行，并保留 PC、寄存器与游标状态。下一次调用 step 通常从 ResultRow 后继续，例如执行内层 Next；若该行已满足正 LIMIT 的最后一个额度，pc 已被设置为停机目标，下一次直接结束。没有必要每次请求下一行都从外层第一条记录重新开始。
 
 `run()` 在 step 返回 StepResult::Row 时依次收集到 Vec，直到 Done。对于大规模查询，当前 run 接口会将结果全部保存，不能据此声称整个引擎是常数内存流式查询系统。不过基本连接控制流本身已经按行产生中间结果，后续可以构建真正的流式客户端接口。
 
@@ -1368,6 +1420,45 @@ fn left_join_unmatched() {
     let r = vm.run().unwrap();
     assert_eq!(r.rows.len(), 2);
     assert_eq!(r.rows[0][1], mini_sqlite::types::Value::Null);
+}
+
+#[test]
+fn left_join_boolean_result_alias_is_not_constant() {
+    let f = NamedTempFile::new().unwrap();
+    assert!(Command::new("sqlite3").arg(f.path()).arg("CREATE TABLE a(x); CREATE TABLE b(y); INSERT INTO a VALUES(0),(1); INSERT INTO b VALUES(8)").status().unwrap().success());
+    let reader = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&reader).unwrap();
+    let Statement::Select(q) =
+        parse_one_statement("SELECT a.x AS true,b.y FROM a LEFT JOIN b ON true").unwrap()
+    else {
+        panic!()
+    };
+    let bound = bind_select(&cat, &q).unwrap();
+    let plan = build_physical_plan(&cat, &bound);
+    let result = Vm::new(compile_plan_to_bytecode(&plan, bound.tables.len()), &reader)
+        .run()
+        .unwrap();
+    assert_eq!(result.to_sqlite_list(), "0|NULL\n1|8");
+}
+
+#[test]
+fn left_join_limit_halts_all_streaming_branches() {
+    let f = NamedTempFile::new().unwrap();
+    assert!(Command::new("sqlite3").arg(f.path()).arg("CREATE TABLE l(id INTEGER PRIMARY KEY); CREATE TABLE r(id INTEGER PRIMARY KEY,x); INSERT INTO l VALUES(1),(2),(3); INSERT INTO r VALUES(2,X'41'),(3,X'FF')").status().unwrap().success());
+    let p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&p).unwrap();
+    let Statement::Select(q) =
+        parse_one_statement("SELECT r.x||'' FROM l LEFT JOIN r ON l.id=r.id LIMIT 1 OFFSET 1")
+            .unwrap()
+    else {
+        panic!()
+    };
+    let b = bind_select(&cat, &q).unwrap();
+    let plan = build_physical_plan(&cat, &b);
+    let r = Vm::new(compile_plan_to_bytecode(&plan, b.tables.len()), &p)
+        .run()
+        .unwrap();
+    assert_eq!(r.to_sqlite_list(), "A");
 }
 ```
 

@@ -20,7 +20,7 @@ SQLite 3 数据库文件的第 1 页（`PageId::ROOT = 1`）前 `100` 字节固�
 | `22` | 1 B | `u8` | `min_payload_frac` | `32` (`0x20`) | 必须为 `32`，否则报 `Error::Corrupt` |
 | `23` | 1 B | `u8` | `leaf_payload_frac` | `32` (`0x20`) | 必须为 `32`，否则报 `Error::Corrupt` |
 | `24..28` | 4 B | `u32 BE` | `change_counter` | `1` | 每次事务修改数据库时递增，供外部缓存失效检测 |
-| `28..32` | 4 B | `u32 BE` | `db_size_pages` | 实际页数 | 数据库总页数（每页 4096B）；提交或截断时同步更新 |
+| `28..32` | 4 B | `u32 BE` | `db_size_pages` | 实际页数 | 独立主库中只有非零且 version_valid_for 等于 change_counter 时可信，否则用物理完整文件页数；提交时同步更新 |
 | `32..36` | 4 B | `u32 BE` | `first_freelist_trunk` | `0` (`None`) | 首个 Freelist Trunk 页号；`0` 解析为 `Option<PageId>::None` |
 | `36..40` | 4 B | `u32 BE` | `total_freelist_pages` | `0` | Freelist 中所有 Trunk 页 + Leaf 页的总数 |
 | `40..44` | 4 B | `u32 BE` | `schema_cookie` | `0` | DDL 变更计数器；每次 `CREATE`/`DROP` 递增 |
@@ -32,8 +32,18 @@ SQLite 3 数据库文件的第 1 页（`PageId::ROOT = 1`）前 `100` 字节固�
 | `64..68` | 4 B | `u32 BE` | `incremental_vacuum_mode` | `0` | 非 `0` 表示开启增量回收，报 `UnsupportedFeature` |
 | `68..72` | 4 B | `u32 BE` | `application_id` | `0` | 供应用层识别文件类型的 `PRAGMA application_id` |
 | `72..92` | 20 B | `[u8; 20]` | 保留扩展区 | 全 `0` | 必须全部为 `0x00`，出现非零字节报 `Error::Corrupt` |
-| `92..96` | 4 B | `u32 BE` | `version_valid_for` | `1` | 标明 `sqlite_version_number` 对应的 `change_counter` |
+| `92..96` | 4 B | `u32 BE` | `version_valid_for` | `1` | 标明页数字段等 header 状态对应的 change_counter；不相等时不能相信独立主库的 db_size_pages |
 | `96..100` | 4 B | `u32 BE` | `sqlite_version_number` | `3_055_000` | 写入引擎版本号（`3 * 1_000_000 + 55 * 1_000 + 0` = SQLite 3.55.0） |
+
+第七轮修复的真实判定来自 DatabaseHeader::has_valid_db_size：
+
+```rust
+pub fn has_valid_db_size(&self) -> bool {
+    self.db_size_pages != 0 && self.version_valid_for == self.change_counter
+}
+```
+
+独立主库的 Pager 和 mark==0 的 WAL 快照头必须使用同一正规化逻辑，防止写事务依据陈旧非零页数截断 overflow 页。正常已提交的私有 WAL 不按此旧文件规则猜大小，而是严格验证其提交标记和合并视图 Page 1 的页数关系（第 22、23 章）。 V9 将 `WalState::committed_version` 同读者水位、逻辑页数一起捕获并用于 SQL 会话的升级检查，这是当前打开实例的内存提交版本，不是 SQLite 文件头的 change_counter，也不是私有 WAL 头新增字节。回写与日志重置不使已提交版本回绕；v9 未改变本附录主库和日志的磁盘布局。
 
 **生成默认文件头（`main`）**。在仓库根目录运行示例。`examples/book_header.rs` 调用 `DatabaseHeader::new_default(1).encode(&mut bytes)`，只输出 100 字节。`hexdump -Cv` 保留重复行，`sed` 去掉末尾单独显示长度的地址行。这样可以单独核对编码器，不受建表和插入引起的计数变化影响。
 
@@ -550,7 +560,7 @@ Step 7: zero 24B hdr + set_len(0) + journal.sync()       ══▶ [提交完成
                          (Frame 3 未提交 + Torn 尾部在恢复时被安全截断)
 ```
 
-恢复器逐帧验证 `salt1/salt2` 与 `cumulative_crc`，仅接纳以最后一个 `db_pages_on_commit > 0` 结尾的连续有效帧前缀。上图假设第 3 帧完整有效、最后一段不足一个帧，允许截断这段已验证的未提交尾部。若遇到非空的短头、完整坏头、完整坏帧或读取 I/O 错误，返回错误并保留文件，不能把不确定的损坏误判为未提交尾部。恢复结果经 WAL 同步后才发布内存索引。没有提交帧的有效 WAL 可以清空。
+恢复器逐帧验证 `salt1/salt2` 与 `cumulative_crc`，仅接纳以最后一个 `db_pages_on_commit > 0` 结尾的连续有效帧前缀。上图假设第 3 帧完整有效、最后一段不足一个帧，允许截断这段已验证的未提交尾部。若遇到非空的短头、完整坏头、完整坏帧或读取 I/O 错误，返回错误并保留文件，不能把不确定的损坏误判为未提交尾部。恢复结果经 WAL 同步后才发布内存索引。没有提交帧的有效 WAL 可以清空，但必须成功同步其空长度，不能因为当前观察到零长度就跳过持久化屏障。
 
 ### 4. `mini-sqlite` 附属日志与官方 SQLite 日志格式对比
 
@@ -560,8 +570,10 @@ Step 7: zero 24B hdr + set_len(0) + journal.sync()       ══▶ [提交完成
 | :--- | :--- | :--- | :--- |
 | 回滚日志文件名 | `<db>-mini-journal` | `<db>-journal` | `Database::open` 检测到 `<db>-journal` 存在即返回 `Error::ExternalJournalPresent` |
 | WAL 文件名 | `<db>-mini-wal` | `<db>-wal` + `<db>-shm` | `Database::open` 检测到 `-wal` 或 `-shm` 即拒绝打开，要求先在官方 `sqlite3` 完成 Checkpoint |
-| 校验和算法 | 标准 IEEE `CRC32`（`crc32fast`） | 自定义双 32 位滚动校验（`s0, s1`） | 主库在 Level 2 子集内离线互操作；交接采用 `close_for_handoff()` 并检查成功，确保所有句柄与快照退出且日志已经同步 |
+| WAL 校验和算法 | 标准 IEEE `CRC32`（`crc32fast`） | 自定义双 32 位滚动校验（`s0, s1`） | 主库在 Level 2 子集内离线互操作；交接采用 `close_for_handoff()` 并检查成功，确保所有句柄与快照退出且日志已经同步 |
 | 进程内并发索引 | 内存 `WalState` + `readers` 注册表 | 共享内存 `mmap` `-shm` 哈希表 | mini-sqlite 句柄之间使用文件锁与进程内协调；不共享官方 SQLite 锁协议。WalState 由 RwLock 等同步机制保护 |
+
+**双私有日志不允许同时非空。** 合法的模式切换清除并同步旧日志之后才允许新协议追加；打开引擎时若 `-mini-journal` 与 `-mini-wal` 都非空，必须在回放之前返回 Corrupt、保留主库与两份私有日志，不按名字或文件修改时间猜测先后顺序。空私有 journal 仍需同步其失效状态。分别核验主库、journal、WAL 的身份和租约；交接时释放所有句柄，不能仅凭主库文件可读判断交接已经完成。
 
 `src/transaction/wal/format.rs` 中链式校验和的计算实现清晰展示了每一帧如何进行非密码学的错误检测，关联前一帧与当前代际的盐值上：
 

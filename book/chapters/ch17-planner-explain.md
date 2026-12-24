@@ -481,7 +481,7 @@ pub fn explain_plan(plan: &PhysicalPlan, indent: usize) -> String {
 }
 ```
 
-在 `ch24` 仓库根目录依次执行。每次只把一条 `EXPLAIN` 放在命令末尾，因为 CLI 只显示最后一条语句的结果。
+在 `ch24` 仓库根目录依次执行。每次独立执行一条 `EXPLAIN`，因为 CLI 只显示最近一个具有列元数据的结果表，之后的无结果 DML 或 COMMIT 不覆盖它；要比较多条 EXPLAIN，应分别执行。
 
 ```bash
 plan_lab=$(mktemp -d)
@@ -596,6 +596,22 @@ fn index_must_preserve_affinity() {
 > ```
 > SQLite 3.55.0 实测计划为 `SEARCH t USING COVERING INDEX ix (v=?)`。地址 3 的 `Affinity` 为地址 4 的 `SeekGE` 准备数值键，查询返回 `0`。项目 CLI 在规划阶段调用 `comparison_key`，还会按 rowid 回表。运行 `cargo test --offline --locked --test acceptance_review index_must_preserve_affinity` 验证结果。
 
+
+### V8/V9：逻辑 LIMIT、空输入短路与精确执行边界
+
+WHERE、ORDER BY 与 LIMIT 的关系仍是 SQL 的逻辑处理顺序，不意味着每个物理算子都必须执行。V8 的 Binder 接受有符号整数直接量，负 LIMIT 归一化为不限额，负 OFFSET 归一化为 0。在绑定完成后，编译器可识别 LIMIT 0，无需打开 TableScan、IndexScan 或分组聚合的输入，仍返回完整的输出列元数据。
+
+```rust
+// Accept signed integer literals in this SQL subset. SQLite treats a
+// negative LIMIT as unlimited and a negative OFFSET as zero.
+let limit = bind_signed_integer_term(stmt.limit.as_ref(), "LIMIT")?.filter(|n| *n >= 0);
+let offset = bind_signed_integer_term(stmt.offset.as_ref(), "OFFSET")?.map(|n| n.max(0));
+```
+
+例如 `SELECT x FROM t LIMIT -1 OFFSET -2` 对 t 中按普通扫描顺序的 11、22、33 三行全部返回，官方与本版实测一致。对同一表查看 `EXPLAIN SELECT x FROM t LIMIT 0`，物理计划仍可显示 TableScan 子树，而 VDBE 实际只发射 Init、Transaction、Halt。这不是计划与执行两张皮：计划表示语义，编译器在已知输出为空时省掉无意义的工作。
+
+本版支持的是有符号整数直接量，并不是 SQLite 全部 LIMIT 表达式。V9 已明确拒绝无 LIMIT 的独立 OFFSET，见 v9_sql。对非 DISTINCT 的流式 SELECT，V9 发射 LimitCheck 后才计算投影，以便 OFFSET 跳过不需计算的行；DISTINCT 仍在投影去重之后计数。最后一个有效 ResultRow 令 PC 直接指向 Halt，不会继续扫描下一候选（第14章及 v9_execution）。正 LIMIT 的排序或聚合路径仍一般先物化数据，不能据此宣称所有查询都只读取指定数量的输入行。
+
 ---
 
 ## 17.9 本章小结
@@ -606,7 +622,7 @@ fn index_must_preserve_affinity() {
 2. **精准的访问路径下推**：实现了合取项拆解、比较方向对称翻转、`RowidSeek` 主键直达以及 `IndexScan`（含 `IdxSeek` + `IfKeyPastUpper` + `SeekRowid` 闭环）。
 3. **语义等价性防线（P1-1 复盘）**：通过 `comparison_key(lit, col.affinity)` 消除索引搜索时的类型亲和性错配（防漏查），通过保留外层残余 `Filter` 消除任何边界假阳性（防误查）。
 
-单表查询的规划与索引下推已经就绪。接下来在第 18 章，我们将把战场扩展到**多表连接（`INNER JOIN` 与 `LEFT JOIN`）**——看作用域如何消除跨表列名歧义，以及如何把 $O(N \times M)$ 的嵌套循环连接自动升级为 $O(N \log M)$ 的 **`IndexNestedLoopJoin`**！
+单表查询的规划与索引下推已经就绪。接下来在第 18 章，我们将把战场扩展到**多表连接（`INNER JOIN` 与 `LEFT JOIN`）**——看作用域如何消除跨表列名歧义，以及如何利用 **`IndexNestedLoopJoin`** 减少候选访问。在右侧候选数很少、回表成本有限时，主要定位成本近似 $O(N \log M)$；重复键、输出和回表成本不能省略，第 18 章将给出更完整的模型。
 
 ---
 
@@ -614,7 +630,7 @@ fn index_must_preserve_affinity() {
 
 1. **双边区间合并（Range Intersection）**：当前 `lower_logical` 遇到 `WHERE v >= 10 AND v <= 20` 时，只会把第一个匹配到的合取项（`v >= 10`）下推为 `Range { low: Some((10, true)), high: None }`，而把 `v <= 20` 留给外层 `Filter`（导致索引扫完整个右半区）。请改造 `lower_logical`，合并同一索引前导列上的上下界，生成 `Range { low: Some((10, true)), high: Some((20, true)) }`，并通过 `EXPLAIN` 验证生成的字节码同时包含 `IdxSeek` 和 `IfKeyPastUpper`！
 2. **支持 `DESC` 索引范围扫描**：为前导列为 `SortOrder::Desc` 的索引设计正确的 `IndexRangeBound` 映射与字节码截断逻辑（提示：在降序索引上，`v >= 10` 应该从 `IdxRewind` 开始扫描，并在 `cur_col < 10` 时提前停止）。
-3. **思考题（为什么 `WHERE v = 'abc'` 在 `v INTEGER` 上要小心处理）**：假设 `t(v INTEGER)` 中有一行合法插入的文本 `'abc'`（SQLite 动态类型允许 `INTEGER` 列存放无法转成整数的字符串）。执行 `SELECT v FROM t WHERE v = 'abc'` 时，`apply_affinity(Text("abc"), TypeAffinity::Integer)` 会返回什么？此时走 `IndexScan` 能正确命中这行吗？请结合 `src/sql/affinity.rs` 推演验证。
+3. **思考题（为什么 `WHERE v = 'abc'` 在 `v INTEGER` 上要小心处理）**：假设 `t(v INTEGER)` 中有一行合法插入的文本 `'abc'`（SQLite 动态类型允许 `INTEGER` 列存放无法转成整数的字符串）。执行 `SELECT v FROM t WHERE v = 'abc'` 时，`comparison_key(&Value::Text("abc".into()), TypeAffinity::Integer)` 会返回什么？此时走 `IndexScan` 能正确命中这行吗？请结合 `src/sql/affinity.rs` 推演验证。
 4. **思考题（何时不该走索引）**：假设表 `t` 有 10 万行，`v` 列只有 `0` 和 `1` 两个值各占 5 万行。执行 `SELECT * FROM t WHERE v = 1` 时，我们的规则优化器依然会选择 `IndexScan`。请分析在这种高选择率（50% 命中）场景下，`IndexScan` 的随机回表 I/O 为什么可能比全表扫描更慢，以及基于统计信息（如 SQLite 的 `ANALYZE` / `sqlite_stat1`）的代价优化器（CBO）会如何做出不同选择。
 
 ## 阶段源码实验
@@ -668,6 +684,52 @@ fn real_vm_materializes_old_short_records_with_snapshot_schema() {
     let program = compile_plan_to_bytecode(&plan, bound.tables.len());
     let mut vm = Vm::new(program, &reader);
     assert_eq!(vm.run().unwrap().to_sqlite_list(), "1|NULL\n2|present");
+}
+
+#[test]
+fn limit_zero_compiles_metadata_only_for_streaming_projection() {
+    let Statement::Select(q) = parse_one_statement("SELECT 1 AS v LIMIT 0").unwrap() else {
+        panic!()
+    };
+    let cat = Catalog::default();
+    let bound = bind_select(&cat, &q).unwrap();
+    let plan = build_physical_plan(&cat, &bound);
+    let program = compile_plan_to_bytecode(&plan, bound.tables.len());
+    assert_eq!(program.columns, ["v"]);
+    assert!(!program.ops.iter().any(|op| matches!(
+        op,
+        mini_sqlite::vdbe::Opcode::EvalExpr { .. }
+            | mini_sqlite::vdbe::Opcode::OpenReadTable { .. }
+    )));
+    let reader = Pager::open(Arc::new(MemoryStorage::new())).unwrap();
+    let result = Vm::new(program, &reader).run().unwrap();
+    assert!(result.rows.is_empty());
+    assert_eq!(result.columns, ["v"]);
+}
+
+#[test]
+fn stream_limit_does_not_read_or_project_a_later_candidate() {
+    use mini_sqlite::storage::FileStorage;
+    use std::process::Command;
+    let f = tempfile::NamedTempFile::new().unwrap();
+    assert!(Command::new("sqlite3").arg(f.path()).arg("CREATE TABLE t(x); INSERT INTO t VALUES(X'41'),(X'FF'); CREATE TABLE s(x); INSERT INTO s VALUES(X'FF'),(X'41')").status().unwrap().success());
+    let p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&p).unwrap();
+    for sql in [
+        "SELECT x||'' FROM t LIMIT 1",
+        "SELECT x||'' FROM t WHERE x||''='A' LIMIT 1",
+        "SELECT x||'' FROM s LIMIT 1 OFFSET 1",
+    ] {
+        let Statement::Select(q) = parse_one_statement(sql).unwrap() else {
+            panic!()
+        };
+        let b = bind_select(&cat, &q).unwrap();
+        let plan = build_physical_plan(&cat, &b);
+        let result = Vm::new(compile_plan_to_bytecode(&plan, b.tables.len()), &p)
+            .run()
+            .unwrap();
+        assert_eq!(result.to_sqlite_list(), "A", "{sql}");
+    }
 }
 ```
 

@@ -12,9 +12,9 @@ FROM "user table" AS u -- 行注释
 WHERE u.age >= 18 AND u.score <> 1.5e2;
 ```
 
-编译器前端的第一道工序，就是**词法分析（Lexing / Tokenization）**：把一维字符流切分成带有精确行列位置（`Span`）的结构化 Token 流，同时剥离空白与注释、解码 SQL 专有字面量（单引号转义、十六进制 Blob、科学计数法浮点），并在遇到非法字符或未闭合字面量时立即给出人类可读的报错坐标。
+编译器前端的第一道工序，就是**词法分析（Lexing / Tokenization）**：把一维字符流切分成带有行号、字节列号和字节范围（`Span`）的结构化 Token 流，同时剥离空白与注释、解码 SQL 专有字面量（单引号转义、十六进制 Blob、科学计数法浮点），并在遇到非法字符或未闭合字面量时立即给出人类可读的报错坐标。
 
-本章我们将完全**不依赖任何正则表达式库或词法生成工具**，在 `src/sql/lexer.rs` 中用不到 500 行清晰、零回溯的 Rust 代码，手写一个工业级 SQL 词法分析器。
+本章我们将完全**不依赖任何正则表达式库或词法生成工具**，在 `src/sql/lexer.rs` 中用手写、单次线性推进的 Rust 代码实现支持当前 SQL 子集的词法器。
 
 ---
 
@@ -58,7 +58,7 @@ SQL
 在 Rust 生态里，确实可以用 `regex` 或 `logos` 生成词法器。但在数据库内核（包括官方 SQLite 的 `tokenize.c`、PostgreSQL 的手写快速路径、rustc 自己的 `rustc_lexer`）中，**手写字节状态机**几乎是压倒性的工程选择，原因有三：
 
 1. **零额外依赖与编译速度**：`regex` 引入数十个子 crate 和 NFA/DFA 编译状态机，显著拖慢冷编译时间；手写 Lexer 只依赖 `std`，单次线性扫描 $O(n)$ 无任何回溯。
-2. **UTF-8 安全与精确行列诊断**：SQL 语法关键字、运算符和标点**全部落在 ASCII 范围（`< 0x80`）**，这意味着大多数扫描可以直接在 `&[u8]` 切片上以单字节下标完成，在字符串和被引用标识符内部按 UTF-8 字符推进，避免把多字节中文字符劈成非法切片导致 panic。
+2. **UTF-8 安全与字节位置诊断**：SQL 语法关键字、运算符和标点**全部落在 ASCII 范围（`< 0x80`）**，这意味着大多数扫描可以直接在 `&[u8]` 切片上以单字节下标完成，在字符串和被引用标识符内部按 UTF-8 字符推进，避免把多字节中文字符劈成非法切片导致 panic。
 3. **细粒度错误定位**：正则匹配失败通常只能告诉你“某处不匹配”，而手写 Lexer 在遇到未闭合的 `/* ...` 块注释、奇数长度的 `X'ABC'`、或未闭合的 `'hello` 字符串时，能够精准记录**起始行号与列号（`start_line`, `start_col`）**。
 
 ---
@@ -87,8 +87,8 @@ pub struct SpannedToken {
 ```
 
 请特别留意 `Span` 里同时保存了**两组坐标**：
-- `line` 与 `column`（从 1 开始）：用于向用户展示人类可读的语法错误（`Error::Syntax { line, column, message }`）；
-- `start` 与 `end`（原始 `&str` 中的字节偏移 `[start..end)`）：为第 12 章的 Parser 埋下至关重要的伏笔！当解析 `CREATE TABLE ...` 或 `CREATE INDEX ...` 时，Parser 只需取出首尾 Token 的 `span.start` 与 `span.end`，就能直接从原始输入切片 `&self.src[start_byte..end_tok.span.end]` 零拷贝提取规范的 `raw_sql` 存入 `sqlite_schema`！
+- `line` 与 `column`（从 1 开始，列按原始 UTF-8 字节计数）：用于定位语法错误（`Error::Syntax { line, column, message }`）；
+- `start` 与 `end`（原始 `&str` 中的字节偏移 `[start..end)`）：为第 12 章的 Parser 埋下至关重要的伏笔！当解析 `CREATE TABLE ...` 或 `CREATE INDEX ...` 时，Parser 只需取出首尾 Token 的 `span.start` 与 `span.end`，就能直接从原始输入切片 `&self.src[start_byte..end_tok.span.end]` 截取合法的 SQL 输入片段；Parser 随后用 `.to_string()` 生成有所有权的 `raw_sql`，避免将 AST 重新格式化为字符串！
 
 接下来看 `Token` 枚举与大小写不敏感的关键字映射表（`src/sql/lexer.rs`）：
 
@@ -132,8 +132,6 @@ pub enum Token {
     Not,
     Is,
     Null,
-    True,
-    False,
     Group,
     By,
     Having,
@@ -183,7 +181,7 @@ pub enum Token {
 
 同理 `CREATE INDEX between ON existing(v)` 也不能因为 BETWEEN 运算符未实现就把 between 当成普通索引名。词法识别能力与引擎语义能力是不同的两个集合：引擎可以认出一个词是关键字，然后明确拒绝不支持的语法，不能认为「我不会执行它」就等于「它是普通标识符」。
 
-SQLite 的[官方关键字列表](https://www.sqlite.org/lang_keywords.html)列出 147 个词。官方完整语法有上下文相关的关键字回退机制，一些关键字在明确需要名称的位置可以不加引号；但我们的简化文法选择更严格的兼容子集：要求所有这些词作为名称时必须加引号，避免把非法 DDL 写进磁盘。已经有独立语法 Token 的关键词按原规则处理，其余关键词由 ReservedKeyword 存储。
+SQLite 的[官方关键字列表](https://www.sqlite.org/lang_keywords.html)列出 147 个词。最终版 v8 特意将 TRUE 和 FALSE 留为普通标识符（不再生成独立的 True/False Token）：在表达式上下文中，它们可在名字解析失败后回退到布尔字面量；如果存在名为 true、false 的列或结果别名，则仍遵守正常解析规则。它们与须引用的保留关键字不能一概而论。第 12–13 章将展示 Parser/Binder 如何保留这种区别。官方完整语法有上下文相关的关键字回退机制，一些关键字在明确需要名称的位置可以不加引号；但我们的简化文法选择更严格的兼容子集：要求所有这些词作为名称时必须加引号，避免把非法 DDL 写进磁盘。已经有独立语法 Token 的关键词按原规则处理，其余关键词由 ReservedKeyword 存储。
 
 在一个本机安装 SQLite 动态库的开发环境中，可以用官方 `sqlite3_keyword_count()`、`sqlite3_keyword_name()` 运行时 API 枚举当前版本的关键词，作为静态列表维护依据。构建 mini-sqlite 本身不依赖系统 SQLite 动态库；它只在回归测试时调用官方 sqlite3 命令行验证格式与结果。
 
@@ -221,8 +219,6 @@ impl Token {
             "NOT" => Some(Self::Not),
             "IS" => Some(Self::Is),
             "NULL" => Some(Self::Null),
-            "TRUE" => Some(Self::True),
-            "FALSE" => Some(Self::False),
             "GROUP" => Some(Self::Group),
             "BY" => Some(Self::By),
             "HAVING" => Some(Self::Having),
@@ -311,6 +307,8 @@ pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>> {
         *p += 1;
     };
 ```
+
+**注意坐标含义**：现在的 `advance` 是逐字节推进，虽能安全解码 UTF-8 字符，但 `column` 并非 Unicode 字符序号或屏幕列号。例如 `SELECT '你好' @` 的 @ 在第 13 个字符处，实际 mini 报 line 1, column 17。NUL 预检同样采用字节坐标。
 
 正式扫描前新增 NUL 检查。即使 NUL 位于引号内部，也不能把它保存到 CREATE SQL：SQLite 的 SQL 接口不接受这样的原始文本，字段中的二进制 0 应使用合法 Blob 或外部值绑定机制表达，而不能嵌入 SQL 中。NUL 预检报告原始字节的行列位置。
 
@@ -499,7 +497,7 @@ SQL 字符串中的单引号转义规则是 `''` 表示一个字面量 `'`。更
 
 ### 3. 四种标识符风格与引用标识符
 
-除了后面扫描的裸标识符（`[A-Za-z_][A-Za-z0-9_]*`），SQLite 还允许用双引号 `"..."`、反引号 `` `...` `` 或方括号 `[...]` 包裹包含空格或与关键字同名的标识符（例如 `CREATE TABLE "select" ([user id] INT)`）：
+除了后面扫描的裸标识符（`[A-Za-z_][A-Za-z0-9_]*`），本子集使用 ASCII 裸标识符；SQLite 的裸标识符规则更宽松。当前 Lexer 另外允许用双引号 `"..."`、反引号 `` `...` `` 或方括号 `[...]` 包裹包含空格或与关键字同名的标识符（例如 `CREATE TABLE "select" ([user id] INT)`）：
 
 ```rust
         // Quoted identifier: "..." / `...` / [...]. SQLite doubles the
@@ -551,7 +549,7 @@ SQL 字符串中的单引号转义规则是 `''` 表示一个字面量 `'`。更
 
 ### 4. 数值字面量：整数、小数、科学计数法与溢出退化
 
-数字扫描支持 `42`、`3.14`、`1e10`、`2.5E-3` 等全部标准形式，并且专门还原了 SQLite 的溢出退化规则——当一串纯数字超出 `i64` 范围（例如 `9223372036854775808`）时，自动回退解析为 `Token::Float(f64)`：
+数字扫描支持以 ASCII 数字开头的 `42`、`3.14`、`1e10`、`2.5E-3` 等形式，并且专门还原了 SQLite 的溢出退化规则——当一串纯数字超出 `i64` 范围（例如 `9223372036854775808`）时，自动回退解析为 `Token::Float(f64)`：
 
 ```rust
         // Numeric literal
@@ -719,12 +717,14 @@ SQL 字符串中的单引号转义规则是 `''` 表示一个字面量 `'`。更
 | :--- | :--- | :--- | :--- |
 | **1** | `SELECT -9223372036854775808` | 词法阶段 `-` 与数字分离，`9223372036854775808` 超过 `i64::MAX` | 词法器先产出 `Minus` + `Float(9223372036854775808.0)`，避免整数解析报错（第 12 章结合原始整数 token 字面拼写精确处理 `i64::MIN`） |
 | **2** | `SELECT ''''` | 4 个单引号极易写错状态机 | 外层开闭引号各吃 1 个，中间 `''` 转义为 1 个 `'` → `Token::String("'")` |
-| **3** | `SELECT '你好，世界!'` | 多字节 UTF-8 导致列号错位或字符切碎 | `chars().next()` 完整读取每个中文字符，按 `len_utf8()` 同步推进 `pos` |
+| **3** | `SELECT '你好，世界!'` | 不能错误切碎 UTF-8；注意列号以字节计 | `chars().next()` 完整读取每个中文字符，按 `len_utf8()` 同步推进 `pos` |
 | **4** | `SELECT X'ABC'` | 奇数长度十六进制 | `decode_hex` 检查 `!s.len().is_multiple_of(2)`，返回精确行列的 `Error::Syntax` |
 | **5** | `SELECT 1 /* unclosed` | 块注释缺 `*/` 导致越界 panic | `while pos + 1 < bytes.len()` 安全退出并返回注释起点的 `unterminated block comment` |
 | **6** | `SELECT 1--comment\n+2` | `1` 与 `--` 之间没有空格 | 数字扫描停在 `-`，下轮循环进入 `--` 注释跳过至 `\n`，随后正确产出 `Plus` 和 `Integer(2)` |
 
 ---
+
+本章词法器与官方 SQLite 的完整语法存在有意的教学子集边界：前导小数点 `.5`、非 ASCII 裸标识符等尚未支持，未闭合的块注释也会明确报错。实际 SQLite 3.55.0 对 `SELECT .5` 输出 0.5，对 `SELECT 1 /* unclosed` 输出 1；v8 则分别报告 unexpected Dot、unterminated block comment。它们是当前的明确拒绝，不应把这两种输入列为已完整兼容的 SQL 格式。引用标识符可包含有效 UTF-8。
 
 ## 11.8 工程权衡：`Vec<SpannedToken>` vs 流式 `Iterator`
 
@@ -812,7 +812,7 @@ cargo test --offline --locked --test identifier_regression quoted_keywords_and_e
 本章对应教学标签：**`ch11`**。我们从零构建了 `src/sql/lexer.rs`：
 - 用 `Span { line, column, start, end }` 同时服务于精准报错与 `CREATE` 语句源码切片；
 - 正确处理了 SQL 独有的 `''` 单引号转义、`X'...'` 十六进制 Blob、4 种标识符风格、超大整数向 `f64` 退化、双字符前瞻运算符以及 `--` / `/* ... */` 注释；
-- 在纯字节扫描与 UTF-8 字符解码之间建立了严格不变量，保证中文与 Emoji 绝不 panic 或乱码。
+- 在纯字节扫描与 UTF-8 字符解码之间建立了严格不变量，在字符串及引用名称中按 UTF-8 字符解码；列号仍按字节计，非 ASCII 裸标识符尚未支持。
 
 下一章，我们将把这一串扁平的 `Vec<SpannedToken>` 交给 **递归下降 + Pratt 运算符优先级语法分析器**，构建出强类型的 SQL 抽象语法树（AST）。
 
@@ -856,6 +856,13 @@ fn lexer_distinguishes_quoted_identifiers_from_reserved_words() {
     assert!(matches!(&tokens[5].token,Token::ReservedKeyword(s) if s=="BETWEEN"));
     assert!(matches!(&tokens[6].token,Token::Ident(s) if s=="plain"));
     assert!(matches!(tokens[7].token, Token::Select));
+}
+
+#[test]
+fn true_and_false_are_contextual_identifiers() {
+    let tokens = tokenize("true FALSE").unwrap();
+    assert!(matches!(&tokens[0].token,Token::Ident(name) if name=="true"));
+    assert!(matches!(&tokens[1].token,Token::Ident(name) if name=="FALSE"));
 }
 ```
 

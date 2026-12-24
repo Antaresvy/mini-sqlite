@@ -9,7 +9,7 @@
 本章将沿着 10 步渐进式路径，完整实现：
 1. SQLite 官方 Freelist（Trunk / Leaf 链表）空闲页分配与回收器（`src/storage/freelist.rs`）；
 2. 溢出页链表安全回收 `free_overflow_chain`（`src/storage/overflow.rs`）；
-3. Table B+Tree 删除、叶/内部子节点重平衡、**Page 1 3996 字节容量守卫**、根页收缩以及 `DROP TABLE` 全树回收 `free_table_btree`（`src/storage/btree/balance.rs`）；
+3. Table B+Tree 删除、叶/内部子节点重平衡、**Page 1 虚根和独立的收缩容量检查**、根页收缩以及 `DROP TABLE` 全树回收 `free_table_btree`（`src/storage/btree/balance.rs`）；
 4. 对标 `std::collections::BTreeMap`、强制触发 `tree_height >= 3` 并全量清空收缩回 `height == 1` 的确定性属性测试（`tests/btree_proptest.rs`）。
 
 完成本章后，整个 **M2 可写存储引擎里程碑** 将正式收官。
@@ -80,7 +80,7 @@ Page 2: never used
 | :--- | :--- | :--- | :--- |
 | **墙 1：溢出链泄漏** | 删除一条 > 4061B 的记录 | 叶子页 Cell 没了，但挂在它后面的 Overflow Page 链成了孤儿页 | `Page N: never used` |
 | **墙 2：空叶页与 0-cell 非根内部页** | 连续删除某子树的全部记录 | 叶子页变空，若直接释放导致其父内部页 `cell_count == 0` | SQLite 禁止非根内部页退化为 0-cell 透传节点 |
-| **墙 3：Page 1 容量陷阱** | `sqlite_schema` 所在根页 `Page 1` 仅剩 2 个子页且尝试合并收缩 | 子页在普通 4096B 页里装得下（4040B），但拉回只有 **3996B** 可用空间的 Page 1 时直接溢出 | `compacted cells unexpectedly exceeded 4096-byte page capacity on PageId(1)` |
+| **墙 3：Page 1 容量陷阱** | `sqlite_schema` 所在根页 `Page 1` 仅剩 2 个子页且尝试合并收缩 | 子页 Cell 与槽位可能只能装入普通页的 4088B，不能装入 Page 1 的 3988B；强行收缩将超容量 | 正确做法是保留 Page 1 零 Cell 虚根，完整性检查仍应为 ok |
 | **墙 4：树高只增不减** | 插满 1000 行使树高升至 3，再全部删空 | 根节点 `0x05` 仍指向唯一空子页，查询和空间双重浪费 | 树高停留在 2 或 3，Freelist 回收页数少于 `page_count - 2` |
 
 要同时推倒这四堵墙，我们必须先打造一块可靠的底层基石——**SQLite 兼容的 Freelist 空闲页管理器**。
@@ -307,7 +307,11 @@ pub fn table_btree_delete(
 
         if cells_fit_in_page(root_page, child_view.page_type(), &raw_cells) {
             write_compacted_with_page1_guard(
-                tx, root_page, child_view.page_type(), child_view.right_most_child(), &raw_cells,
+                tx,
+                root_page,
+                child_view.page_type(),
+                child_view.right_most_child(),
+                &raw_cells,
             )?;
             free_page(tx, sole_child)?;
         }
@@ -318,7 +322,7 @@ pub fn table_btree_delete(
 ```
 
 这里的**根页原地收缩（Root Height Shrink）**和第 9 章的根页下沉分裂是完美的镜像对称：
-- 因为 `sqlite_schema` 中记录的表的 `rootpage` 编号（特别是 `Page 1` 本身）永远不能改变，所以树高减少时**不能**把 `sole_child` 变成新根，而必须把 `sole_child` 的全部 Cell 和页面类型（可能是 `TableLeaf` 也可能是 `TableInterior`）复制回 `root_page`，再把 `sole_child` 归还 Freelist！
+- 为保持当前引擎普通删除时的 catalog rootpage 号稳定，先判断唯一子页的所有 Cell 能否装入根页；若能放下，把子页的页型、Cell 和最右子指针复制回 root_page 并释放子页，否则不强行收缩。Page 1 容量特殊而保留唯一非空子页的虚根是合法状态。
 - 如果 `root_page == PageId::ROOT`（Page 1），`write_compacted_with_page1_guard` 会自动把最新的 100 字节数据库文件头拼装在 Page 1 开头。
 
 再看递归下降过程 `delete_recursive`：
@@ -331,7 +335,9 @@ fn delete_recursive(
     depth: usize,
 ) -> Result<bool> {
     if depth >= MAX_BTREE_DEPTH {
-        return Err(Error::Corrupt("Table B-Tree exceeded MAX_BTREE_DEPTH on delete".into()));
+        return Err(Error::Corrupt(
+            "Table B-Tree exceeded MAX_BTREE_DEPTH on delete".into(),
+        ));
     }
 
     let page_arc = tx.read_page(page_id)?;
@@ -343,7 +349,11 @@ fn delete_recursive(
                 Vec::with_capacity(view.cell_count() as usize);
             for i in 0..view.cell_count() {
                 let c = TableLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                entries.push((c.rowid, Bytes::copy_from_slice(c.raw_cell), c.first_overflow));
+                entries.push((
+                    c.rowid,
+                    Bytes::copy_from_slice(c.raw_cell),
+                    c.first_overflow,
+                ));
             }
             let Ok(pos) = entries.binary_search_by_key(&target, |(r, _, _)| *r) else {
                 return Ok(false);
@@ -352,7 +362,13 @@ fn delete_recursive(
             free_overflow_chain(tx, old_ovf)?;
 
             let remaining: Vec<Bytes> = entries.into_iter().map(|(_, b, _)| b).collect();
-            write_compacted_with_page1_guard(tx, page_id, BtreePageType::TableLeaf, None, &remaining)?;
+            write_compacted_with_page1_guard(
+                tx,
+                page_id,
+                BtreePageType::TableLeaf,
+                None,
+                &remaining,
+            )?;
             Ok(true)
         }
 
@@ -374,12 +390,21 @@ fn delete_recursive(
             }
 
             // Rebalance `child_pid` if it became empty or underfull (< 35% full).
-            rebalance_table_child(tx, page_id, &mut children, &mut keys, child_idx)?;
+            rebalance_table_child(tx, &mut children, &mut keys, child_idx)?;
 
             let int_cells: Vec<Bytes> = children[..keys.len()]
-                .iter().zip(keys.iter()).map(|(&ch, &k)| encode_table_interior_cell(ch, k)).collect();
+                .iter()
+                .zip(keys.iter())
+                .map(|(&ch, &k)| encode_table_interior_cell(ch, k))
+                .collect();
             let rmc = *children.last().unwrap();
-            write_compacted_with_page1_guard(tx, page_id, BtreePageType::TableInterior, Some(rmc), &int_cells)?;
+            write_compacted_with_page1_guard(
+                tx,
+                page_id,
+                BtreePageType::TableInterior,
+                Some(rmc),
+                &int_cells,
+            )?;
             Ok(true)
         }
         _ => unreachable!(),
@@ -387,30 +412,25 @@ fn delete_recursive(
 }
 ```
 
-真正的魔鬼藏在 `rebalance_table_child` 里——它既要处理**叶子子节点**的合并/重分配，又要处理**非根内部子节点**缩成 0-cell 时的合并/借位。
+`rebalance_table_child` 既处理叶子子页的合并，也处理非根内部子页缩成 0-cell 时的合并/重分配。
 
 ---
 
-## 10.6 核心攻防：叶重平衡、Page 1 3996B 守卫与非根内部页合并
+## 10.6 核心攻防：叶合并、Page 1 虚根与非根内部页平衡
 
 在 `rebalance_table_child` 中，我们分两大分支处理被删除后的子页 `children[child_idx]`：
 
-### 分支一：子页是 `TableLeaf`（合并 vs 重分配 + Page 1 3996B 守卫）
+### 分支一：子页是 `TableLeaf`（在普通页容量内合并）
 
 什么时候需要重平衡一个叶子子页？当它**完全为空**，或者占用字节数低于 `PAGE_SIZE / 3`（约 33.3%）时。我们先挑选一个相邻兄弟页 `(left_idx, right_idx)`（优先左兄弟，若自己是最左子页则选右兄弟），把两页的 Cell 拼到 `merged` 中。
 
-此时面临一个极其隐蔽的边界反例：
-> **反例：Page 1 合并后放不下导致 0-cell 死锁**
-> 假设 `sqlite_schema`（根页是 `Page 1`）曾经因为表很多而分裂成高度 2：`Page 1` 是内部页，有 2 个子叶页 `Page 10`（当前 0 字节，刚删空）和 `Page 11`（当前占用 4040 字节）。
-> 如果我们只检查 `cells_fit_in_page(left_pid, ...)`，由于 `Page 10` 是普通页（可用 4088B），`4040 <= 4088` 检查通过，于是合并成功、`Page 11` 被释放、`Page 1` 变成 0-cell 内部页只剩 `right_most_child = Page 10`。
-> 回到 `table_btree_delete` 试图把 `Page 10` 拉回 `Page 1` 时，灾难发生了：`Page 1` 扣除 100B 文件头和 8B 页头后只有 **3988B**（整个内容区+页头共 3996B），`4040 > 3988` 拉不回来！于是 `Page 1` 永远停留在 0-cell 内部页状态，触发 `PRAGMA integrity_check` 报警！
+旧版曾错误地要求“Page 1 最后两个子页合并后必须立刻收缩进 Page 1”，于是阻止能在普通页完成的合并，再尝试把幸存记录拆成两个非空叶。若只剩一条超大目录 Cell，根本无法拆分；旧做法可能使空叶残留，才是真正的格式问题。
 
-我们的解决方案干净而精确：
-1. 判断 `let collapsing_into_page1 = parent_id.is_root_page() && children.len() == 2;`；
-2. 如果正在合并 Page 1 的最后两个子页，就把容量检查目标设为 `PageId::ROOT`（即按 3996B 扣除文件头检查），而不是 `left_pid`（4096B）；
-3. 如果合并不下但 `child_cells.is_empty()`（其中一个子叶页已空），就调用 `partition_table_leaf_cells(&all_keyed)` 把两页的记录**对半重分配**到 `left_pid` 和 `right_pid`，并更新父节点分隔键 `keys[left_idx]`——这样既避免了空叶页，又让 Page 1 保持合法的 2 子页结构！
+**合法特殊形态**：普通非根空页不合法，但 Page 1 是例外的虚根：它可以是 ncell=0 的内部页，`right_most_child` 指向唯一非空普通子页。若幸存 Cell 与槽位合计占 4040B，普通叶内容区 4088B 可放下，Page 1 内容区仅 3988B 装不下，这是合法虚根，并非损坏。
 
-来看 `src/storage/btree/balance.rs` 中 `TableLeaf` 分支的真实代码：
+现在将两个操作分开：先以幸存的普通子页容量检查并合并，以便释放一个子页；最后由 `table_btree_delete` 判断是否能将唯一子页复制回 Page 1，不能放下就保留虚根。若普通子页已为空且合并却失败，则显式报告 Corrupt，而不把坏状态当成功。对未空、尚不能合并的稀疏叶，当前实现不强制重分配。
+
+来看 `src/storage/btree/balance.rs` 当前的 `TableLeaf` 分支：
 
 ```rust
         BtreePageType::TableLeaf => {
@@ -428,45 +448,49 @@ fn delete_recursive(
             } else {
                 return Ok(());
             };
-            let (left_pid, right_pid) = (children[left_idx], children[right_idx]);
-            let (left_buf, right_buf) = (tx.read_page(left_pid)?, tx.read_page(right_pid)?);
-            let (left_view, right_view) = (parse_table_page(left_pid, &left_buf)?, parse_table_page(right_pid, &right_buf)?);
-            if left_view.page_type() != BtreePageType::TableLeaf || right_view.page_type() != BtreePageType::TableLeaf {
+
+            let left_pid = children[left_idx];
+            let right_pid = children[right_idx];
+            let left_buf = tx.read_page(left_pid)?;
+            let right_buf = tx.read_page(right_pid)?;
+            let left_view = parse_table_page(left_pid, &left_buf)?;
+            let right_view = parse_table_page(right_pid, &right_buf)?;
+            if left_view.page_type() != BtreePageType::TableLeaf
+                || right_view.page_type() != BtreePageType::TableLeaf
+            {
                 return Ok(());
             }
 
             let mut merged = extract_leaf_raw_cells(&left_view)?;
-            merged.extend(extract_leaf_raw_cells(&right_view)?);
+            let right_cells = extract_leaf_raw_cells(&right_view)?;
+            merged.extend(right_cells.iter().cloned());
 
-            // Guard for Page 1: if merging the last 2 children of Page 1, ensure the merged leaf can collapse into Page 1!
-            let collapsing_into_page1 = parent_id.is_root_page() && children.len() == 2;
-            let capacity_target = if collapsing_into_page1 { PageId::ROOT } else { left_pid };
-
-            if cells_fit_in_page(capacity_target, BtreePageType::TableLeaf, &merged) {
-                write_compacted_with_page1_guard(tx, left_pid, BtreePageType::TableLeaf, None, &merged)?;
+            // Merging children and collapsing the root are separate
+            // operations. A virtual Page 1 root may keep one ordinary
+            // child, even when the 100-byte header prevents collapse.
+            if cells_fit_in_page(left_pid, BtreePageType::TableLeaf, &merged) {
+                write_compacted_with_page1_guard(
+                    tx,
+                    left_pid,
+                    BtreePageType::TableLeaf,
+                    None,
+                    &merged,
+                )?;
                 free_page(tx, right_pid)?;
                 children.remove(right_idx);
                 keys.remove(left_idx);
+                // Refresh separator key for `left_pid` if `left_idx < keys.len()`.
                 if left_idx < keys.len()
                     && let Some(max_k) = max_table_rowid(tx, left_pid)?
                 {
                     keys[left_idx] = max_k;
                 }
             } else if child_cells.is_empty() {
-                // `child_pid` had 0 cells, yet `collapsing_into_page1` prevented merging into Page 1:
-                // redistribute half of sibling's cells so neither leaf is empty!
-                let all_keyed: Vec<(RowId, Bytes)> = merged
-                    .into_iter()
-                    .map(|b| (TableLeafCellRef::parse(&b).unwrap().rowid, b))
-                    .collect();
-                let split = partition_table_leaf_cells(&all_keyed)?;
-                if split.len() == 2 {
-                    let l_raw: Vec<Bytes> = split[0].iter().map(|(_, b)| b.clone()).collect();
-                    let r_raw: Vec<Bytes> = split[1].iter().map(|(_, b)| b.clone()).collect();
-                    write_compacted_with_page1_guard(tx, left_pid, BtreePageType::TableLeaf, None, &l_raw)?;
-                    write_compacted_with_page1_guard(tx, right_pid, BtreePageType::TableLeaf, None, &r_raw)?;
-                    keys[left_idx] = split[0].last().unwrap().0;
-                }
+                // On valid input all sibling cells already fit an ordinary
+                // page, so merging an empty child cannot overflow.
+                return Err(Error::Corrupt(
+                    "empty table leaf cannot merge with sibling".into(),
+                ));
             }
             Ok(())
         }
@@ -480,7 +504,7 @@ fn delete_recursive(
 1. 取出左兄弟的 `(l_ch, l_keys)` 与右兄弟的 `(r_ch, r_keys)`；
 2. 计算连接 `l_ch.last()` 与 `r_ch.first()` 的**桥接分隔键 `bridge_key`**——即左子树的最大 `rowid`（`max_table_rowid(tx, *l_ch.last().unwrap())?.unwrap_or(keys[left_idx])`）；
 3. 拼出合并后的完整子指针与分隔键列表；
-4. 若放得下（同样带有 `Page 1` 3996B 守卫），直接合并到 `left_pid` 并释放 `right_pid`；
+4. 按幸存的普通子页 `left_pid` 容量检查；若放得下，合并并释放 `right_pid`。Page 1 的较小容量只在随后根收缩判断时使用；
 5. 若合并不下（说明相邻兄弟非常满），则调用 `partition_table_interior(&l_ch, &l_keys)` **借位重分配**，把中间的分隔键上提到父节点 `keys[left_idx]`，确保左右两个内部节点都至少拥有 1 个以上分隔键！
 
 ```rust
@@ -498,9 +522,12 @@ fn delete_recursive(
                 return Ok(());
             };
 
-            let (left_pid, right_pid) = (children[left_idx], children[right_idx]);
-            let (left_buf, right_buf) = (tx.read_page(left_pid)?, tx.read_page(right_pid)?);
-            let (left_view, right_view) = (parse_table_page(left_pid, &left_buf)?, parse_table_page(right_pid, &right_buf)?);
+            let left_pid = children[left_idx];
+            let right_pid = children[right_idx];
+            let left_buf = tx.read_page(left_pid)?;
+            let right_buf = tx.read_page(right_pid)?;
+            let left_view = parse_table_page(left_pid, &left_buf)?;
+            let right_view = parse_table_page(right_pid, &right_buf)?;
             let (mut l_ch, mut l_keys) = extract_interior_children_keys(&left_view)?;
             let (r_ch, r_keys) = extract_interior_children_keys(&right_view)?;
 
@@ -511,13 +538,19 @@ fn delete_recursive(
             l_ch.extend(r_ch);
 
             let merged_cells: Vec<Bytes> = l_ch[..l_keys.len()]
-                .iter().zip(l_keys.iter()).map(|(&ch, &k)| encode_table_interior_cell(ch, k)).collect();
-            let collapsing_into_page1 = parent_id.is_root_page() && children.len() == 2;
-            let cap_target = if collapsing_into_page1 { PageId::ROOT } else { left_pid };
-
-            if cells_fit_in_page(cap_target, BtreePageType::TableInterior, &merged_cells) {
+                .iter()
+                .zip(l_keys.iter())
+                .map(|(&ch, &k)| encode_table_interior_cell(ch, k))
+                .collect();
+            // As for leaves, capacity is that of the surviving child;
+            // Page 1's smaller capacity matters only when collapsing root.
+            if cells_fit_in_page(left_pid, BtreePageType::TableInterior, &merged_cells) {
                 write_compacted_with_page1_guard(
-                    tx, left_pid, BtreePageType::TableInterior, Some(*l_ch.last().unwrap()), &merged_cells,
+                    tx,
+                    left_pid,
+                    BtreePageType::TableInterior,
+                    Some(*l_ch.last().unwrap()),
+                    &merged_cells,
                 )?;
                 free_page(tx, right_pid)?;
                 children.remove(right_idx);
@@ -530,16 +563,31 @@ fn delete_recursive(
             } else {
                 // Redistribute `l_ch` / `l_keys` evenly across `left_pid` and `right_pid`!
                 let (parts, pulled) = partition_table_interior(&l_ch, &l_keys)?;
-                let ((lc, lk), (rc, rk)) = (&parts[0], &parts[1]);
+                let (lc, lk) = &parts[0];
+                let (rc, rk) = &parts[1];
                 let l_cells: Vec<Bytes> = lc[..lk.len()]
-                    .iter().zip(lk.iter()).map(|(&ch, &k)| encode_table_interior_cell(ch, k)).collect();
+                    .iter()
+                    .zip(lk.iter())
+                    .map(|(&ch, &k)| encode_table_interior_cell(ch, k))
+                    .collect();
                 let r_cells: Vec<Bytes> = rc[..rk.len()]
-                    .iter().zip(rk.iter()).map(|(&ch, &k)| encode_table_interior_cell(ch, k)).collect();
+                    .iter()
+                    .zip(rk.iter())
+                    .map(|(&ch, &k)| encode_table_interior_cell(ch, k))
+                    .collect();
                 write_compacted_with_page1_guard(
-                    tx, left_pid, BtreePageType::TableInterior, Some(*lc.last().unwrap()), &l_cells,
+                    tx,
+                    left_pid,
+                    BtreePageType::TableInterior,
+                    Some(*lc.last().unwrap()),
+                    &l_cells,
                 )?;
                 write_compacted_with_page1_guard(
-                    tx, right_pid, BtreePageType::TableInterior, Some(*rc.last().unwrap()), &r_cells,
+                    tx,
+                    right_pid,
+                    BtreePageType::TableInterior,
+                    Some(*rc.last().unwrap()),
+                    &r_cells,
                 )?;
                 keys[left_idx] = pulled[0];
             }
@@ -547,10 +595,16 @@ fn delete_recursive(
         }
 ```
 
-> **💡 SQLite 内核揭秘：为什么 `bridge_key` 必须来自 `max_table_rowid` 而不是直接信任旧 `keys[left_idx]`？**
+> **💡 为什么当前实现选择用 `max_table_rowid` 收紧 `bridge_key`？**
 > 在 SQLite 的 Table B+Tree 中，内部节点的分隔键满足 `left_subtree_max_rowid <= separator_key < right_subtree_min_rowid`。如果在更早的删除中，左子树原本的最大键已经被删掉了，旧的 `keys[left_idx]` 仍然大于等于新的左子树最大键（合法，不破坏查找），但用 `max_table_rowid(tx, *l_ch.last().unwrap())` 重新刷新成紧致上界，可以让合并/重分配后的分隔键始终紧贴真实数据边界，避免在连续删除后出现分隔键陈旧漂移。
 
 ---
+
+#### 真实 SQLite 互操作：虚根并非损坏
+
+在最终版运行 `cargo test --offline --locked --test v7_btree deleting_schema_row_can_leave_one_oversized_child_under_page_one`。测试用官方 SQLite 分别先后创建两个表，其中大表 DDL 含 4000 个空格；由 mini 删除小表并执行完整性检查、正常交接，官方完整性检查仍为 ok，Page 1 的 Cell 数由 1 变为 0。随后 mini 写入大表、创建和删除临时表、删除大表，官方完整性检查均通过。单独建立只有该超大目录记录的 mini 文件也能观察到 Page 1 internal ncell=0，普通子叶 ncell=1、payload=4043。
+
+`tests/v7_btree.rs` 还分别验证分隔键范围、允许合法陈旧分隔键、叶深度一致性与拒绝普通空叶。应对照这些结构性用例，而不仅检查行数。
 
 ## 10.7 `DROP TABLE` 全树回收：`free_table_btree`
 
@@ -619,9 +673,9 @@ fn free_table_btree_recursive(
 
 | 维度 | `mini-sqlite` 实现 | 官方 C SQLite (`btree.c`) | 权衡说明 |
 | :--- | :--- | :--- | :--- |
-| **重平衡触发时机** | 子页空或占用率 `< 1/3` 时尝试与单个相邻兄弟合并/重分配 | `balance_nonroot` 一次最多拉取 3 个连续兄弟页统一打包重排 | 3-sibling 打包可进一步减少页数，但代码量超 600 行；2-sibling 合并+重分配已完全满足官方所有 B-Tree 物理不变量 |
+| **重平衡触发时机** | 空或占用率 < 1/3 的叶页尝试与一个相邻叶页合并；零 Cell 非根内部页尝试合并或重分配 | `balance_nonroot` 一次最多拉取 3 个连续兄弟页统一打包重排 | 3-sibling 打包可进一步减少页数，但代码量超 600 行；这里选择简单的相邻页局部处理；用 SQLite 完整性与数据差分验证实际结果，不推断覆盖全部输入 |
 | **页内写回方式** | 全页重建压缩（`build_compacted_page`） | 原地维护 Freeblock 链表，空间碎片过多时才 Defragment | 重建压缩每次写入自动消除碎片，实现简洁且零碎片泄漏，单页 4KB 内存拷贝耗时仅 ~1μs |
-| **Freelist Trunk 上限** | 固定 `1016`（读取兼容至 `1022`） | `usable_size / 4 - 2`（留 6 个槽位余量） | 行为 100% 互操作兼容 |
+| **Freelist Trunk 上限** | 固定 `1016`（读取兼容至 `1022`） | 物理上限 `usable_size / 4 - 2`，兼容性写入时保留最后 6 个槽位 | 4096B 页：物理/读上限 1022，保守写入上限 1016 = 4096/4−8 |
 | **空闲页清零** | `allocate_page` 复用时整页填 `0` | 默认不清零（除非开启 `PRAGMA secure_delete = ON`） | 清零可防止旧页残留字节干扰调试与二进制比对 |
 
 ---
@@ -726,15 +780,15 @@ fn property_test_table_btree_against_btreemap_height_ge_3_and_root_shrink() {
 本章对应教学标签：**`ch10`**。我们用 3 个核心模块彻底打通了存储引擎的“回收闭环”：
 - **Freelist**：实现了 SQLite 原生 Trunk/Leaf 栈式页复用与环检测校验器；
 - **Overflow 回收**：在删行与覆盖更新时先读后释，杜绝溢出页泄漏与成环死循环；
-- **B+Tree 重平衡与收缩**：通过 Page 1 的 3996B 守卫、叶合并/对半重分配、非根内部页 0-cell 消除以及根页原地收缩，实现了与官方 `sqlite3` 100% 物理互操作的删除与 `DROP TABLE`。
+- **B+Tree 重平衡与收缩**：叶合并、非根内部页 0-cell 消除与根页原地收缩分开检查；Page 1 可以保留合法的零 Cell 虚根，避免让普通非根空叶残留。删除与 DROP TABLE 用真实 SQLite 文件和完整性检查交叉验收。
 
 至此，**第二篇（M2 可写存储引擎）圆满收官**。从下一章开始，我们将迈入**第三篇：SQL 前端与三值逻辑语义**，亲手打造零正则词法分析器、Pratt 语法分析器与语义绑定器。
 
 ### 延伸练习
 
 1. **多 Trunk 链表压力测试**：编写一个单元测试，连续分配并释放超过 `2500` 个物理页（跨越至少 3 个 Freelist Trunk 页），验证 `collect_freelist_pages()` 精确返回所有页，且再次全部分配后 `first_freelist_trunk` 准确回到 `None`、`total_freelist_pages == 0`。
-2. **Page 1 3996B 极限测试**：在 `sqlite_schema` 中连续创建足够多的表，迫使 `Page 1` 分裂成高度 2；然后删除其中一侧子页的所有表，使另一侧子页大小恰好落在 `3990B ~ 4050B` 之间，验证 `rebalance_table_child` 触发了“对半重分配”而不是硬塞进 `Page 1`，且官方 `sqlite3` 返回 `ok`。
-3. **思考题**：为什么 SQLite 默认的 `DELETE` 不自动收缩文件大小，而是需要用户显式执行 `VACUUM`？如果我们在事务提交时直接把尾部空闲页截断，为什么必须同步修改指向这些尾部页的所有 B-Tree 内部指针和溢出指针？
+2. **Page 1 虚根边界测试**：构造一条单独超大目录 Cell，在普通叶页能容纳而 Page 1 不能容纳。再创建一个小表、删除小表，验证普通页合并时不受 Page 1 收缩容量限制，保留唯一非空子页及零 Cell 虚根；继续创建、删除表使其最后收缩，检查 SQLite 的 integrity_check 与 dbstat。
+3. **思考题**：为什么 SQLite 默认的 `DELETE` 不自动收缩文件大小，而是需要用户显式执行 `VACUUM`？如果只截断 Freelist 中的确实空闲的尾页，应怎样修改 Freelist 链、页数并保证事务持久性？为什么这些空闲页本来就不应有 B-Tree 或 Overflow 活跃引用？如果还要迁移在用的尾页，应该怎样更新其所有活跃引用？
 
 ### 第四轮复盘：表树能缩根并不能证明索引树无残留
 
@@ -781,6 +835,54 @@ fn insert_and_remove() {
     assert!(table_btree_delete(&mut tx, root, RowId(1)).unwrap());
     assert!(!table_btree_delete(&mut tx, root, RowId(1)).unwrap());
     assert!(scan_table_all(&tx, root).unwrap().is_empty());
+}
+
+#[test]
+fn deletion_can_leave_one_nonempty_ordinary_child_under_page_one() {
+    use mini_sqlite::{
+        storage::{BtreePageType, FileStorage, PageReader, SlottedPageRef},
+        types::PageId,
+    };
+    use std::process::Command;
+    for big_first in [false, true] {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let big = format!("CREATE TABLE big(v TEXT{});", " ".repeat(4000));
+        let sql = if big_first {
+            format!("{big}CREATE TABLE small(a);")
+        } else {
+            format!("CREATE TABLE small(a);{big}")
+        };
+        assert!(
+            Command::new("sqlite3")
+                .arg(f.path())
+                .arg(sql)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+        let mut tx = InMemoryWriteTx::begin(&mut p);
+        let rows = scan_table_all(&tx, PageId::ROOT).unwrap();
+        let small = rows
+            .iter()
+            .find(|r| r.1[1].bit_identical(&Value::Text("small".into())))
+            .unwrap()
+            .0;
+        assert!(table_btree_delete(&mut tx, PageId::ROOT, small).unwrap());
+        let root = tx.read_page(PageId::ROOT).unwrap();
+        let virtual_root = SlottedPageRef::parse(PageId::ROOT, &root).unwrap();
+        assert_eq!(virtual_root.page_type(), BtreePageType::TableInterior);
+        assert_eq!(virtual_root.cell_count(), 0);
+        let child_id = virtual_root.right_most_child().unwrap();
+        let child = tx.read_page(child_id).unwrap();
+        assert_eq!(
+            SlottedPageRef::parse(child_id, &child)
+                .unwrap()
+                .cell_count(),
+            1
+        );
+        assert_eq!(scan_table_all(&tx, PageId::ROOT).unwrap().len(), 1);
+    }
 }
 ```
 

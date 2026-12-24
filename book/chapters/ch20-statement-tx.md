@@ -450,7 +450,10 @@ impl Connection {
         let stmts = parse_statements(sql)?;
         let mut last = QueryResult::empty();
         for stmt in stmts {
-            last = self.execute_statement(&stmt)?;
+            let result = self.execute_statement(&stmt)?;
+            if !result.columns.is_empty() {
+                last = result;
+            }
         }
         Ok(last)
     }
@@ -513,9 +516,9 @@ impl Connection {
 ```rust
 // src/database.rs
 pub(crate) fn begin_session_tx(&self) -> Result<ActiveTxHandle> {
-    let base_version = self.inner.committed_version.load(AtomicOrdering::SeqCst);
     let snap = Arc::new(self.begin_read_snapshot()?);
     let mark = snap.read_mark();
+    let base_version = snap.committed_version();
     let catalog = Catalog::load(snap.as_ref())?;
     let tx = WriteTransaction::new(snap, catalog);
     Ok(ActiveTxHandle {
@@ -538,10 +541,15 @@ fn upgrade_session_to_writer(&self, handle: &mut ActiveTxHandle) -> Result<()> {
     }
     {
         let mut busy = self.inner.writer_busy.lock();
+        if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+            return Err(Error::Transaction(
+                "database is in RecoveryRequired state; writes blocked".into(),
+            ));
+        }
         if *busy {
             return Err(Error::DatabaseLocked);
         }
-        if handle.base_version != self.inner.committed_version.load(AtomicOrdering::SeqCst) {
+        if handle.base_version != self.inner.wal.committed_version() {
             return Err(Error::BusySnapshot);
         }
         *busy = true;
@@ -559,6 +567,10 @@ pub(crate) fn commit_session_tx(&self, handle: &mut ActiveTxHandle) -> Result<()
 }
 ```
 
+第九版更新了批次 API 的返回约定：`Database::execute` 和 `Connection::execute` 都只保留最后一个结果表（有列名即可，零数据行也算结果）；COMMIT、ROLLBACK 和 DML 等不产生结果表的语句不会抹去上一结果。如果某条语句报错，则整个 API 调用返回错误，后续语句不执行；这并不自动撤销前面的独立 autocommit。官方 sqlite3 CLI 会分别展示多个有结果的语句，不能把其全部输出误认为本 API 的单一返回值。
+
+例如 `BEGIN; SELECT v FROM t; COMMIT` 返回 SELECT 的结果；若最后一个 SELECT 为空，返回空行集及它自己的列名。默认 REPL 的 .tables/.schema 通过 session_catalog 查看默认会话内的未提交 DDL 或旧事务的固定 Catalog。独立 Connection 的 begin_read_snapshot 则另取已提交快照，不等于 SQL 会话内读己之写。回归见 `tests/v8_api.rs`。
+
 两者的共享与隔离边界现在无比清晰：
 
 | 组件 | 归属层级 | 两个 `Connection` 是否共享？ |
@@ -573,7 +585,13 @@ pub(crate) fn commit_session_tx(&self, handle: &mut ActiveTxHandle) -> Result<()
 - `conn_b` 的 `SELECT` 读的是已提交快照，依然看到 `10`（彻底杜绝脏读）；
 - 如果 `conn_a` 被直接 `drop`（例如客户端断连）而未执行 `COMMIT`，`ActiveTxHandle` 随 `Connection` 一起析构，内存 `dirty_pages` 与其持有的 `WalReadSnapshot` 自动释放——等价于自动 `ROLLBACK`！
 
-另一个修复比会话槽位更深一层：原先两个 `Connection` 即便各自持有私有写集，也会基于同一份旧页构造写事务。若允许两者一前一后提交整张页面，后一笔写集可能把前一笔的值覆盖掉。这里新增了数据库级 `writer_busy` 租约与 `committed_version`：读事务可以共存，升级写事务时先拿租约，再比较事务的 `base_version`；只有持有租约且基线未过时的会话才能继续。租约直到 `ActiveTxHandle::drop` 才释放，不只是单条语句期间持锁。失败、正常提交和丢弃事务都走同一释放路径。`commit_session_tx` 对从未升级成写者的纯读事务直接返回成功，因此不会追加空 WAL 帧，也不会让陈旧读者为了结束读事务而被迫升级。
+另一个修复比会话槽位更深一层：原先两个 `Connection` 即便各自持有私有写集，也会基于同一份旧页构造写事务。若允许两者一前一后提交整张页面，后一笔写集可能把前一笔的值覆盖掉。这里采用数据库级 `writer_busy` 租约及 `WalState::committed_version`（本次打开期间单调递增的提交版本号）：读事务可以共存，升级写事务时先持写者门闩复查恢复状态及租约，再比较快照记录的 `base_version` 与当前已提交版本；只有持有租约且基线未过时的会话才能继续。租约直到 `ActiveTxHandle::drop` 才释放，不只是单条语句期间持锁。失败、正常提交和丢弃事务都走同一释放路径。`commit_session_tx` 对从未升级成写者的纯读事务直接返回成功，因此不会追加空 WAL 帧，也不会让陈旧读者为了结束读事务而被迫升级。
+
+**第十轮审查的 P2 反例与第九版修复。** 旧版先从 `DbInner` 的原子计数器读取提交版本，再获取读快照。两步之间若另一笔提交完成，新快照可能已经读到最新值，却携带旧 `base_version`；之后升级写事务时，即使写者早已退出，也误报 `BusySnapshot`。WAL、Rollback Journal 两模式合计 2400 次普通并发试验观察到 65 次此类保守拒绝；没有发现这条路径造成丢失更新。
+
+修复不是把那次原子读取挪到取得快照之后：反向的交错会使旧快照错误携带新版本，允许覆盖已经确认的更新。现在提交版本由 `WalState` 持有，`WalEngine::begin_read` 在统一的 `write_lock` 与 `state.write()` 注册边界同时捕获读水位、逻辑页数和提交版本；`begin_session_tx` 只从同一 `WalReadSnapshot` 获取 `mark`、`base_version`。WAL 发布帧的临界区同时增加提交版本；Rollback Journal 在完成持久化和缓存发布后、仍持提交门闩时增加版本。Checkpoint 截断会重置帧号，但不改变进程内提交版本；初始化、回滚、恢复旧状态或切换日志模式均不是新提交，不递增版本。真正过时的快照仍须 `ROLLBACK` 后重新开启事务。
+
+`tests/v9_snapshot.rs` 用可暂停一次同步屏障的真实内存 Storage 保持提交门闩，启动与提交重叠的 BEGIN；两种模式的新快照升级均由失败转为成功。控制组继续拒绝真正过时的 WAL 快照与阻塞原地写入的读者，并验证 `RecoveryRequired` 熔断和 Checkpoint/模式切换不篡改版本。修复后重跑 2400 次普通并发试验，未观察到误拒绝；这并非所有并发调度的形式化证明。队列与发布机制的代码见第 21–23 章。
 
 读者登记同样受保护。Rollback Journal 会原地覆写主库页，无法像 WAL 提供多版本页；所以从读事务取快照到结束之间，只要有另一个读者，写事务提交就返回 `Error::DatabaseLocked`。这是本项目明确采用的 fail-fast 语义，不是官方 SQLite 繁杂的 busy-handler。调用方应先结束读事务，再重试写事务。当前 `COMMIT` 取走会话句柄；失败后应重新 `BEGIN`，不能假设同一显式事务仍有效。
 
@@ -747,6 +765,26 @@ fn discarded_statement() {
         assert_eq!(g.tx().page_count(), 2);
     }
     assert_eq!(tx.page_count(), 1);
+}
+
+#[test]
+fn saved_write_survives_next_statement_rollback() {
+    let p = Arc::new(Pager::open(Arc::new(MemoryStorage::new())).unwrap());
+    let mut tx = WriteTransaction::new(p, Catalog::default());
+    {
+        let mut first = StatementGuard::begin(&mut tx);
+        first.tx_mut().extend_new_page().unwrap();
+        first.commit();
+    }
+    {
+        let mut second = StatementGuard::begin(&mut tx);
+        second.tx_mut().extend_new_page().unwrap();
+    }
+    assert_eq!(tx.page_count(), 2);
+    assert!(
+        tx.read_page(mini_sqlite::types::PageId::new(3).unwrap())
+            .is_err()
+    );
 }
 ```
 

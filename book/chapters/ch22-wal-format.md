@@ -12,11 +12,11 @@
 
 | 维度 | Rollback Journal 模式 | WAL（Write-Ahead Logging）模式 |
 | :--- | :--- | :--- |
-| **主 `.db` 文件在 `COMMIT` 时** | 必须被原地随机覆写 | **纹丝不动！**（稍后由 Checkpoint 异步批量回写） |
+| **主 `.db` 文件在 `COMMIT` 时** | 必须被原地随机覆写 | 不修改主库页（随后显式 Checkpoint 或交接回写） |
 | **写日志的内容** | 写**修改前**的原始页（Undo Log） | 写**修改后**的新脏页（Redo Log） |
 | **写盘 I/O 模式** | 日志顺序写 + 主库大量**随机写** | **帧顺序追加写（Append-Only）**到 `-mini-wal` 末尾 |
 | **单次提交 `fsync` 次数** | 4 次（日志体、日志头、主库、日志失效） | **仅 1 次 `wal.sync()`！** |
-| **并发读写模型** | 写主库时所有读事务必须阻塞 | **读不阻塞写、写不阻塞读**（为第 23 章 MVCC 奠基） |
+| **并发读写模型** | 原地提交拒绝其他活跃快照；提交门闩暂挡新快照 | 已登记旧读者可读历史页；新读者注册可能等待写者/Checkpoint 门闩 |
 
 WAL 的核心哲学极其优雅，一句话就能概括：**“永远不要在提交的临界路径上原地覆写主库，而是把修改后的新页封装成帧（Frame），顺序追加到 `-mini-wal` 日志末尾，并只用最后一帧上的一个非零标记来原子宣告提交！”**
 
@@ -168,7 +168,7 @@ pub fn frame_offset(frame_no: u64) -> u64 {
 当 `Database` 处于 `JournalMode::Wal` 时，事务提交不再调用 Rollback Journal，而是进入 `src/transaction/wal/engine.rs` 的 `WalEngine::commit_pages`：
 
 ```rust
-// src/transaction/wal/engine.rs
+// src/transaction/wal/engine.rs：WalEngine 方法原文
     pub fn commit_pages(
         &self,
         expected_base_frame: Option<FrameNo>,
@@ -176,6 +176,7 @@ pub fn frame_offset(frame_no: u64) -> u64 {
         new_db_pages: u32,
     ) -> Result<FrameNo> {
         let _wg = self.write_lock.lock();
+        self.lease.verify()?;
         if dirty_pages.is_empty() {
             return Ok(self.state.read().committed_frame);
         }
@@ -281,6 +282,8 @@ pub fn frame_offset(frame_no: u64) -> u64 {
             st.last_crc = prev_crc;
             st.db_pages_at_commit = new_db_pages;
             st.commit_db_pages.insert(final_committed, new_db_pages);
+            // Publish the epoch together with the new visible WAL frame mark.
+            st.committed_version = st.committed_version.wrapping_add(1);
         }
         Ok(final_committed)
     }
@@ -290,7 +293,7 @@ pub fn frame_offset(frame_no: u64) -> u64 {
 0. **确认提交前缀仍然有效**：在任何截断尾部或追加前运行 `verify_committed_prefix(None)`，重读并验证此前所有已提交帧。仅当成功才确认前缀边界。`frame_offset(next_fno)` 是下一帧起点，若首帧则以 0 为前缀长度。若上次 fsync 失败后残留较长尾部，先截断尾部再追加新提交，使新提交较短时也不会把旧尾帧随新同步持久化。
 1. **全程不持 `state.write()` 做磁盘 I/O**：整个 `write_at` 和最耗时的 `wal_storage.sync()` 都在 `write_lock`（单写者互斥锁）下进行，而**不持有 `state` 的读写锁**！这意味着在写事务苦等 `fsync` 落盘的几毫秒内，已注册的读者仍能获取 `state.read()` 查询历史帧；为了与 Rollback Journal 原地写入和 Truncate 的代际切换共享一致的门闩，新读者注册需要短暂等待 `write_lock`。
 2. **先 `wal_storage.sync()?`，后发布到内存 `WalState::index`**：绝不允许其他读者看到尚未落盘的新帧；万一 `sync()` 失败，内存 `WalState` 纹丝不动，未同步的尾帧不能通过内存索引访问；重启是否接受尾帧取决于实际落盘字节与有效提交边界，而同进程下一次提交会先截去未发布的尾部。。
-3. **一次性原子发布整批 `new_entries` 并推进 `committed_frame`**：在极短的 `self.state.write()` 临界区内，把本事务的所有帧一次性挂入 `st.index` 并更新 `st.committed_frame`。每条 FrameEntry 还保存已验证的真实帧头和 previous_crc。任何新开启的读事务，要么看到这笔事务的全部页，要么一个页也看不到！
+3. **一次性在状态锁内发布整批 `new_entries`、水位和提交版本**：在极短的 `self.state.write()` 临界区内，把本事务的所有帧一次性挂入 `st.index`，更新 `st.committed_frame`、页数记录及 `st.committed_version`。每条 FrameEntry 还保存已验证的真实帧头和 previous_crc。新开启的读事务在同一发布/注册门闩下取得整批数据对应的版本号：要么看到这笔事务的全部页和新版本号，要么一个新页也看不到（第 23 章）。版本号不再由外层 Database 在释放 WAL 提交锁之后单独递增。
 
 ---
 
@@ -494,10 +497,10 @@ fn reopened_wal_must_not_overwrite_next_commit() {
 
 ### 根治方案：打开时自动保留 WAL 模式
 
-让我们看看 `src/database.rs` 中完整的 5 步冷启动恢复序列（`init_with_storages`），感受 Rollback Journal 恢复、先扫 WAL、按合并视图或独立 Pager 校验、Schema 校验与 P0-1 模式保持如何环环相扣：
+让我们看看 src/database.rs 中 init_with_storages 的真实冷启动路径。先持有全部三个存储的租约，确认两种私有日志并非同时非空，才有资格恢复；不论主库是否为空，都要完成 rollback 日志的持久清理。随后才扫描 WAL、决定合并视图或独立 Pager、验证 Schema 并确定日志模式。
 
 ```rust
-// src/database.rs
+// src/database.rs：Database 方法原文
 fn init_with_storages(
     db_path: Option<PathBuf>,
     main_db: Arc<dyn Storage>,
@@ -505,10 +508,20 @@ fn init_with_storages(
     wal_storage: Arc<dyn Storage>,
     mode: JournalMode,
 ) -> Result<Self> {
+    let lease = StorageLease::acquire(&[&main_db, &journal_storage, &wal_storage])?;
     // 1. Recover any leftover Hot Rollback Journal BEFORE reading Page 1!
-    if main_db.len()? > 0 {
-        let _ = recover_hot_journal(main_db.as_ref(), journal_storage.as_ref())?;
+    // A legal mode transition clears and syncs the old log before the
+    // new persistence protocol can write. Simultaneous nonempty logs
+    // mean ambiguous history (e.g. an older buggy executable); never
+    // guess their relative ordering or modify either before diagnosis.
+    if wal_storage.len()? > 0 && journal_storage.len()? > 0 {
+        return Err(Error::Corrupt(
+            "both rollback journal and WAL are nonempty; preserving both logs".into(),
+        ));
     }
+    // Always establish durable journal cleanliness: even a currently
+    // empty main file must not bypass a potentially HOT journal.
+    let _ = recover_hot_journal(main_db.as_ref(), journal_storage.as_ref())?;
 
     // 2. Recover WAL first, using only the count of complete main pages.
     // The physical main file may contain Page 1 from a newer checkpoint
@@ -517,12 +530,13 @@ fn init_with_storages(
         .map_err(|_| Error::Corrupt("main page count exceeds u32".into()))?;
     let main_cache = Arc::new(MainDbCache::new(512));
     let wal_cache = Arc::new(WalFrameCache::new(512));
-    let wal = Arc::new(WalEngine::open(
+    let wal = Arc::new(WalEngine::open_leased(
         Arc::clone(&main_db),
         Arc::clone(&wal_storage),
         Arc::clone(&main_cache),
         Arc::clone(&wal_cache),
         physical_pages,
+        lease,
     )?);
 
     // 3. With a committed WAL, validate the merged view rather than the
@@ -561,12 +575,16 @@ fn init_with_storages(
             mode: Mutex::new(effective_mode),
             db_state: Mutex::new(DatabaseState::Ready),
             writer_busy: Arc::new(Mutex::new(false)),
-            committed_version: AtomicU64::new(0),
             active_tx: Mutex::new(None),
+            auto_handoff_on_drop: true,
         }),
     })
 }
 ```
+
+无已提交 WAL 时，独立 Pager 按数据库文件头的有效性规则确定逻辑页数。第七轮源码修复指出：页数非零且 version_valid_for 等于文件 change_counter 时才信任页数字段，否则使用完整物理页数；mark==0 的快照头也必须采用这个逻辑页数，不能把陈旧非零值带回写事务。已提交私有 WAL 仍按明确提交页数核对合并 Page 1（不应用旧文件归一化绕过校验）。见第 23 章及 v7_page_count 实验。
+
+`WalState::committed_version` 是当前打开实例的内存提交版本号，初始化为 0；WAL 恢复只重建持久化帧索引、页数与校验元数据，不把历史帧数重新解释成这个版本号，因为重开前的 SQL 会话和快照已经不存在。回放旧日志、Checkpoint 回写和代际截断均不新增逻辑提交。
 
 只要磁盘上的 `-mini-wal` 恢复出了任何已提交帧（`wal.committed_frame() > 0`），数据库打开后**必须自动保持在 `JournalMode::Wal`**，强制后续所有新提交继续顺序追加到 WAL 末尾（`v=2` 追加在 `v=1` 之后），绝不允许绕开 WAL 偷写主库！
 
@@ -832,7 +850,7 @@ fn wal_recovery_truncates_uncommitted_and_torn_trailing_frames() {
 | **I-22.5** | WAL 恢复遇到 I/O 错误、非空短头、完整坏头或坏帧，直接报错并保留日志；只截断已确认未提交/不完整的末尾 | `src/transaction/wal/recovery.rs` |
 | **I-22.6** | 先恢复 WAL 再验证合并视图；缺失或不完整的主库页必须全部由已提交帧覆盖 | `src/database.rs`、`src/transaction/wal/engine.rs` |
 
-本章对应教学标签：`ch22`。现在我们的 WAL 已经能高速顺序写入并防断电崩溃了，但还有一个终极挑战在等着我们：**当多个读线程、一个写线程、以及后台 Checkpoint 同时运转时，如何保证旧读者永远不会被 Checkpoint 踩踏？** 这正是第 23 章的重头戏！
+本章对应教学标签：`ch22`。现在我们的 WAL 已经能高速顺序写入并防断电崩溃了，但还有一个重要问题：**当多个读线程、一个写线程、以及显式 Checkpoint 同时运转时，如何保证旧读者永远不会被 Checkpoint 踩踏？** 这正是第 23 章的重头戏！
 
 ---
 
@@ -890,6 +908,24 @@ fn decode_checksummed_header() {
     assert_eq!(WalHeader::decode(&a), Some(h));
     a[14] ^= 1;
     assert!(WalHeader::decode(&a).is_none());
+}
+
+#[test]
+fn frame_crc_includes_commit_count_and_page_bytes() {
+    use mini_sqlite::{transaction::wal::WalFrameHeader, types::PageId};
+    let payload = [0; 4096];
+    let page = PageId::ROOT;
+    let crc = WalFrameHeader::compute_cumulative_crc(0, page, 1, 3, 4, &payload);
+    assert_ne!(
+        crc,
+        WalFrameHeader::compute_cumulative_crc(0, page, 0, 3, 4, &payload)
+    );
+    let mut changed = payload;
+    changed[100] = 1;
+    assert_ne!(
+        crc,
+        WalFrameHeader::compute_cumulative_crc(0, page, 1, 3, 4, &changed)
+    );
 }
 ```
 

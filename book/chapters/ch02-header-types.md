@@ -295,10 +295,9 @@ impl Value {
     pub fn from_f64(v: f64) -> Self {
         if v.is_nan() {
             Self::Null
-        } else if v == 0.0 {
-            // Normalize -0.0 to +0.0 for deterministic binary encoding & hashing.
-            Self::Real(0.0)
         } else {
+            // The sign bit of zero affects NUMERIC/INTEGER storage affinity.
+            // SQL comparison and text formatting still treat ±0 as equal.
             Self::Real(v)
         }
     }
@@ -361,7 +360,7 @@ impl fmt::Display for Value {
 ```
 
 
-`Value::from_f64` 将 NaN 归一为 NULL，将负零归一为正零。这主要用于构建确定性值表示，避免序列化与测试因 NaN 负载位而分裂。对盘上已有浮点数据解码时也会走这个函数。所以“bit_identical”是对已经处于我们表示中的值进行比较，并不保证对于任意 IEEE-754 负零或 NaN 的字节序列都原样往返。
+`Value::from_f64` 将 NaN 归一为 NULL，但保留负零符号位。对盘上浮点数据解码时也会走这个函数。负零与正零数值上相等，却可能在 NUMERIC/INTEGER 存储亲和性上产生不同存储类；SQLite 将负零 REAL 保持为 REAL，而正零可以转成 INTEGER 0。bit_identical 比较物理表示的位模式，不能代替 SQL 等号。NaN 被规范化为 NULL，所以不保证任意 IEEE-754 NaN payload 原样往返。
 
 `bit_identical` 和 SQL 中的等号是两个不同的合同。两个 NULL 在 codec 的 round-trip 测试里确实应该被视为相同表示；然而在 SQL 中 `NULL = NULL` 返回未知（NULL），不会在 WHERE 中被当作真。再如 INTEGER 1 与 REAL 1.0 的表示不同，但在数值比较中可能相等。我们不对 Value 直接 derive PartialEq/Eq/Ord，这是为了让使用者必须选择适合场景的比较器。第 13 章会构建三值逻辑和数值语义。
 
@@ -413,7 +412,7 @@ TEXT 使用拥有所有权的 String，BLOB 使用 bytes::Bytes。前者必须�
 
 读到 `write_version=2` 并不代表本程序能读取官方 SQLite 尚未 checkpoint 的 WAL。文件头和外部日志的兼容性是两个不同层级。第 3 章的 FileStorage 会拒绝带有外部官方 WAL、SHM 或热日志的数据库。读取以后的 `prepare_for_sqlite3` 也需要完成正确的交接，而不能仅改文件头的两个字节。允许识别一个版本码与实现它对应的跨进程协议之间，还有整整几章需要完成。
 
-SQLite 规范中，头部的页数值只有在非零且 change counter 与 version-valid-for 相等时才可靠；否则使用文件长度推导。当前 Pager 对零值使用物理长度，也检查声明页数超过实际页数的明显损坏，但并未实现对所有历史版本与异常计数器组合的完整兼容。遇到这类历史文件，先在副本用官方 SQLite 验证并重新导出；不要把文件兼容性承诺扩展到未覆盖的输入组合。
+SQLite 规范中，头部的页数值只有在非零且 change counter 与 version-valid-for 相等时才可靠；否则使用实际文件长度推导。当前 Pager 通过 `has_valid_db_size()` 同时处理缺失和过时页数；仅在声明有效而超过实际页数时报告损坏。WAL 恢复仍需在提交视图内验证逻辑大小，见第 22–23 章。
 
 ## 2.7 建立有默认值的 DatabaseHeader
 
@@ -474,6 +473,12 @@ pub struct DatabaseHeader {
 }
 
 impl DatabaseHeader {
+    /// SQLite trusts the stored page count only when it is nonzero and its
+    /// version-valid-for field equals the file change counter.
+    pub fn has_valid_db_size(&self) -> bool {
+        self.db_size_pages != 0 && self.version_valid_for == self.change_counter
+    }
+
     pub fn new_default(db_size_pages: u32) -> Self {
         Self {
             page_size: SUPPORTED_PAGE_SIZE,
@@ -818,13 +823,27 @@ cargo run --offline --locked -- "$d/large-page.db" ".dbinfo"
 
 练习 3：生成 schema 在一页中和跨多页的两个官方样本，比较文件的 page_count，不要求两个版本的 schema_cookie 或 SQLite 版本号相同。观察随着创建或删除表，哪些字段会变化；把观察到的文件格式事实与应用对这些字段的猜测分开。
 
-练习 4：检查 SQLite 官方公开的文件格式规范，定位 `in-header database size` 与计数器一致性的条件。设计一个只使用临时文件的历史数据库兼容测试，并写下现有 Pager 的限制。如果你想扩展历史文件支持，需要修改第 3 章真正的文件打开路径、增添针对计数器不匹配的测试，而不只修改一个注释。
+练习 4：检查 SQLite 官方公开的文件格式规范，定位 `in-header database size` 与计数器一致性的条件。设计一个只使用临时文件的历史数据库兼容测试，并写下现有 Pager 的限制。对照 `has_valid_db_size` 及第 3 章 Pager 打开/重载路径，运行主线 `cargo test --offline --locked --test v7_page_count`，确认旧页数字段不会截断仍存在的物理页。
 
 ### 小结：本章完成了什么？
 
 我们从一份外部数据库文件取出第一百个字节之前的整个结构，掌握了“按协议写，而不是把结构体内存写出去”的模式。更重要的是，给了物理页号、逻辑行号和不同值表示独立类型：这一点会使后面的页缓存、B-Tree、SQL 语义都变得更容易审查。
 
 本章对应当前教学标签 `ch2`。查阅该阶段的源码时，可用 `git show ch2:src/format/header.rs`；它对应本章实验，不替代最终版本的整库回归测试。下一章会把 100 字节的解释推广到 4096 字节的物理页管理：这意味着我们不再只有读文件头的一个函数，还需要持久化同步、页缓存，及提前建立的事务边界。
+
+### 负零与数值存储类
+
+用本机 sqlite3 建立临时数据库并插入两种零，再分别读取和执行 `UPDATE t SET n=n`。SQLite 的 `typeof` 是外部预言机；当前教学 SQL 子集无需实现它。
+
+```bash
+lab=$(mktemp -d)
+db="$lab/zero.db"
+sqlite3 -init /dev/null "$db" "CREATE TABLE t(n NUMERIC); INSERT INTO t VALUES(-0.0),(0.0); SELECT typeof(n),quote(n) FROM t ORDER BY rowid;"
+cargo run --offline --locked -q -- "$db" "UPDATE t SET n=n;"
+sqlite3 -init /dev/null "$db" "SELECT typeof(n),quote(n) FROM t ORDER BY rowid; PRAGMA integrity_check;"
+```
+
+第一次结果为 `real|0.0`、`integer|0`；更新后的结果仍为相同两行，完整性检查为 `ok`。这是实际持久化类型的区别，不是文本格式的区别。
 
 ### 一个小数点如何影响唯一约束
 
@@ -868,6 +887,20 @@ fn real_text_affinity_boundaries() {
     ] {
         assert_eq!(Value::from_f64(value).format_sqlite_text(), expected);
     }
+}
+
+#[test]
+fn header_count_validity_and_signed_zero_representation() {
+    use mini_sqlite::types::Value;
+    let mut h = DatabaseHeader::new_default(3);
+    assert!(h.has_valid_db_size());
+    h.version_valid_for = h.change_counter.wrapping_add(1);
+    assert!(!h.has_valid_db_size());
+    h.version_valid_for = h.change_counter;
+    h.db_size_pages = 0;
+    assert!(!h.has_valid_db_size());
+    assert!(Value::from_f64(-0.0).bit_identical(&Value::Real(-0.0)));
+    assert!(!Value::from_f64(-0.0).bit_identical(&Value::Real(0.0)));
 }
 ```
 

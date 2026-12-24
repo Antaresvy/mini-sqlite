@@ -16,12 +16,13 @@ pub struct Vm<'r, R: PageReader> {
     sorters: Vec<Option<EphemeralSorter>>, // 内存临时排序器 (ORDER BY)
     distinct_sets: Vec<Vec<Vec<Value>>>,// 去重集合 (SELECT DISTINCT)
     agg_buffers: Vec<AggBuffer>,        // 排序分组聚合缓冲 (GROUP BY / HAVING / ORDER BY agg)
+    halt_after_result: Option<usize>,    // v9: 最后允许的结果行返回后直接停机
     pub trace_pcs: Vec<usize>,          // 执行轨迹记录，供测试与调试观测
 }
 ```
 
 `Vm::step()` 在每条指令取出后立即将 `self.pc += 1`，随后执行指令动作；若指令触发跳转则直接改写 `self.pc`。调用方按拉取（Pull-Based）迭代器模式驱动虚拟机：
-- 遇到 `Opcode::ResultRow` 时立即暂停并返回 `Ok(StepResult::Row(values))`；
+- 遇到 `Opcode::ResultRow` 时立即暂停并返回 `Ok(StepResult::Row(values))`；若 LimitCheck 已标记为最后允许的行，则先设置 PC 为停机目标再返回该行，避免多执行一次读取/筛选；
 - 遇到 `Opcode::Halt` 或 `pc >= ops.len()` 时返回 `Ok(StepResult::Done)`。
 
 ## B.2 全量 37 条 VDBE `Opcode` 语义速查表
@@ -84,11 +85,11 @@ pub struct Vm<'r, R: PageReader> {
 | `SorterOpen { sorter, orders }` | 初始化 `sorters[sorter] = EphemeralSorter::new(orders)` | 顺序 | 创建临时内存排序器，绑定多列 `ASC/DESC` 排序规则 |
 | `SorterInsert { sorter, key_start, key_count, val_start, val_count }` | 读取排序键 `r[key_start..]` 与载荷 `r[val_start..]` 插入排序器 | 顺序 | 收集 `ORDER BY` 待排序行 |
 | `SorterSort { sorter, jump_if_empty }` | 对排序器内全部行执行稳定全序排序并重置读游标 | 若排序器为空则 `pc = jump_if_empty` | 排序键遵循 `NULL < Numeric < Text < Blob` 全序 |
-| `SorterData { sorter, val_start, val_count }` | 弹出排序器当前行载荷写入 `r[val_start..val_start+val_count]` | 顺序 | 配合 `SorterNext` 逐行输出排序结果 |
+| `SorterData { sorter, val_start, val_count }` | 读取排序器当前行载荷并推进游标后写入 `r[val_start..val_start+val_count]` | 顺序 | 配合 `SorterNext` 逐行输出排序结果 |
 | `SorterNext { sorter, jump_to }` | 检查 `s.has_more()` 是否仍有剩余行 | 若有剩余行则 `pc = jump_to` | 驱动排序输出循环 |
 | `DistinctOpen { set_id }` | 清空/初始化 `distinct_sets[set_id]` | 顺序 | 用于 `SELECT DISTINCT` |
 | `DistinctSkipIfSeen { set_id, start_reg, count, jump_if_dup }` | 将 `r[start_reg..+count]` 与已见行按存储全序比对 | 若已存在则 `pc = jump_if_dup`，否则登记 | 保证 `NULL` 与 `NULL` 在 `DISTINCT` 中视为同一去重项 |
-| `LimitCheck { counter_reg, offset, limit, jump_skip, jump_halt }` | 读取 `cur = r[counter_reg]` 并自增 `cur + 1` | `cur < offset` 跳 `jump_skip`；达到 `limit` 跳 `jump_halt` | 精确实现 `LIMIT m OFFSET n`，达上限立即提前终止扫描 |
+| `LimitCheck { counter_reg, offset, limit, jump_skip, jump_halt }` | 读取 `cur = r[counter_reg]` 并用 `cur.saturating_add(1)` 更新计数器 | `cur < offset` 跳 `jump_skip`；否则已有输出额度耗尽跳 `jump_halt`，恰为最后允许结果则登记 `halt_after_result` | 无 DISTINCT 的流式查询在投影前执行检查；DISTINCT 先投影去重。最后一行返回后直接停机，零 LIMIT 编译期直接结束 |
 
 ### 7. 分组聚合与结果产出（5 条）
 
@@ -96,9 +97,9 @@ pub struct Vm<'r, R: PageReader> {
 | :--- | :--- | :--- | :--- |
 | `AggBufOpen { buf_id }` | 初始化 `agg_buffers[buf_id]` | 顺序 | 创建 Sort-Based Grouping 聚合缓冲区 |
 | `AggBufPush { buf_id, scope_cursors }` | 捕获当前 `scope_cursors` 行快照追加到 `captured` | 顺序 | 收集所有通过 `WHERE` 过滤的输入行 |
-| `AggBufEval { buf_id, group_by, having, projection, order_by, orders }` | 在内存中收集行并按 `group_by` 排序分组，逐组计算，过滤 `having`，求值 `projection` 与 `order_by`（含聚合排序！） | 顺序 | 空输入时：无 `group_by` 产出 1 行默认聚合，有 `group_by` 产出 0 行 |
+| `AggBufEval { buf_id, group_by, having, projection, order_by, orders }` | 在内存中收集行并按 `group_by` 排序分组，逐组先检查保守的分组键过滤条件，对其他组先终结所有绑定的聚合调用、再判断剩余 HAVING、后求值外围标量投影及排序（含聚合排序） | 顺序 | 空输入：无 `group_by` 形成 1 个默认聚合组，有 `group_by` 形成 0 组；最终是否输出仍受 HAVING/LIMIT 影响 |
 | `AggBufNext { buf_id, out_start, count, jump_if_done }` | 取出下一组聚合结果写入 `r[out_start..+count]` | 若已耗尽则 `pc = jump_if_done` | 驱动聚合结果输出循环 |
-| `ResultRow { start_reg, count }` | 切片读取 `r[start_reg..start_reg+count]` | 暂停并返回 `StepResult::Row` | 向上层调用方产出一条完整结果行 |
+| `ResultRow { start_reg, count }` | 切片读取 `r[start_reg..start_reg+count]` | 若 `halt_after_result` 有目标则清除它并改写 PC，随后暂停并返回 `StepResult::Row` | 向上层调用方产出一条完整结果行；最后允许的行返回后不再读取候选 |
 
 ### 8. 写侧指令集：18 条 `DmlOpcode`
 
@@ -327,9 +328,9 @@ pub enum Error {
 | `Io(io::Error)` | `SQLITE_IOERR` | `FileStorage` / `FaultInjectionStorage` 读写、截断或 `fsync` 系统调用失败 | 恢复期间遇到 I/O 错误不得据此判定日志无效而清除；保留可用现场并报告错误 |
 | `Corrupt(String)` | `SQLITE_CORRUPT` | 魔数错误、截断文件头/Varint、保留 Serial Type `10/11`、Freeblock/Overflow/B-Tree 成环、Journal CRC32 不匹配 | 停止访问该损坏库，检查备份或运行 `PRAGMA integrity_check` 诊断 |
 | `UnsupportedFeature(String)` | `SQLITE_ERROR` / 拒绝 | 非 4096B 页、UTF-16、`auto_vacuum`、`WITHOUT ROWID`、`AUTOINCREMENT`、部分/表达式索引、`CHECK`、`UNIQUE`/`INT PK`、触发器/视图/外键 | 明确属于 Level 2 子集外特性；提示用户使用官方 `sqlite3` 处理 |
-| `DatabaseLocked` | `SQLITE_BUSY` | 另一进程持有 `flock` 排他锁；或存在活跃读快照阻断 `prepare_for_sqlite3()` / `set_journal_mode()` | 释放活跃读快照或等待其他进程关闭后重试 |
+| `DatabaseLocked` | `SQLITE_BUSY` | 独占 flock 或 StorageLease 冲突、文件身份变化；已有写者持租约；活跃读快照阻断交接或切模式 | 释放快照/会话或等写者；文件身份变化、交接失败时先确保同一真实文件与私有日志安全重开恢复，失败 COMMIT 需重新 BEGIN |
 | `ExternalJournalPresent(String)` | `SQLITE_BUSY` / 保护性拒绝 | 打开 `<db>` 时检测到同目录存在官方 `<db>-wal`、`<db>-shm` 或 `<db>-journal` | 先在官方 `sqlite3` 中执行 `PRAGMA wal_checkpoint(TRUNCATE);` 并正常关闭 |
-| `BusySnapshot` | `SQLITE_BUSY_SNAPSHOT` | 读快照在写者推进 `committed_frame` 后尝试调用 `check_snapshot_upgrade()` 升级为写事务 | 回滚/释放旧快照，重新开启新事务再执行写入 |
+| `BusySnapshot` | `SQLITE_BUSY_SNAPSHOT` | 底层 WAL 快照水位过时；SQL 会话首次 DML 检查快照内原子捕获的 base_version 过时。v9 修复 BEGIN 采样竞态（见第20章） | 回滚/释放旧快照，重新开启新事务再执行写入 |
 | `PayloadTooLarge { actual, limit }` | `SQLITE_TOOBIG` | 单条 Record 或载荷超过引擎允许的安全上限 | 拆分数据或精简单行载荷体积 |
 | `Syntax { line, column, message }` | `SQLITE_ERROR` | 词法扫描（未闭合字符串/非法字符）或 Pratt 语法分析失败 | 按 `line:column` 定位修正 SQL 语句 |
 | `Schema(String)` | `SQLITE_ERROR` | 表/列/索引不存在、重复建表、歧义列名、类型绑定失败 | 检查 `sqlite_schema`（`.schema`）修正表名或列名 |
@@ -372,7 +373,7 @@ pub enum Error {
 - **`INTEGER PRIMARY KEY` vs `INT PRIMARY KEY`**：前者是底层 `rowid` 的精确别名（磁盘 Record 该列存 `NULL`，插入 `NULL` 自动分配 rowid，正常 max+1（允许负数与零），i64::MAX 饱和时执行有预算的随机空位探测）；后者**不是** `rowid` 别名，按 Level 2 边界规范拒绝隐式 `autoindex` 创建以避免与官方 `sqlite3` 结构失配。
 - **两阶段 `UPDATE` / `DELETE`**：先扫描收集所有目标 `rowid` 与新行快照，再脱离扫描游标执行 B-Tree 更新与二级索引维护，彻底免疫 `UPDATE t SET id = id + 10` 的万圣节问题；若中途发生键冲突，`StatementGuard` 整句 `ABORT`。
 - **`LEFT OUTER JOIN` 两阶段过滤**：先仅按 `ON` 连接条件匹配右表，无匹配时补齐一行右表全 `NULL`，随后再交由外层 `WHERE` 过滤。
-- **空表聚合不变量**：无 `GROUP BY` 时空输入表返回 1 行（`COUNT(*) = 0`, `COUNT(col) = 0`, `SUM/AVG/MIN/MAX = NULL`）；有 `GROUP BY` 时空输入表返回 0 行。
+- **空表聚合不变量**：无 GROUP BY 时空输入产生一个全局聚合组（COUNT(*)=0，COUNT(col)=0，SUM/AVG/MIN/MAX=NULL）；HAVING 或 LIMIT 可以滤去该组。有 GROUP BY 时空输入无分组。
 
 ## B.6 Level 2 SQLite 3 文件格式与 DDL 兼容性矩阵
 
@@ -392,15 +393,24 @@ pub enum Error {
 | Payload Overflow Pages 溢出页链表 | **支持**（4061B / 1002B） | 成环、指向 Page 1 或越界返回 `Error::Corrupt` |
 | Freelist 空闲页（Trunk & Leaf） | **支持** | `auto_vacuum` / Pointer-Map 库返回 `Error::UnsupportedFeature` |
 | 触发器 / 外键 / 视图 / 虚拟表 | **暂不支持** | 检测到相关 Schema 对象时拒绝写操作，返回 `Error::UnsupportedFeature` |
-| mini-sqlite 文件锁与外部日志保护 | **Level 2 离线互斥** | `mini-sqlite` 间使用 `flock`；检测到官方 `-wal/-shm/-journal` 返回 `Error::ExternalJournalPresent` |
+| mini-sqlite 文件锁与外部日志保护 | **Level 2 离线互斥** | mini-sqlite 间三文件 flock 与存储租约；检测官方侧车拒绝打开；成功 checked close（或准备成功后释放所有数据库、连接、快照、存储句柄且无后续写入）才授权离线交接 |
 
 > **SQLite 内核揭秘：为什么 Level 2 强调“拒绝比静默忽略更安全”？**
 > 当一个轻量引擎打开官方 `sqlite3` 生成的库文件时，最致命的错误不是报错拒绝，而是**静默忽略自己不认识的约束或特性**（如 `CHECK`、触发器或 `WITHOUT ROWID`）然后强行往表里写数据——这会瞬间破坏宿主应用的业务不变量。因此 `mini-sqlite` 始终坚持“遵循已明确的实现子集，超出可识别边界时拒绝而非静默修改；仍需依靠差分与回归测试查找未知缺陷”。
 
+### 本版 SQL 兼容边界速查
+
+- 带符号整数常量 LIMIT：负值代表无限制，OFFSET 负值为零，LIMIT 0 经过完整绑定后只保留输出列名与 Halt，不计算聚合或读取查询输入。并不支持所有 SQLite LIMIT 数值表达式。
+- v9 已纠正旧 916eecf 的流式正 LIMIT/OFFSET 额外求值与分组被 HAVING 过滤后遗漏 SUM 溢出：无 DISTINCT 流式查询先检查 OFFSET 再投影，满 LIMIT 后直接停机；DISTINCT 先投影去重再计数。除被保守的精确分组键条件排除的组外，先终结实际聚合调用，后求值 HAVING 与外围标量投影。
+- v9 已拒绝无 FROM 的 JOIN、没有 LIMIT 的 OFFSET；负 LIMIT 仍是合法的 LIMIT 子句。不承诺完整 SQLite LIMIT 表达式支持。
+- TRUE/FALSE 为上下文值，真实列或可见结果别名可优先；JOIN ON 按完整 FROM 名字范围判歧义，绑定后拒绝右侧尚不可用的表。v9 对隐式行号同义名 rowid/_rowid_/oid 执行统一解析：实际声明列优先、再隐式行号、再正常别名回退；简单 ORDER BY 的结果别名仍优先。
+- v9 INTEGER PRIMARY KEY 输入若是 TEXT，必须经亲和性成为 INTEGER；直接 REAL -0.0 或 -2^63 允许分配整数行号，文本 '-0.0'、'-1e-999'、'-9223372036854775808.0' 为约束错误。普通列保留原有负零/数值下界语义。
+- 排序的正 LIMIT 及部分 ORDER BY/GROUP BY 聚合仍可能先物化输入或计算组；SQLite 特定优化器提前排除更多组/折叠常量以及聚合 DISTINCT 与未投影排序键的代表选取，仍不承诺全部一致（见第19章）。这些不等于第十轮已修反例仍未修复；专项实验见 `tests/v9_execution.rs` 与 `tests/v9_sql.rs`。
+
 ## B.7 动手速查练习
 
 1. **用 `EXPLAIN` 观测优化器选路**：在 REPL 中建表 `CREATE TABLE p(id INTEGER PRIMARY KEY, x INTEGER); CREATE INDEX ix_x ON p(x);`，分别执行 `EXPLAIN SELECT * FROM p WHERE id = 5;`、`EXPLAIN SELECT * FROM p WHERE x = 5;` 与 `EXPLAIN SELECT * FROM p WHERE x + 1 = 6;`，对比三段字节码中 `SeekRowid`、`IdxSeek` 与 `Rewind`（全表扫描）的差异。
-2. **单步追踪 `Vm::step()` 轨迹**：仿照 `tests/vdbe_execution.rs`，对一条含 `LIMIT 2 OFFSET 1` 的查询执行 `vm.step()`，打印 `vm.trace_pcs` 列表，验证 `LimitCheck` 在产出第 2 行后是否立刻跳转至 `Halt` 而不再扫描剩余行。
+2. **单步追踪 `Vm::step()` 轨迹**：仿照 `tests/vdbe_execution.rs`，对一条含 `LIMIT 2 OFFSET 1` 的查询执行 `vm.step()`，打印 `vm.trace_pcs` 列表，观察非 DISTINCT 流式查询的 LimitCheck 在投影前执行、OFFSET 不计算被丢弃行的投影；LIMIT 2 的两行输出后，ResultRow 将 PC 设为停机目标，不读取下一候选。对比 LIMIT 0 的编译字节码（不打开输入游标）、DISTINCT 的投影去重后检查，以及排序正 LIMIT 一般仍先物化输入。
 3. **验证 `Corrupt` vs `UnsupportedFeature` 边界**：编写一个 10 行测试，分别把一个合法 4096B 文件头的第 56..60 字节改为 `2`（UTF-16LE）与 `99`（非法编码），断言前者返回 `Error::UnsupportedFeature`，后者返回 `Error::Corrupt`。
 
 4. **写侧程序与真实执行轨迹核对**：执行 `cargo test --offline --locked --test dml_bytecode`。其中 `mutation_vm_steps_real_operations_and_matches_explain` 比较 EXPLAIN 文本与独立编译得到的指令序列，按 PC 跟踪源循环、暂存与表/索引变更次数；`dropping_an_unfinished_dml_vm_rolls_back_partial_table_and_index_writes` 在尚未 Halt 时放弃 VM，验证保存点恢复。

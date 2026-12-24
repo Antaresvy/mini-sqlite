@@ -24,7 +24,7 @@
 | write_at | 这一范围的写调用成功 | 停电之后数据仍然存在 |
 | set_len | 文件长度发生了指定变化 | 该变化已持久化 |
 | sync | 在系统提供的持久化约定下完成同步 | 事务逻辑已正确、文件目录项已经可靠同步 |
-| len | 取得当前文件长度 | Header 声明的逻辑页数与实际一致 |
+| len | 取得当前文件长度 | 不能仅凭长度断言逻辑页数等于物理页数；有效文件头及 WAL 视图需要分别验证 |
 
 将 write_at 与 sync 分开是本书关键架构决策。数据库真正的事务协议由先写什么、何时同步、何时允许覆盖旧数据，以及何时对外报告成功组成。把这两个调用合并为“每写一页就同步”虽然有时显得安全，却不能解决多页原子性，也会使 WAL 和 group-commit 的实现无处下手。
 
@@ -707,9 +707,11 @@ PageWriter: PageReader 是 Rust 的 supertrait 语法。能写的事务通常也
         let mut page1 = [0u8; PAGE_SIZE];
         storage.read_at(0, &mut page1)?;
         let mut header = DatabaseHeader::parse(&page1[..HEADER_SIZE])?;
-        let physical_pages = (file_len / (PAGE_SIZE as u64)) as u32;
-        // Older SQLite versions sometimes left bytes 28..32 zero and derived page count from file size.
-        if header.db_size_pages == 0 {
+        let physical_pages = u32::try_from(file_len / PAGE_SIZE as u64)
+            .map_err(|_| Error::Corrupt("main page count exceeds u32".into()))?;
+        // An absent or stale in-header size is not authoritative. SQLite
+        // derives the size from physical length in either case.
+        if !header.has_valid_db_size() {
             header.db_size_pages = physical_pages;
         } else if header.db_size_pages > physical_pages {
             return Err(Error::Corrupt(format!(
@@ -733,7 +735,7 @@ PageWriter: PageReader 是 Rust 的 supertrait 语法。能写的事务通常也
 
 只有初始化页写入成功且同步成功后，Pager 才把它放入 MainDbCache。这体现一个很重要的顺序：不能先把准备写出的页面加入“clean”缓存，然后在同步失败时继续提供这个尚不确定是否持久化的页面。
 
-已有文件路径上，当前实现要求文件长度是支持的页面大小 4096 的倍数，并读取第一整页。如果头声明零页，采用物理页数；若头声明页数比物理页数大，明确报损坏。这一检查是建立在固定页大小和输入格式子集上的开端。更全面的旧格式兼容性（例如计数器不匹配）需要遵循 SQLite 官方规范扩展，并应有独立测试。第 2 章已说明这种边界。
+已有文件路径上，当前实现要求文件长度是支持的页面大小 4096 的倍数，并读取第一整页。非零且两个计数器一致的文件头才有有效页数；缺失或过时（即使非零）的页数均回退实际长度。只有有效声明超过实际页数才明确报损坏，且转换为 u32 时检查范围。恢复之后重载文件头也使用同一规则。第 2 章已介绍这一合同，主线测试 v7_page_count 覆盖真实旧计数器组合。
 
 ## 3.7 干净缓存不是写缓冲：为什么选择 Arc？
 
@@ -863,9 +865,20 @@ WAL generation 不能省略。举例：某一时刻日志的第 1 帧属于版�
         let mut page1 = [0u8; PAGE_SIZE];
         self.storage.read_at(0, &mut page1)?;
         let mut hdr = DatabaseHeader::parse(&page1[..HEADER_SIZE])?;
-        let phys = (len / (PAGE_SIZE as u64)) as u32;
-        if hdr.db_size_pages == 0 {
+        if len % PAGE_SIZE as u64 != 0 {
+            return Err(Error::Corrupt(format!(
+                "file size {len} is not a multiple of {PAGE_SIZE}-byte page size"
+            )));
+        }
+        let phys = u32::try_from(len / PAGE_SIZE as u64)
+            .map_err(|_| Error::Corrupt("main page count exceeds u32".into()))?;
+        if !hdr.has_valid_db_size() {
             hdr.db_size_pages = phys;
+        } else if hdr.db_size_pages > phys {
+            return Err(Error::Corrupt(format!(
+                "header declares {} pages, but file only holds {} pages",
+                hdr.db_size_pages, phys
+            )));
         }
         self.header = hdr;
         self.main_cache.clear();
@@ -1221,6 +1234,26 @@ fn opened_log_rejects_a_second_owner() {
     assert!(FileStorage::open_main_db(&path).is_err());
     drop(log);
     FileStorage::open_main_db(&path).unwrap();
+}
+
+#[test]
+fn stale_page_count_is_not_authoritative_on_open_or_reload() {
+    use mini_sqlite::storage::Storage;
+    let backing = Arc::new(MemoryStorage::new());
+    let mut p = Pager::open(backing.clone()).unwrap();
+    let mut h = p.header().clone();
+    backing.set_len(3 * 4096).unwrap();
+    h.db_size_pages = 1;
+    h.version_valid_for = h.change_counter.wrapping_add(1);
+    let mut raw = [0; 100];
+    h.encode(&mut raw).unwrap();
+    backing.write_at(0, &raw).unwrap();
+    p.reload_header_from_main().unwrap();
+    assert_eq!(p.page_count(), 3);
+    drop(p);
+    let p = Pager::open(backing.clone()).unwrap();
+    assert_eq!(p.page_count(), 3);
+    assert!(p.read_page(PageId::new(3).unwrap()).is_ok());
 }
 ```
 

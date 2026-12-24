@@ -69,7 +69,7 @@ X'01'
 2. **上下文缺失**：`1 = '1'` 的结果取决于操作数有没有来自表列的 `TypeAffinity`（无亲和性返回 `FALSE`，有 `INTEGER` 亲和性返回 `TRUE`），而 `PartialEq::eq` 的签名里根本传不进左右操作数的 `Option<TypeAffinity>` 和 `Collation`！
 3. **两套完全不同的比较规则**：
    - **SQL 表达式比较（`WHERE a = b`）**：遵循三值逻辑（遇 `NULL` 得 `UNKNOWN`）+ 亲和性转换；
-   - **存储级全序比较（B-Tree 索引键、`ORDER BY`、`GROUP BY`、`DISTINCT`）**：必须满足严格全序（Total Ordering），`NULL == NULL` 为 `Ordering::Equal`，且 `NULL < Numeric < Text < Blob`！
+   - **存储级全序比较（B-Tree 索引键、`ORDER BY`、`GROUP BY`、`DISTINCT`）**：必须对比较等价类满足全序（Total Ordering），`NULL == NULL` 为 `Ordering::Equal`，且 `NULL < Numeric < Text < Blob`！
 
 因此，打开 `src/types/value.rs`，你会看到一条斩钉截铁的设计注释与构造规范：
 
@@ -94,17 +94,16 @@ impl Value {
     pub fn from_f64(v: f64) -> Self {
         if v.is_nan() {
             Self::Null
-        } else if v == 0.0 {
-            // Normalize -0.0 to +0.0 for deterministic binary encoding & hashing.
-            Self::Real(0.0)
         } else {
+            // The sign bit of zero affects NUMERIC/INTEGER storage affinity.
+            // SQL comparison and text formatting still treat ±0 as equal.
             Self::Real(v)
         }
     }
 ```
 
-> **🦀 Rust 惯用法与避坑：把 `NaN` 与 `-0.0` 消灭在入口处**
-> IEEE-754 的 `NaN` 和 `-0.0` 是数据库索引排序和哈希分组的噩梦（`NaN != NaN`，而 `-0.0` 与 `+0.0` 位模式不同却数值相等）。SQLite 官方规定任何浮点运算产生 `NaN` 时自动转为 `NULL`。通过强制使用 `Value::from_f64(v)` 构造浮点值，我们在类型入口就把 `NaN` 归一化为 `Value::Null`，把 `-0.0` 归一化为 `+0.0`，但入口归一化不能替代比较器本身的正确性：公开的 Value 枚举仍能手工构造负零。因此比较器必须自行把 ±0 视为相等、把非规范 NaN 视为 NULL。而在单元测试或 AST 断言需要检查“两个值是否结构完全一致”时，则显式调用 `Value::bit_identical(&self, other)`。
+> **🦀 Rust 惯用法与避坑：归一化 NaN，但保留零的符号位**
+> IEEE-754 的 `NaN` 和 `-0.0` 对数据库排序提出了不同的要求。`NaN != NaN`，SQLite 将产生 NaN 的浮点运算结果视为 NULL；`Value::from_f64(v)` 因此将 NaN 归一化为 `Value::Null`。但 `-0.0` 与 `+0.0` 的位模式不同：V8 保留负零的符号位，因为它影响 NUMERIC/INTEGER 列是否将 REAL 转为 INTEGER 0。尽管保留表示差异，SQL 比较、索引、分组仍须把 ±0 视为数值相等，公开枚举手工构造的非规范 NaN 也须按 NULL 处理。需要核对结构或记录编码时使用 `Value::bit_identical(&self, other)`，不要把位相等误用于 SQL 值相等。
 
 ---
 
@@ -244,6 +243,10 @@ pub fn apply_affinity(val: &Value, affinity: TypeAffinity) -> Value {
 
         TypeAffinity::Numeric | TypeAffinity::Integer => match val {
             Value::Integer(_) | Value::Null | Value::Blob(_) => val.clone(),
+            // An already numeric REAL can be stored as the minimum i64.
+            // Text-to-numeric affinity below uses a different SQLite path:
+            // a decimal/exponent string at this boundary remains REAL.
+            Value::Real(f) if *f == i64::MIN as f64 => Value::Integer(i64::MIN),
             Value::Real(f) => real_to_exact_int_if_whole(*f).unwrap_or_else(|| Value::from_f64(*f)),
             Value::Text(s) => parse_numeric_text(s).unwrap_or_else(|| val.clone()),
         },
@@ -259,11 +262,46 @@ pub fn apply_affinity(val: &Value, affinity: TypeAffinity) -> Value {
         },
     }
 }
+
+fn real_to_exact_int_if_whole(f: f64) -> Option<Value> {
+    // SQLite preserves negative-zero REALs, including text underflow, as
+    // REAL rather than replacing them with INTEGER 0.
+    if !f.is_finite() || f.fract() != 0.0 || (f == 0.0 && f.is_sign_negative()) {
+        return None;
+    }
+    // SQLite's text-to-numeric conversion excludes both endpoints. The
+    // storage-affinity caller handles the exact -2^63 REAL separately.
+    if f > -9_223_372_036_854_775_808.0 && f < 9_223_372_036_854_775_808.0 {
+        Some(Value::Integer(f as i64))
+    } else {
+        None
+    }
+}
 ```
 
-这里暗藏两个 Rust 独有的细节陷阱，我们在 `real_to_exact_int_if_whole` 和 `parse_numeric_text` 中都做了严密防护：
-1. **`2^63_f64` 溢出陷阱**：`i64::MAX` 是 $2^{63} - 1 = 9223372036854775807$，但 `9_223_372_036_854_775_808.0`（即 $2^{63}$）是能被 `f64` 精确表示的整数，却**超出了 `i64` 上界**！如果直接 `f as i64`，Rust 饱和转换会静默变成 `i64::MAX` 造成数值失真！因此 SQLite 亲和性中的 REAL→INTEGER 优化只在开区间 `(-2^63, 2^63)` 内且没有小数部分时进行；精确的十进制整数字面串 `-9223372036854775808` 则通过独立的整数解析路径。
-2. **Rust `f64::from_str` 接受 `"inf"` / `"nan"`**：SQLite 不认为字符串 `'inf'`、`'infinity'` 或 `'nan'` 是数字！如果 `INSERT INTO t(num_col) VALUES ('nan')`，SQLite 必须原样存成文本 `'nan'`，不能转成浮点 `NaN`。因此第三轮整改后的 `parse_numeric_text` 使用 ASCII 十进制语法扫描（符号、整数、小数、合法指数），而不是无条件交给 Rust 浮点解析器。字符串 'inf'、'nan' 不匹配语法；合法指数计算溢出得到的 Inf 则是 SQLite 可接受的 REAL 值。
+这两个入口有意保留差别：
+
+1. **直接 REAL 与文本数字的下界不同**：$2^{63}$ 精确可表示为 f64，却超出 i64 上界，不能仅用 Rust 饱和转换 `as i64`。已经是 REAL 的精确 $-2^{63}$ 在 INTEGER/NUMERIC 列可存为 INTEGER（v7 修复）；十进制或指数形式的文本 `'-9223372036854775808.0'` 则仍为 REAL，普通整数字符串 `'-9223372036854775808'` 仍由整数解析路径得到 INTEGER。
+2. **负零属于 REAL**：v8 避免把 `-0.0` 及文本负下溢得到的负零转换成 INTEGER 0。打印可能显示 `0.0`，不能因此推断成 INTEGER；比较时正负零仍等价。
+3. **不能直接把全部文本交给 Rust 浮点解析器**：SQLite 不将文本 'inf'、'infinity'、'nan' 当作数字。第三轮整改后的 `parse_numeric_text` 先识别完整 ASCII 十进制语法；合法指数溢出得到的 Inf 才可成为 REAL。查询比较采用后面的 `comparison_key`，不应直接使用写入转换压缩或舍入原有数字。
+
+以下是 SQLite 3.55.0 与本版完整 CLI 对拍的普通列实验：
+
+```sql
+CREATE TABLE t(x INTEGER);
+INSERT INTO t VALUES(-9223372036854775808.0),(-0.0),('-9223372036854775808.0');
+SELECT x,x/2 FROM t ORDER BY rowid;
+```
+
+两边数据行一致：
+
+```text
+-9223372036854775808|-4611686018427387904
+0.0|0.0
+-9.2233720368547758e+18|-4.6116860184273879e+18
+```
+
+注意，普通列存储亲和性与行号约束并非同一回事：V9 的 `integer_rowid` 保留原始值类型，TEXT 必须经亲和性变成 INTEGER 才能赋予行号；原本是区间内可表示为整数的 REAL 仍可用于主键。第 15 章通过失败的多行 INSERT 和 UPDATE 展示这一区别。上述普通列实验在 V9 中保持原有结果。
 
 ### V3 复核：为什么算术不能直接复用列亲和性？
 
@@ -606,7 +644,7 @@ pub fn eval_sql_comparison(
 此外，针对二级索引的复合键 `[col_0, ..., col_{k-1}, rowid]`，`compare_index_key_slices` 逐列调用 `compare_storage_values`，并对声明了 `SortOrder::Desc` 的列取 `.reverse()`，而末尾的 `rowid` 决胜列默认按 `ASC` 排列——这与官方 SQLite Index B-Tree 的物理排序完全一致。
 
 > **💡 SQLite 内核揭秘：为什么 B-Tree 索引的 `compare_storage_values` 不受 `NULL != NULL` 影响？**
-> B-Tree 要求键之间存在数学上的**严格全序（反自反、反对称、传递）**，否则二分查找和范围扫描就会失效。因此 SQLite 在索引与 `ORDER BY` 中把 `NULL` 统一排在所有非空值之前，且在索引键比较时视两个 `NULL` 相等（以便按末尾 `rowid` 决胜唯一性）；而在 `UNIQUE` 索引约束检查时，再由上层特殊放行多个 `NULL` 值（SQL 标准允许 `UNIQUE` 列出现多个 `NULL`）。
+> B-Tree 要求比较等价类之间具有一致的全序，否则二分查找和范围扫描就会失效。INTEGER 1 与 REAL 1.0、正负零等不同内存表示可以属于同一等价类；完整索引键再由末尾的 rowid 区分记录。因此 SQLite 在索引与 `ORDER BY` 中把 `NULL` 统一排在所有非空值之前，且在索引键比较时视两个 `NULL` 相等（以便按末尾 `rowid` 决胜唯一性）；而在 `UNIQUE` 索引约束检查时，再由上层特殊放行多个 `NULL` 值（SQL 标准允许 `UNIQUE` 列出现多个 `NULL`）。
 
 ---
 
@@ -732,8 +770,13 @@ fn bind_result_term(
     }
     // SQLite ORDER BY prefers a plain output alias over an equally named
     // input column. GROUP BY/HAVING resolve input columns first.
+    let unqualified_name = match expr {
+        Expr::Column { table: None, name } => Some(name.as_str()),
+        Expr::Boolean(v) => Some(if *v { "true" } else { "false" }),
+        _ => None,
+    };
     if clause == "ORDER BY"
-        && let Expr::Column { table: None, name } = expr
+        && let Some(name) = unqualified_name
         && let Some((_, aliased)) = aliases
             .iter()
             .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
@@ -750,7 +793,28 @@ fn bind_expr_with_aliases(
 ) -> Result<BoundExpr> {
     match expr {
         Expr::Literal(v) => Ok(BoundExpr::Literal(v.clone())),
-        Expr::Boolean(v) => Ok(BoundExpr::Literal(Value::Integer(i64::from(*v)))),
+        Expr::Boolean(v) => {
+            let name = if *v { "true" } else { "false" };
+            // Actual columns or result aliases take precedence over these
+            // contextual literals. Use normal name resolution to preserve
+            // ambiguity errors and the usual input-column/alias precedence.
+            if tables.iter().any(|bt| bt.meta.find_column(name).is_some())
+                || aliases
+                    .iter()
+                    .any(|(alias, _)| alias.eq_ignore_ascii_case(name))
+            {
+                bind_expr_with_aliases(
+                    tables,
+                    &Expr::Column {
+                        table: None,
+                        name: name.into(),
+                    },
+                    aliases,
+                )
+            } else {
+                Ok(BoundExpr::Literal(Value::Integer(i64::from(*v))))
+            }
+        }
         Expr::Column { table, name } => {
             let matching_tables = || {
                 tables.iter().filter(|bt| {
@@ -776,7 +840,13 @@ fn bind_expr_with_aliases(
             if let Some(column) = found {
                 return Ok(column);
             }
-            if name.eq_ignore_ascii_case("rowid") {
+            // SQLite exposes three interchangeable implicit rowid names.
+            // As input-column names they precede result aliases; an actual
+            // declared column already resolved above can shadow any of them.
+            if ["rowid", "_rowid_", "oid"]
+                .iter()
+                .any(|spelling| name.eq_ignore_ascii_case(spelling))
+            {
                 let mut candidates = matching_tables();
                 if let Some(bt) = candidates.next() {
                     if candidates.next().is_some() {
@@ -878,7 +948,29 @@ fn bind_implicit_rowid(bt: &BoundTable) -> BoundExpr {
 
 别名取代原表名。例如 `FROM t a JOIN t ON a.x < t.x` 中，`a.x` 指向第一份表，`t.x` 指向第二份。若同时匹配两列，绑定器返回歧义错误。`a.*` 会按来源顺序展开同名来源的列。如果展开后出现重复的限定列名，也会报歧义错误。
 
-若匹配作用域内存在实际声明的 `rowid` 普通列，必须先完成所有来源的声明列解析，不得让另一个表的隐式行号抢占或制造假歧义。声明列匹配两个或更多来源时仍然报歧义；只有没有声明列匹配时才尝试隐式行号，且必须只有一个候选表。若有 `INTEGER PRIMARY KEY`，把隐式 `rowid` 绑定到同一个主键坐标。这样 `SELECT v, MAX(id) FROM t HAVING MAX(rowid)>0` 只需要选择一条极值记录。没有主键别名才使用 `usize::MAX` 表示隐式行号，执行器从表树读取它。
+若匹配作用域内存在实际声明的 `rowid`、`_rowid_` 或 `oid` 普通列，必须先完成所有来源的声明列解析，不得让另一个表的隐式行号抢占或制造假歧义。声明列匹配两个或更多来源时仍然报歧义；只有没有声明列匹配时才尝试这三种不区分 ASCII 大小写的隐式行号名称，且必须只有一个候选表。若有 `INTEGER PRIMARY KEY`，把这些隐式行号名称绑定到同一个主键坐标。这样 `SELECT v, MAX(id) FROM t HAVING MAX(rowid)>0` 只需要选择一条极值记录。没有主键别名才使用 `usize::MAX` 表示隐式行号，执行器从表树读取它。
+
+#### V7/V8：上下文布尔名称与连接的完整作用域
+
+裸写的 TRUE/FALSE 不是不可用作名称的保留关键字。解析器仅在没有限定符及函数调用的未引用裸名称处生成 `Expr::Boolean`，绑定器先查真实列及适用的投影别名，没有匹配项才回退为整数 1/0。歧义不能被字面量回退掩盖；双引号或限定名称始终按列名解析。ORDER BY 的简单输出别名优先，在 WHERE、GROUP BY、HAVING、JOIN ON 则是实际输入列优先。V8 先收集完整 FROM 和投影别名再绑定 ON，随后拒绝尚未参加执行的右侧作用域；第 18 章详述。
+
+```sql
+CREATE TABLE t("true","false");
+INSERT INTO t VALUES(5,9);
+SELECT true,false FROM t;
+```
+
+两边数据行均为 `5|9`，而不是旧版错误的 `1|0`。请在完整引擎运行 `cargo test --offline --locked --test v7_sql` 与 `cargo test --offline --locked --test v8_sql` 检查此类回归。
+
+**V9 复核：隐式列优先于同名结果别名。** v8 只识别 `rowid` 这一个拼写，缺少 `_rowid_`、`oid` 的输入列解析导致它们错误回退到结果别名。V9 按上面的三拼写规则修复了如下反例：
+
+```sql
+CREATE TABLE t(x);
+INSERT INTO t VALUES(1),(2);
+SELECT 7 AS _rowid_,x FROM t WHERE _rowid_=7 ORDER BY x;
+```
+
+SQLite 3.55.0 和 V9 的 WHERE 中隐式行号都只有 1 和 2，因此均无数据行；将两处 `_rowid_` 换成 `oid`、`rowid` 或其 ASCII 大小写变体，结果仍为空。旧版误把输出常量 7 用于 WHERE，才得到 `7|1`、`7|2`。若表中实际声明了同名普通列，仍由普通列优先；ORDER BY 的简单输出别名规则也不改变。若查询没有 FROM，合法的输出别名仍可在适用的表达式中解析。完整引擎回归见 `cargo test --offline --locked --test v9_sql`，同时检查多表歧义、限定名、声明列遮蔽及 UPDATE/DELETE 谓词。以上是读取和表达式绑定规则；不代表已支持任意隐式列名作为 INSERT/UPDATE 写入目标。
 
 另外，投影通配符 `SELECT *,1` 不允许省略 FROM；没有表时不能静默丢弃 `*`。这与聚合函数的 `COUNT(*)` 不同。阶段实验在 `ch13` 直接测试 Binder，完整引擎与 SQLite 的差分测试在 `ch24` 运行：
 
@@ -967,7 +1059,7 @@ mod tests {
 
 本章对应教学标签：**`ch13`**。至此，整个 **第三篇（M3 SQL 前端与语义层）** 全部竣工：
 - 我们用 `TruthValue` 彻底替代了 `bool`，实现了 Kleene 三值逻辑；
-- 实现了 SQLite 5 步 `TypeAffinity` 与比较亲和性对称矩阵，修复了 `2^63` 溢出与 `'nan'`/`'inf'` 解析陷阱；
+- 实现了 SQLite 5 步 `TypeAffinity` 与比较亲和性对称矩阵，并区分直接 REAL 下界、文本数字下界、负零和 `'nan'`/`'inf'` 解析陷阱；
 - 用 `i128` 写出了无损的 `cmp_int_real`，并清晰分离了三值逻辑表达式比较 `eval_sql_comparison` 与 B-Tree 全序比较 `compare_storage_values`；
 - 完成了 `Binder`，将未绑定 AST 转化为携带 `(scope_idx, col_idx, is_rowid_alias, affinity)` 的强类型 `BoundSelect`。
 
@@ -1051,6 +1143,83 @@ fn binding_uses_declared_rowid_before_implicit_rowid_and_requires_wildcard_sourc
         panic!("expected SELECT");
     };
     assert!(bind_select(&catalog, &no_source).is_err());
+}
+
+#[test]
+fn affinity_and_binding_observe_signed_limits_and_contextual_names() {
+    use mini_sqlite::{
+        catalog::{Catalog, TypeAffinity},
+        sql::{
+            Statement,
+            affinity::apply_affinity,
+            binder::{BoundExpr, bind_select},
+            parse_one_statement,
+        },
+        types::Value,
+    };
+    assert!(
+        apply_affinity(&Value::Real(-0.0), TypeAffinity::Numeric).bit_identical(&Value::Real(-0.0))
+    );
+    assert_eq!(
+        apply_affinity(&Value::Real(i64::MIN as f64), TypeAffinity::Integer),
+        Value::Integer(i64::MIN)
+    );
+    let Statement::Select(q) =
+        parse_one_statement("SELECT 0 AS true WHERE true LIMIT -1 OFFSET -4").unwrap()
+    else {
+        panic!()
+    };
+    let bound = bind_select(&Catalog::default(), &q).unwrap();
+    assert_eq!(bound.limit, None);
+    assert_eq!(bound.offset, Some(0));
+    assert!(matches!(
+        bound.filter,
+        Some(BoundExpr::Literal(Value::Integer(0)))
+    ));
+}
+
+#[test]
+fn implicit_rowid_names_precede_aliases_but_declared_names_shadow_them() {
+    use mini_sqlite::{
+        catalog::Catalog,
+        sql::{
+            Statement,
+            binder::{BoundExpr, bind_select},
+            parse_one_statement,
+        },
+        storage::{FileStorage, Pager},
+    };
+    use std::{process::Command, sync::Arc};
+    let f = tempfile::NamedTempFile::new().unwrap();
+    assert!(
+        Command::new("sqlite3")
+            .arg(f.path())
+            .arg("CREATE TABLE t(x); CREATE TABLE s(oid TEXT,_rowid_ TEXT)")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&p).unwrap();
+    for name in ["rowid", "_rowid_", "oid"] {
+        let Statement::Select(q) =
+            parse_one_statement(&format!("SELECT 7 AS {name},x FROM t WHERE {name}=7")).unwrap()
+        else {
+            panic!()
+        };
+        let b = bind_select(&cat, &q).unwrap();
+        assert!(
+            matches!(b.filter,Some(BoundExpr::Binary{left,..}) if matches!(left.as_ref(),BoundExpr::Column(c) if c.is_rowid_alias))
+        );
+    }
+    let Statement::Select(q) = parse_one_statement("SELECT oid,_rowid_,s.rowid FROM s").unwrap()
+    else {
+        panic!()
+    };
+    let b = bind_select(&cat, &q).unwrap();
+    assert!(matches!(&b.projection[0].1,BoundExpr::Column(c) if !c.is_rowid_alias && c.col_idx==0));
+    assert!(matches!(&b.projection[1].1,BoundExpr::Column(c) if !c.is_rowid_alias && c.col_idx==1));
+    assert!(matches!(&b.projection[2].1,BoundExpr::Column(c) if c.is_rowid_alias));
 }
 ```
 

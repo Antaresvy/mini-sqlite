@@ -44,7 +44,7 @@
 | 空间耗尽判定 | 单端指针越界 | `ptr_array_end > cell_content_area`（两军相遇即满页） |
 
 > **💡 SQLite 内核揭秘：为什么 `cell_content_area` 允许存储 `0` 来代表 `65536`？**
-> SQLite 支持从 512 字节到 65536 字节（64 KiB）的 2 的幂次页大小。当页大小为 65536 字节且页面完全为空时，内容区起始偏移本应是 `65536`——但这恰好超出了 `u16` 的最大值 `65535`！为此 SQLite 规范明确规定：页头偏移 `+5..+7` 处的 `u16` 若为 `0`，在语义上等价于 `65536`。虽然 `mini-sqlite` 固定使用 `PAGE_SIZE = 4096`，但我们的解析器和构造器依然完整遵循这一规则，确保与官方规范严丝合缝。
+> SQLite 支持从 512 字节到 65536 字节（64 KiB）的 2 的幂次页大小。当页大小为 65536 字节且页面完全为空时，内容区起始偏移本应是 `65536`——但这恰好超出了 `u16` 的最大值 `65535`！为此 SQLite 规范明确规定：页头偏移 `+5..+7` 处的 `u16` 若为 `0`，在语义上等价于 `65536`。虽然 `mini-sqlite` 固定使用 `PAGE_SIZE = 4096`，解析器了解这一哨兵含义；固定 4096 字节的缓冲区会拒绝该越界位置，不表示支持实际 64 KiB 页。
 
 ---
 
@@ -313,11 +313,11 @@ impl<'a> SlottedPageRef<'a> {
 - 偏移 `cur..cur+2`（2 字节大端 `u16`）：`next`，指向页内下一个更高偏移的 Freeblock；若为 `0`，表示链表结束。
 - 偏移 `cur+2..cur+4`（2 字节大端 `u16`）：`size`，该空闲块的总字节数（包含这 4 字节头部本身，因此必定 `size >= 4`）。
 
-而如果某个空洞只有 1、2 或 3 字节（比如分配一个大 Freeblock 时切剩的尾巴），它连 4 字节头部都放不下，SQLite 就把这些零碎字节累加到页头偏移 `+7` 的 `fragmented_free_bytes` 计数器中。当 `fragmented_free_bytes > 60` 时，SQLite 才会触发页内整理（defragment）。
+而如果某个空洞只有 1、2 或 3 字节（比如分配一个大 Freeblock 时切剩的尾巴），它连 4 字节头部都放不下，SQLite 就把这些零碎字节累加到页头偏移 `+7` 的 `fragmented_free_bytes` 计数器中。合法页的碎片总数不得超过 60。分配连续空间不足或需要防止碎片超限时，SQLite 可以提前执行页内整理（defragment），无需等到计数大于 60。
 
 ### 为什么 SQLite 强制规定“最小 4 字节 Cell 槽位”？
 
-现在你就能一眼看透 SQLite 规范里那条看似古怪的规定了：**哪怕一条编码后的 Cell 实际只有 2 字节或 3 字节（例如一个只含 `NULL` 列的极短行），它在 Cell 内容区里也必须至少占据 4 字节的物理槽位！**
+现在你就能一眼看透 SQLite 规范里那条看似古怪的规定了：**哪怕一条编码后的 Cell 实际只有 2 字节或 3 字节（具体能否出现这种大小取决于 Cell 类型；例如单个 NULL 列的表叶记录含两个 Varint 和两个 Record Header 字节，实际 Cell 已占 4 字节，不应把 Record 长度当作整个 Cell 长度），它在 Cell 内容区里也必须至少占据 4 字节的物理槽位！**
 
 原因正在于 Freeblock 头部恰好占 4 字节：
 - 如果允许一个 2 字节的 Cell 紧挨着下一条 Cell 存放，当它被删除时，原地留下的 2 字节空洞放不下 4 字节的 `[next: u16][size: u16]`，只能被迫归入 `fragmented_free_bytes`。
@@ -666,7 +666,7 @@ cargo test storage::slotted::tests
    - 错误症状：如果一个损坏指针指向了 `base + 4`（落在了页头或指针数组内部），只检查 `< PAGE_SIZE` 会放它过关，后续解析出垃圾数据。
    - 根治方案：严格检查 `off >= cell_content_area && off < PAGE_SIZE`，把 Cell 指针死死限制在内容区内。
 4. **忽略 `cell_slot_footprint` 导致的容量低估**：
-   - 错误症状：在 `cells_fit_in_page()` 中直接对 `c.len()` 求和，却在 `build_compacted_page()` 中按 4 字节对齐填充，结果在满页边缘发生 `write_cursor` 下溢（underflow）或覆盖指针数组。
+   - 错误症状：在 `cells_fit_in_page()` 中直接对 `c.len()` 求和，却在 `build_compacted_page()` 中按至少 4 字节的槽位填充（不是向上对齐到 4 的倍数），结果在满页边缘发生 `write_cursor` 下溢（underflow）或覆盖指针数组。
    - 根治方案：让 `required_page_bytes()`、`cells_fit_in_page()` 和 `build_compacted_page()` 三处**共同调用**同一个 `cell_slot_footprint()` 函数，彻底消除计算口径分歧。
 
 > **💡 SQLite 内核揭秘：`usable_size` 与页尾保留字节**
@@ -695,8 +695,8 @@ cargo test storage::slotted::tests
    编写一个测试，在 `PageId::ROOT`（`Page 1`）上构造一个刚好占满 `3988` 字节（100B 文件头 + 8B 叶页头 + 2B 指针 + 3986B Cell，共 4096B）的单 Cell 页面，验证 `cells_fit_in_page()` 返回 `true` 且前 100 字节文件头完好无损；再把该 Cell 增加 1 字节，验证 `build_compacted_page()` 返回 `Ok(None)`。
 3. **计算页内碎片率统计函数**：
    为 `SlottedPageRef<'a>` 添加一个只读诊断方法 `pub fn free_bytes_summary(&self) -> (usize, usize, usize)`，分别返回 `(未分配连续空闲区字节数, Freeblock 链表总字节数, fragmented_free_bytes)`。在上面的 `sqlite3` 删除实验文件上运行它，核对三者之和加上页头、指针数组与有效 Cell 长度是否正好等于 `4096`。
-4. **思考题：如果允许单条 Record 超过 4088 字节怎么办？**
-   仔细观察 `cells_fit_in_page()`：哪怕一个页里只放 1 条记录，单页可用空间最多也只有 `4088` 字节（Page 1 甚至只有 `3988` 字节）。当用户执行 `INSERT INTO articles VALUES (1, '<10KB 长文章>')` 时，Slotted Page 本身已经无能为力。这正是我们下一章要解决的问题——**Overflow Page（溢出页链）**！
+4. **思考题：如果单条 Cell 超出页内实际容量怎么办？**
+   仔细观察 `cells_fit_in_page()`：哪怕一个页里只放 1 条记录，扣除 8 字节叶页头和 2 字节 Cell 指针，普通叶页对单个 Cell 的空间上限为 `4086` 字节（Page 1 为 `3986` 字节）；实际 Record 本地载荷还受 Cell 自身头部和第 6 章阈值约束。当用户执行 `INSERT INTO articles VALUES (1, '<10KB 长文章>')` 时，Slotted Page 本身已经无能为力。这正是我们下一章要解决的问题——**Overflow Page（溢出页链）**！
 
 ## 阶段源码实验
 
@@ -723,6 +723,22 @@ fn empty_root() {
     let view = SlottedPageRef::parse(PageId::ROOT, &b).unwrap();
     assert_eq!(view.page_type(), BtreePageType::TableLeaf);
     assert_eq!(view.cell_count(), 0);
+}
+
+#[test]
+fn page_one_capacity_excludes_database_header() {
+    use mini_sqlite::storage::slotted::cells_fit_in_page;
+    let cells = [vec![1; 4000]];
+    assert!(!cells_fit_in_page(
+        PageId::ROOT,
+        BtreePageType::TableLeaf,
+        &cells
+    ));
+    assert!(cells_fit_in_page(
+        PageId::new(2).unwrap(),
+        BtreePageType::TableLeaf,
+        &cells
+    ));
 }
 ```
 

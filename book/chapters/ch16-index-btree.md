@@ -106,7 +106,7 @@ pub fn compare_index_key_slices(
 }
 ```
 
-而在 `compare_storage_values` 内部，混合比较 `Value::Integer(i)` 与 `Value::Real(f)` 时绝对不能偷懒写 `(i as f64).total_cmp(&f)`——当 $|i| > 2^{53}$ 时（例如 `9007199254740993_i64` 对比 `9007199254740992.0_f64`），`i as f64` 会发生精度舍入导致两个不等的值被误判为 `Ordering::Equal`！我们的 `cmp_int_real` 先检查 `f` 是否超出 `[-2^63, 2^63)` 边界，再将 `f.trunc()` 无损转为 `i128` 与 `i as i128` 比较，最后比较小数部分 `f - f.trunc()`，彻底保证全 64 位整数与 IEEE-754 双精度浮点的严格全序。
+而在 `compare_storage_values` 内部，混合比较 `Value::Integer(i)` 与 `Value::Real(f)` 时绝对不能偷懒写 `(i as f64).total_cmp(&f)`——当 $|i| > 2^{53}$ 时（例如 `9007199254740993_i64` 对比 `9007199254740992.0_f64`），`i as f64` 会发生精度舍入导致两个不等的值被误判为 `Ordering::Equal`！我们的 `cmp_int_real` 先检查 `f` 是否超出 `[-2^63, 2^63)` 边界，再将 `f.trunc()` 无损转为 `i128` 与 `i as i128` 比较，最后比较小数部分 `f - f.trunc()`，保证全 64 位整数与 IEEE-754 双精度浮点的数值等价类有一致的全序。
 
 ### 16.3.3 `IndexInteriorCellRef` 与溢出链零复制提升
 
@@ -437,7 +437,7 @@ fn partition_index_leaf_promote(cells: &[Bytes]) -> Result<(Vec<Vec<Bytes>>, Vec
 }
 ```
 
-`cells[..mid]` 留在左孙页，`cells[mid+1..]` 留在右孙页，而 `cells[mid]` 只被移动至父节点。父节点装不下时同样应用字节平衡策略，但成本还计入每条内节点 Cell 的 4 字节孩子指针。这个版次的索引分裂使用合法的两路分裂，不要与第 9 章的表树多路变长分裂混淆。库中保留向量形式的分裂结果接口，当前每次索引分裂实际提升一项。
+`cells[..mid]` 留在左孙页，`cells[mid+1..]` 留在右孙页，而 `cells[mid]` 只被移动至父节点。父节点装不下时同样应用字节平衡策略，但成本还计入每条内节点 Cell 的 4 字节孩子指针。这个版次的索引分裂在验证左右实际字节成本后采用两路分裂，不要与第 9 章 v7 修复后的表树多路变长分裂混淆。表树的平衡规则与表树完整性核查发生了修订，但本章索引实现没有因 v7/v8 的这些修订改用另一种分裂算法。库中保留向量形式的分裂结果接口，当前每次索引分裂实际提升一项。
 
 ### 16.5.3 删除内节点键：先证明能够安全移动
 
@@ -917,7 +917,7 @@ cargo test --offline --locked --test index_integrity_v3
 ## 16.10 动手练习与思考题
 
 1. **验证 `DESC` 复合索引扫描**：建表 `CREATE TABLE scores(dept TEXT, score INTEGER)` 并建立降序复合索引 `CREATE INDEX idx_ds ON scores(dept ASC, score DESC)`，插入 500 条随机数据。调用 `scan_index_all(&snap, ix.root_page, &[SortOrder::Asc, SortOrder::Desc])`，验证返回结果严格满足 `dept` 升序、`score` 降序，且经过官方 `sqlite3 PRAGMA integrity_check` 为 `ok`。
-2. **模拟删除全部内节点键**：在 1000 行的 `b(v INTEGER)` 表上建索引 `ix_b`，先找出哪些 `v` 值恰好落在 `0x02` 根内节点上，然后只用 `DELETE FROM b WHERE v = ?` 精准删除这几个内节点键！随后重新扫描索引并运行 `PRAGMA integrity_check`，验证前驱、后继替换与重建后的树依然严格有序且无任何孤立页。
+2. **模拟删除全部内节点键**：在 1000 行的 `b(v INTEGER)` 表上建索引 `ix_b`，先找出哪些 `v` 值恰好落在 `0x02` 根内节点上，然后只用 `DELETE FROM b WHERE v = 333` 这样的语句（333 仅作示例，应替换为实际内节点键；当前 SQL 子集不实现 ? 参数绑定）精准删除这几个内节点键！随后重新扫描索引并运行 `PRAGMA integrity_check`，验证前驱、后继替换与重建后的树依然严格有序且无任何孤立页。
 3. **思考题（覆盖索引与回表优化）**：在 `IndexBtreeCursor` 中，每条索引项已经包含了 `[col_0, ..., col_{k-1}, rowid]`。如果用户执行 `SELECT v FROM b WHERE v >= 100 AND v <= 200`（查询所需的所有列都已经在索引里了），当前执行计划仍然会做一次 `IdxRowid -> SeekRowid` 回表。请思考：在什么条件下可以安全跳过 `SeekRowid` 实现 **Covering Index（覆盖索引）**？如果 `b` 表还有额外的 `WHERE other_col > 0` 呢？
 4. **思考题（前驱替换导致内节点溢出）**：在 `index_delete_local` 的内节点替换中，我们构造候选的新父页 Cell 列表，而不是先修改源叶再检查容量。如果被删的键很短（比如 10 字节），而拉上来的前驱键很长（比如 900 字节），导致替换后的 `0x02` 内节点超过了 4096 字节怎么办？现有实现会改试后继或进行同根重建。请结合 `cells_fit_in_page` 设计局部兄弟页重平衡或分裂补救流程。
 
@@ -1013,6 +1013,14 @@ fn unique_promoted_key_and_interior_delete() {
     let keys = scan_index_all(&tx, root, &order).unwrap();
     assert_eq!(keys.len(), 999);
     assert!(keys.iter().all(|(_, rid)| rid.get() != pivot));
+}
+
+#[test]
+fn index_record_keeps_signed_real_zero() {
+    let k = encode_index_key(&[Value::from_f64(-0.0)], RowId(7)).unwrap();
+    let (cols, id) = decode_index_key(&k).unwrap();
+    assert_eq!(id, RowId(7));
+    assert!(cols[0].bit_identical(&Value::Real(-0.0)));
 }
 ```
 

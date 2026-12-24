@@ -126,49 +126,69 @@ pub fn set_fail_on_set_len(&self, nth: Option<usize>) {
 在 `src/database.rs` 和 `src/storage/io.rs` 中，你注意到我们的侧车文件叫 `<db>-mini-journal`（以及下一章的 `<db>-mini-wal`），同时 `FileStorage::open_main_db` 在打开主 `.db` 时会主动检测并拒绝存在官方 `-journal`/`-wal`/`-shm` 的数据库，并立即获取 OS 级非阻塞排他建议锁（`flock(LOCK_EX | LOCK_NB)`）：
 
 ```rust
-// src/storage/io.rs
+// src/storage/io.rs：FileStorage 的方法节选；use 与 impl 外壳见源码。
 pub fn open_main_db(path: impl AsRef<Path>) -> Result<Self> {
-    let path = path.as_ref().to_path_buf();
-    Self::reject_external_sqlite_sidecars(&path)?;
+    let path = path.as_ref();
+    Self::reject_external_sqlite_sidecars(path)?;
+    // Resolve an existing main-file alias, but never create the target of
+    // a dangling link. Only the canonical name owns recovery logs.
+    let canonical = match path.symlink_metadata() {
+        Ok(_) => path.canonicalize()?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
+        Err(e) => return Err(e.into()),
+    };
+    Self::reject_external_sqlite_sidecars(&canonical)?;
+    let storage = Self::open_locked(&canonical, true)?;
+    let requested = path.metadata()?;
+    let locked = storage.file.metadata()?;
+    if (requested.dev(), requested.ino()) != (locked.dev(), locked.ino()) {
+        return Err(Error::DatabaseLocked);
+    }
+    Ok(storage)
+}
 
+pub fn open_sidecar(path: impl AsRef<Path>) -> Result<Self> {
+    Self::open_locked(path.as_ref(), true)
+}
+
+pub(crate) fn existing_sidecar(path: &Path) -> Result<Option<Self>> {
+    match Self::open_locked(path, false) {
+        Ok(storage) => Ok(Some(storage)),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_locked(path: &Path, create: bool) -> Result<Self> {
+    // Never follow a substituted final component. O_NONBLOCK prevents
+    // a special file from stalling open before we can inspect the fd.
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
         .mode(0o644)
-        .open(&path)?;
-
-    let fd = file.as_raw_fd();
-    // SAFETY: `fd` is a valid open file descriptor owned by `file`.
-    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            return Err(Error::DatabaseLocked);
-        }
-        return Err(Error::Io(err));
-    }
-
-    // flock identifies the inode, while log names use paths. Resolve
-    // symlinks and verify that the name still refers to the locked file.
-    let path = path.canonicalize()?;
-    let locked = file.metadata()?;
-    let named = path.metadata()?;
-    if (locked.dev(), locked.ino()) != (named.dev(), named.ino()) {
-        return Err(Error::DatabaseLocked);
-    }
-    if locked.nlink() != 1 {
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
         return Err(Error::UnsupportedFeature(
-            "multiple hard links would permit independent recovery logs".into(),
+            "storage requires a regular file".into(),
         ));
     }
-    Self::reject_external_sqlite_sidecars(&path)?;
-    Ok(Self {
+    // SAFETY: file owns this descriptor throughout the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Err(Error::DatabaseLocked);
+        }
+        return Err(err.into());
+    }
+    let storage = Self {
         file,
-        path,
-        holds_flock: true,
-    })
+        path: path.canonicalize()?,
+    };
+    storage.verify_identity()?;
+    Ok(storage)
 }
 
 fn reject_external_sqlite_sidecars(db_path: &Path) -> Result<()> {
@@ -178,14 +198,29 @@ fn reject_external_sqlite_sidecars(db_path: &Path) -> Result<()> {
         candidate.push(suffix);
         let sidecar = PathBuf::from(candidate);
         if sidecar.exists() {
-            return Err(Error::ExternalJournalPresent(
-                sidecar.display().to_string(),
-            ));
+            return Err(Error::ExternalJournalPresent(sidecar.display().to_string()));
         }
     }
     Ok(())
 }
+
+// impl Storage for FileStorage 中的身份校验
+fn verify_identity(&self) -> Result<()> {
+    let locked = self.file.metadata()?;
+    let named = self.path.symlink_metadata()?;
+    if !named.is_file() || (locked.dev(), locked.ino()) != (named.dev(), named.ino()) {
+        return Err(Error::DatabaseLocked);
+    }
+    if locked.nlink() != 1 {
+        return Err(Error::UnsupportedFeature(
+            "multiple hard links would permit independent recovery logs".into(),
+        ));
+    }
+    Ok(())
+}
 ```
+
+数据库入口会先解析主库实际文件名，打开已存在的两套私有侧车，再打开主库并复核路径身份，缺失的侧车随后创建。三者各自持有非阻塞 flock，拒绝侧车符号链接及任何非普通文件、多硬链接或路径与锁定 inode 不一致的对象。存储租约同时覆盖主库、journal 与 WAL；每次持久化入口复核锁住的对象（第 23 章）。目录结构必须稳定；这些检查不是对任意目录并发替换或官方 SQLite 并发访问的承诺。通过 `v6_storage_edges` 与 `v6_independent_storage` 测试检查文件身份和快照所有权。
 
 在文件模式打开主库和侧车文件后、开始任何事务或恢复前，必须调用并检查 `sync_parent_dir` 持久化父目录项，防止断电后新创建的日志文件在目录树中“消失”：
 
@@ -518,7 +553,7 @@ pub fn recover_hot_journal(main_db: &dyn Storage, journal: &dyn Storage) -> Resu
 | Step 5 写脏页中途 | **撕裂/半写状态** | **完整 Hot Journal** | 校验全部记录 CRC → 逐页覆写原页 → 截断至 `orig_db_pages` → `sync` → 清日志 | **完整旧状态** |
 | Step 6 与 Step 7 之间 | 完整新状态 | **完整 Hot Journal** | 重放原页回滚到旧状态（因 `COMMIT` 尚未返回 `Ok`，合法！） | **完整旧状态** |
 | 恢复重放途中（Double Crash） | 部分原页 + 部分新页 | **Hot Journal 仍完好！** | 再次重放全部原页 → `sync` → 清日志（**完全幂等**） | **完整旧状态** |
-| Step 7 清日志并 `sync` 之后 | 完整新状态 | 0 字节 | `jlen < 24` → 直接返回 `Ok(false)` | **完整新状态** |
+| Step 7 清日志并 `sync` 之后 | 完整新状态 | 0 字节 | 同步空日志，成功才返回 `Ok(false)`；同步失败拒绝打开 | **完整新状态** |
 
 ---
 
@@ -650,10 +685,9 @@ fn commit_write_tx(
                     self.inner.main_cache.invalidate(pid);
                 }
             }
-            self.inner.wal.sync_main_db_pages(tx.header.db_size_pages);
             self.inner
-                .committed_version
-                .fetch_add(1, AtomicOrdering::SeqCst);
+                .wal
+                .publish_main_db_commit(tx.header.db_size_pages);
             // File-backed open already durably established the main
             // and sidecar names. The commit protocol synchronizes their
             // file contents before returning success.
@@ -664,9 +698,6 @@ fn commit_write_tx(
                 self.inner
                     .wal
                     .commit_pages(base_wal_frame, &dirty, tx.header.db_size_pages)?;
-            self.inner
-                .committed_version
-                .fetch_add(1, AtomicOrdering::SeqCst);
             Ok(())
         }
     }
@@ -692,7 +723,7 @@ pub fn begin_read_snapshot(&self) -> Result<WalReadSnapshot> {
 }
 ```
 
-这两道保险丝把漏洞彻底焊死：
+当前实现通过以下两道保险限制这类故障。写入前的 `lock_main_db_for_commit` 同时在共享门闩内复核 `StorageLease` 并拒绝额外活跃读者。第九版把进程内提交版本移入 `WalState`：主文件同步、日志失效同步及缓存发布成功后，`publish_main_db_commit` 在提交门闩仍被持有时统一发布页数和递增版本；新读者不能在两者之间注册快照。在线恢复成功只调用 `sync_main_db_pages` 修复基线页数，而不制造一次逻辑新提交；WAL 模式则由 `commit_pages` 自己完成已提交帧与版本的原子发布（第 22 章）。
 1. **第一道保险（按阶段恢复）**：`BeforeInvalidation` 失败清空缓存并尝试在线恢复；恢复必须包括成功同步主库与日志清理屏障，再验证实际主库长度。最终日志失效阶段失败、或遇到已有非空日志，属于 `RequiresRecovery`，直接关闭操作权限，不能拿当前易失的空日志当持久化证据。
 2. **第二道保险（熔断锁定）**：如果在线恢复失败，或者进入 `RequiresRecovery` 失败分支，立刻把 `db_state` 置为 `DatabaseState::RecoveryRequired`！此后禁止创建新读取快照、写入、日志模式切换、Checkpoint 与对外交接，绝不允许新事务覆盖尚未回放的 Hot Journal，或 SELECT 读取可能不一致的半写主库，直到用户重新打开数据库完成恢复！
 
@@ -955,6 +986,20 @@ fn incomplete_hot_journal_is_not_a_cold_journal() {
     assert!(recover_hot_journal(main.as_ref(), &journal).is_err());
     assert_eq!(main.volatile_bytes(), before);
     assert_eq!(journal.volatile_bytes(), jbefore);
+}
+
+#[test]
+fn empty_journal_recovery_preserves_initialized_main() {
+    use mini_sqlite::storage::{PageReader, Pager, Storage};
+    use std::sync::Arc;
+    let main = Arc::new(MemoryStorage::new());
+    let p = Pager::open(main.clone()).unwrap();
+    let before = main.snapshot_bytes();
+    assert_eq!(p.page_count(), 1);
+    let journal = MemoryStorage::new();
+    assert!(!recover_hot_journal(main.as_ref(), &journal).unwrap());
+    assert_eq!(main.snapshot_bytes(), before);
+    assert_eq!(journal.len().unwrap(), 0);
 }
 ```
 

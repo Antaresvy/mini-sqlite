@@ -4,7 +4,7 @@
 
 上一章末尾，我们已经用 `scan_table_all(&pager, PageId::ROOT)` 窥见了 SQLite 最优雅的“自举（Bootstrap）”魔法：**整个数据库的元信息（所有表、索引、视图、触发器的名字、根页号和建表 SQL），本身就存放在 Page 1 上的一张普通 Table B+Tree 里！** 这张内置系统表就是 `sqlite_schema`（在旧版 SQLite 中又称 `sqlite_master`）。
 
-本章我们将完成 **M1 里程碑（只读兼容官方 `sqlite3`）的最后一块拼图**：在 `src/catalog/{table,index,schema}.rs` 中构建内存元数据目录 `Catalog`，精确实现 SQLite 的 5 条类型亲和度（`TypeAffinity`）判定规则，厘清极其容易踩坑的 `INTEGER PRIMARY KEY` 与 `INT PRIMARY KEY` 差异，并建立严格的 **Fail-Safe 兼容性防线**——遇到 `WITHOUT ROWID`、`AUTOINCREMENT`、`TRIGGER`、`VIEW`、`STRICT`、`CHECK`、`DEFAULT`、`GENERATED` 或复合主键时，绝不静默误读或破坏数据，而是以清晰的 `Error::UnsupportedFeature` 礼貌拒绝！
+本章我们将完成 **M1 里程碑（只读兼容官方 `sqlite3`）的最后一块拼图**：在 `src/catalog/{table,index,schema}.rs` 中构建内存元数据目录 `Catalog`，精确实现 SQLite 的 5 条类型亲和度（`TypeAffinity`）判定规则，厘清极其容易踩坑的 `INTEGER PRIMARY KEY` 与 `INT PRIMARY KEY` 差异，并建立严格的 **最终引擎的 Fail-Safe 兼容性防线**——遇到 `WITHOUT ROWID`、`AUTOINCREMENT`、`TRIGGER`、`VIEW`、`STRICT`、`CHECK`、`DEFAULT`、`GENERATED` 或复合主键时，绝不静默误读或破坏数据，而是以清晰的 `Error::UnsupportedFeature` 礼貌拒绝！
 
 ---
 
@@ -17,17 +17,17 @@ SQLite 用极简主义一锤定音：**Page 1 的偏移 100 字节处永远是�
 ```sql
 CREATE TABLE sqlite_schema(
   type     TEXT,     -- cols[0]: 'table' | 'index' | 'view' | 'trigger'
-  name     TEXT,     -- cols[1]: 对象名称（唯一）
+  name     TEXT,     -- cols[1]: 对象名称（表与索引共享命名空间，触发器另有命名空间）
   tbl_name TEXT,     -- cols[2]: 所属表名（对表自身而言 name == tbl_name）
   rootpage INTEGER,  -- cols[3]: 该表或索引 B-Tree 的 1-based 根页号；视图/触发器为 0 或 NULL
-  sql      TEXT      -- cols[4]: 创建该对象时的原始 CREATE DDL 文本；隐式自动索引为 NULL
+  sql      TEXT      -- cols[4]: 经 SQLite 规范化的 CREATE DDL 文本；隐式自动索引为 NULL
 );
 ```
 
 这个设计的惊艳之处在于：
 1. **复用同一套 B+Tree 引擎**：无需为系统目录设计单独的二进制格式，上一章刚写好的 `scan_table_all(&pager, PageId::ROOT)` 直接就能把整个数据库的目录全部扫出来！
-2. **目录自身也能无限扩展**：当数据库包含几百张表、Page 1 的 3988 字节装不下时，Page 1 会像普通表一样自然分裂成 `TableInterior` (`0x05`) 根节点并指向多个叶页（第 9 章我们将专门处理 Page 1 的根页下沉分裂！）。
-3. **单一真相来源（Single Source of Truth）**：SQLite 不在磁盘上保存二进制序列化后的列结构结构体，而是直接把用户原始的 `CREATE TABLE ...` / `CREATE INDEX ...` 文本存在 `sql` 列里。每次打开数据库时重新解析这些 DDL 文本，从而保证了跨几十个 SQLite 大版本的永久向后兼容。
+2. **目录自身也能无限扩展**：当数据库包含几百张表、Page 1 的 3988 字节装不下时，Page 1 会改写成 `TableInterior` (`0x05`) 根节点，必要时可以指向一个更大容量的普通子页，或者指向多个子页（第 9 章我们将专门处理 Page 1 的根页下沉分裂！）。
+3. **单一真相来源（Single Source of Truth）**：SQLite 不以二进制 Rust/C 元数据结构体保存列定义，而是把能重新解析的 DDL 文本存在 `sql` 列里。官方会规范化部分 SQL（例如大写开头的 CREATE TABLE、移除 IF NOT EXISTS）；mini 则保存经过完整语法验证的 SQL 输入片段，而不是承诺字节级复制官方目录文本。表与索引共享命名空间，触发器名称可与表同名，当前引擎不支持触发器/视图。
 
 ---
 
@@ -39,10 +39,9 @@ CREATE TABLE sqlite_schema(
 
 | 优先顺序 | 声明类型名（转大写后）包含的子串 | 映射结果 (`TypeAffinity`) | 典型 SQL 声明示例 |
 | :---: | :--- | :--- | :--- |
-| 1 | 空字符串（未声明类型）或包含 `"BLOB"` | `Blob`（注意：规则 3 才判 `"BLOB"`，但空串提前落入） | `BLOB`, 无类型声明 |
-| 1（精确） | 包含 `"INT"` | `Integer` | `INT`, `INTEGER`, `TINYINT`, `BIGINT`, `POINT` (!) |
+| 1 | 包含 `"INT"` | `Integer` | `INT`, `INTEGER`, `TINYINT`, `BIGINT`, `POINT` (!) |
 | 2 | 包含 `"CHAR"` 或 `"CLOB"` 或 `"TEXT"` | `Text` | `VARCHAR(255)`, `CHARACTER(20)`, `NVARCHAR`, `TEXT` |
-| 3 | 包含 `"BLOB"` 或声明为空 | `Blob` | `BLOB`, `""` |
+| 3 | 包含 `"BLOB"` 或没有声明类型 | `Blob` | `BLOB`, 省略类型 |
 | 4 | 包含 `"REAL"` 或 `"FLOA"` 或 `"DOUB"` | `Real` | `REAL`, `DOUBLE`, `DOUBLE PRECISION`, `FLOAT` |
 | 5 | 以上均不匹配 | `Numeric` | `NUMERIC`, `DECIMAL(10,5)`, `BOOLEAN`, `DATE`, `DATETIME` |
 
@@ -52,7 +51,15 @@ CREATE TABLE sqlite_schema(
 > - 声明 `col POINT`：因为 `"POINT"` 里包含子串 `"INT"`，命中第 1 条规则——**`Integer` 亲和度**！
 > - 声明 `col FLOATING POINT`：同样因为规则 1 优先于规则 4，包含 `"INT"`，所以竟然是 **`Integer`** 而非 `Real`！
 
-我们在 `src/catalog/table.rs` 中一字不差地实现了这 5 条规则：
+用 SQLite 3.55.0 探测冲突的类型名：
+
+```sql
+CREATE TABLE t(a INTBLOB,b TEXTBLOB,c BLOB);
+INSERT INTO t VALUES('001','001','001');
+SELECT typeof(a),quote(a),typeof(b),quote(b),typeof(c),quote(c) FROM t;
+```
+
+官方输出 `integer|1|text|'001'|text|'001'`。由 mini 创建、写入并交接给官方 SQLite 查询，得到相同结果。这说明 INT 和 TEXT 的判定都应先于 BLOB。在 `src/catalog/table.rs` 中，类型字符串为空视为省略类型；Parser 对显式空引用类型另作拒绝，避免将两者混淆：
 
 ```rust
 // src/catalog/table.rs
@@ -98,7 +105,7 @@ impl TypeAffinity {
 ### 只有精确的 `INTEGER PRIMARY KEY` 才是 `rowid` 别名！
 
 SQLite 规范定下了极其严格的四条准入条件，**缺一不可**：
-1. 列的声明类型去掉首尾空白后，大小写不敏感地**精确等于 `"INTEGER"`**（不能是 `INT`、`BIGINT`、`SMALLINT`、`UNSIGNED INTEGER`！）；
+1. 完整声明类型的实际名称必须大小写不敏感地**精确等于 `"INTEGER"`**。词法符号之外的空白不属于类型名；引用类型内部的空格则不能 trim（例如 `"INTEGER "`、`INT`、`BIGINT`、`SMALLINT`、`UNSIGNED INTEGER` 都不是精确 INTEGER）；
 2. 该列是表的**单列主键**（可以是列级 `id INTEGER PRIMARY KEY`，也可以是表级单列 `PRIMARY KEY (id)`，但**不能是复合主键** `PRIMARY KEY (id, name)`）；
 3. 不能使用列级 `INTEGER PRIMARY KEY DESC`（历史例外，不会成为 `rowid` 别名；表级 `PRIMARY KEY(id DESC)` 不受此例外影响）；
 4. 表不能带有 `WITHOUT ROWID` 选项。
@@ -200,7 +207,7 @@ pub struct IndexMeta {
 - 如果一张表有 `sqlite_autoindex_...`（例如由 `INT PRIMARY KEY` 或列级 `UNIQUE` 自动创建的隐式索引，其在 `sqlite_schema` 中 `sql IS NULL`），而我们写入数据时没有同步更新这棵隐式索引树，之后再用官方 `sqlite3` 打开执行 `PRAGMA integrity_check` 就会立刻爆出索引与主表不一致的致命错误！
 - 如果一张表带有 `AUTOINCREMENT`（会创建系统表 `sqlite_sequence`），静默写入但不更新 `sqlite_sequence` 同样会破坏官方 SQLite 的自增不变量。
 
-因此，`mini-sqlite` 在 `Catalog::load()` 中确立了**铁律级 Fail-Safe 边界**：将错误严格区分为两类——
+因此，最终版 `mini-sqlite` 在 `Catalog::load()` 中设置防御性的兼容边界：将错误严格区分为两类——
 - **`Error::Corrupt`**：磁盘文件结构本身损坏（如列数不为 5、表 `rootpage == 0`、根页越界或目录身份不一致）；
 - **`Error::UnsupportedFeature`**：使用了无法完整解析或解释的 SQLite DDL，或者使用了 `mini-sqlite` 当前子集之外的高级特性！
 
@@ -225,6 +232,8 @@ pub struct IndexMeta {
 ---
 
 ## 8.5 逐行精读 `Catalog::load()`：两阶段扫描与关联
+
+**阶段说明**：ch8 首先采用临时目录文本解析器；ch9、ch10 延续这一阶段，ch11 添加词法器，ch12 将目录迁移到同一 SQL Parser。下面的目录防御检查、AST 转换以及完整 CLI 实验展示最终 main 或 ch12 之后的实现，并不意味着 ch8 已实现所有这些守卫。ch8 的独立实验使用其实际标签源码。
 
 打开 `src/catalog/schema.rs`，看看 `Catalog::load()` 如何用清晰的两阶段流程从 Page 1 自举整个目录：
 
@@ -447,9 +456,11 @@ CREATE INDEX "UNIQUE" ON unique_table(a);
 CREATE INDEX "paren(index) UNIQUE" ON unique_table(a);
 ```
 
-这四条 CREATE INDEX 都是普通索引，而不是唯一索引。关键字处在注释或标识符内部，不具有约束语义。若使用 `sql.find('(')`，最后一个索引名中的左括号又会让我们误以为已经进入列清单。因此 v3 把真实 token parser 提前引入目录层：第 11 至 12 章会系统解释它的词法分析与递归下降实现，本章先直接使用小而明确的解析接口。这是一次必要的教学顺序调整：存储仍然从字节开始，但目录不能依赖脆弱的第二套 SQL 文法。
+这四条 CREATE INDEX 都是普通索引，而不是唯一索引。关键字处在注释或标识符内部，不具有约束语义。若使用 `sql.find('(')`，最后一个索引名中的左括号又会让我们误以为已经进入列清单。因此最终实现把真实 token parser 引入目录层：第 11 章实现 Lexer，第 12 章实现 Parser 并接入 Catalog。本章先比较目录接口的两种实现。这是一次必要的教学顺序调整：存储仍然从字节开始，但目录不能依赖脆弱的第二套 SQL 文法。
 
 ### 8.6.1 目录行的身份与根页约束
+
+在最终版（ch12 起的共享解析路径）中，以下防御检查不可缺少。早期 ch8 阶段用手工 SQL 分割和未经充分检查的页号转换演示自举机制，不具有这里的完备目录校验。
 
 从磁盘解码 row value 时看到 `rootpage` 是 `i64`，但页号结构 `PageId` 内部是 `u32`。这里千万不要写成 `PageId::new(n as u32)`。例如恶意或损坏记录中的 4294967298（$2^{32}+2$）会经截断变成 2，指向一个完全不同的真实用户页。我可能把错误目录的表写进另一张表的树，且这次错误未必会立即触发 I/O 越界。
 
@@ -489,11 +500,11 @@ fn parse_schema_statement(sql: &str, name: &str) -> Result<Statement> {
 
 引擎识别的数据结构来自 AST 而不是未验证的字符串。举例来说，`DECIMAL(10,2)` 是一个包含两个数值参数的声明类型，不是两个列定义。带引号的名称（例如 `"item,id"`）来自一个识别好的标识符 Token；内容里的逗号不参与列清单的语法定界。键字 UNIQUE 也只有出现在 CREATE 后的合法语法位置时，才会令 `CreateIndexStmt.unique = true`。
 
-这个统一接口的代价是 Parser 类型必须进入第 8 章的源码环境。相应的教学顺序是：先使用它处理目录，稍后第 11、12 章再学习如何从 lexer 和递归下降规则实现该接口。不要为了章节顺序上的便利，复制一份近似的 CREATE 规则。
+这里展示的是最终实现以及第 12 章接入共享 Parser 后的代码，而非第 8 章教学标签的原样代码。第 8 章教学阶段仍用局部文本解析器进行只读目录自举，ch11 引入 Lexer，ch12 才引入共享 Parser。请勿把前一阶段的临时解析器作为任意外部 schema 的完备安全边界，更不要基于它直接实现 SQL 写入。
 
 ### 8.6.2.1 为什么词法上的关键字误判会变成文件格式问题
 
-在关系数据库中，SQL 语法不是存储格式之外的一个附属功能：SQLite 将原始 CREATE SQL 存放在系统目录里，重开数据库时必须重新解析它。因此错误地接受一条 DDL，即使它尚未修改任何用户数据，也可能让官方 SQLite 无法正常读取整份 Schema。
+在关系数据库中，SQL 语法不是存储格式之外的一个附属功能：SQLite 将能重新解析的 CREATE SQL 存放在系统目录里，重开数据库时必须重新解析它。因此错误地接受一条 DDL，即使它尚未修改任何用户数据，也可能让官方 SQLite 无法正常读取整份 Schema。
 
 v4 的实际回归使用两个例子：`CREATE TABLE t(default TEXT)` 以及 `CREATE INDEX between ON existing(v)`。早期 Lexer 仅识别自己支持的语法关键字，DEFAULT 和 BETWEEN 被误当作名称，最终存入目录的 CREATE SQL 在官方 SQLite 中报语法错误。v4 维护 SQLite 官方关键字表，并在名称位置要求这些词必须明确引用。对于合法的 `CREATE TABLE "select"("default" INTEGER)`，Lexer 识别成 QuotedIdent 而非 SELECT/DEFAULT 关键字。
 
@@ -809,9 +820,9 @@ mod tests {
    - `CREATE TABLE t(x INT) STRICT;`
    - `CREATE TABLE t(a INT); CREATE INDEX ix ON t(a) WHERE a > 10;`
 3. **验证表级单列 `PRIMARY KEY (id)` 识别**：
-   用 `parse_create_table_ddl()` 解析 `CREATE TABLE orders(title TEXT, order_id INTEGER, PRIMARY KEY (order_id))`，断言 `orders.rowid_alias_col == Some(1)` 且 `orders.columns[1].is_rowid_alias == true`；再将 `INTEGER` 改为 `INT`，断言返回 `Error::UnsupportedFeature`（需要隐式索引，不能按 rowid 表假装支持）。
+   用 `parse_create_table_ddl()` 解析 `CREATE TABLE orders(title TEXT, order_id INTEGER, PRIMARY KEY (order_id))`，检查 rowid 别名；在 ch8 阶段将 INTEGER 改为 INT 时临时元数据解析器不会把它当 rowid 别名，但不能保证直接拒绝，真实 SQLite 文件包含的隐式 autoindex 会由 Catalog 拦截。回到 ch12 或最终版再断言直接解析 INT PK 返回 `Error::UnsupportedFeature`。
 4. **动手把官方库里的任意表打印成漂亮表格**：
-   结合第 7 章和第 8 章，写一个小工具函数：给定任意官方 `sqlite3` 文件路径，调用 `Catalog::load()` 列出所有表，然后对每张表调用 `scan_table_all()`，当 `table.rowid_alias_col == Some(idx)` 时把 `rowid` 填回 `cols[idx]`，打印出与 `sqlite3 .mode box` 一模一样的表头与行数据！
+   结合第 7 章和第 8 章，写一个小工具函数：给定属于当前兼容子集的官方 `sqlite3` 文件路径，调用 `Catalog::load()` 列出所有表，然后对每张表调用 `scan_table_all()`，当 `table.rowid_alias_col == Some(idx)` 时把 `rowid` 填回 `cols[idx]`，用相同列名与行数据生成表格。历史短 Record 应先由 TableMeta 做逻辑行物化，然后补回 rowid 别名；不支持的 schema 明确报错！
 
 ### 类型名中的空格会改变表结构
 
@@ -891,6 +902,28 @@ fn catalog_materializes_short_records_after_add_column() {
     assert!(logical[0].bit_identical(&Value::Integer(1)));
     assert!(logical[1].is_null());
     assert!(table.materialize_row(vec![Value::Null; 3]).is_err());
+}
+
+#[test]
+fn table_catalog_lookup_is_ascii_case_insensitive() {
+    let f = NamedTempFile::new().unwrap();
+    assert!(
+        Command::new("sqlite3")
+            .arg(f.path())
+            .arg("CREATE TABLE People(Name TEXT)")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let catalog = Catalog::load(&p).unwrap();
+    assert!(
+        catalog
+            .find_table("people")
+            .unwrap()
+            .find_column("name")
+            .is_some()
+    );
 }
 ```
 

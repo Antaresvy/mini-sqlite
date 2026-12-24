@@ -9,7 +9,7 @@
 ## 2. 连接级事务与 Rollback Journal 提交协议
 
 - `Database::connect()` 创建独立的 `Connection`，每个会话持有自身的 `ActiveTxHandle`。多个 `Database::clone()` 仍代表同一默认会话。
-- 写事务第一次升级时持有数据库级写者租约，直到句柄销毁才释放；比较 `base_version` 与当前已提交版本，拒绝过时写集。纯读事务结束不产生写入。显式事务中的一条 DML 语句由 `StatementGuard` 保护。
+- SQL 写事务首次 DML 升级时在数据库级门闩内复查 RecoveryRequired，若其他写者持租约则 DatabaseLocked，若基线版本过时则 BusySnapshot；成功取得租约直至句柄销毁释放。BEGIN 在同一读者登记临界区捕获读水位、页数及 `WalState::committed_version`；`ActiveTxHandle::base_version` 来自该快照。必须在持写者门闩时比较此版本与当前 WalEngine 版本，而不能先单独采样再获取快照。真正过时的快照需结束会话、重新 BEGIN。纯读事务结束不产生写入。显式事务中的一条 DML 语句由 `StatementGuard` 保护。
 - Rollback Journal 在持有单写者租约与 `WalEngine::lock_main_db_for_commit()` 的情况下原地写主库。当存在其他读者时拒绝提交，返回 `DatabaseLocked`，避免原地覆盖读快照。新读者不能穿越此提交门闩。当前实现失败的显式 COMMIT 结束该会话事务；重试需重新 BEGIN。
 
 提交顺序（实现见 `src/transaction/journal.rs`）：
@@ -22,7 +22,7 @@
 6. 写回修改页，按新页数设置主文件长度。
 7. `main_db.sync()`，确保新主库持久化。
 8. 清零日志头、将 journal 截断至零，最后一次 `journal.sync()`；成功后才确认提交。以上共有四次 sync，不是三次。
-9. 发布主库缓存与已提交版本。文件存储在打开主库与侧车文件后、恢复与首笔提交前同步父目录并传播错误；提交过程中不删除日志文件名。
+9. 发布主库缓存；在 `lock_main_db_for_commit` 仍被持有时由 `publish_main_db_commit` 在状态写锁内同步逻辑页数并递增 `committed_version`。若失败后的在线恢复成功，仅同步基线页数，不递增已提交版本。文件存储在打开主库与侧车文件后、恢复与首笔提交前同步父目录并传播错误；提交过程中不删除日志文件名。
 10. 恢复有效 Hot Journal：精确校验体长、所有记录 CRC32、有效唯一页号及物理缺页的备份覆盖，再写回原始镜像与原始主库长度、sync 主库、最后清零、截断及 sync journal。有效 HOT 头而记录残缺、损坏，或完整非零头有歧义时，返回 Corrupt 并保留主库与日志。
 11. 提交报错时清理缓存。日志失效阶段之前的失败可尝试完整在线恢复；失效步骤（写零头、截断或 sync）失败、已有非空日志或在线恢复失败，均进入 `RecoveryRequired`，禁止新读快照、会话读写、模式切换、Checkpoint 和交接，直到重开恢复。恢复成功也返回原提交错误。最终提交屏障报错时，重启后可能得到完整旧状态或完整新状态，而非混合状态；调用方应重开核验结果，勿盲目重复非幂等操作。
 
@@ -31,15 +31,15 @@
 ## 3. WAL 帧与安全 Checkpoint 协议
 
 - 教学日志 `-mini-wal` 使用自有格式 `MSWAL001`，不兼容 SQLite 官方 WAL。32 字节文件头由 8 字节 magic、8 字节 generation、4 字节 page size、两个 4 字节 salt 和 4 字节头 CRC32 组成。每帧为 24 字节头加 4096 字节页；头中含 page id、提交后总页数、两个 salt、4 字节累积 CRC32 与保留区域。
-- `WalEngine::open()` 调用唯一恢复路径 `recover_wal_into_state`，直到最后一个有效提交边界。任何 read_at I/O 错误直接返回，不能把暂时读失败当作无效尾部截断。已恢复提交帧必须继续采用 WAL 模式，避免新事务绕过尚未回写的日志。
+- 数据库打开前持有三存储 StorageLease，先拒绝同时非空的两个私有日志，确保持久 rollback 日志清理，再通过 WalEngine::open_leased 调用唯一恢复路径 recover_wal_into_state；低层 WalEngine::open 自行租用主库和 WAL，直到最后一个有效提交边界。任何 read_at I/O 错误直接返回，不能把暂时读失败当作无效尾部截断。已恢复提交帧必须继续采用 WAL 模式，避免新事务绕过尚未回写的日志。
 - 非空短 WAL 头、完整坏头、任一完整帧的 header/salt/CRC/保留位/提交页号异常，全部返回 `Error::Corrupt` 并保留原日志字节（包括最后一整帧）。仅验证通过但没有提交标记的完整尾帧、合法前缀后的不足一整帧字节允许截断。首次 WAL 头写入中断与旧历史被外部截断不可区分，采取保守失败策略；同样无法检测恰好截断到有效提交边界的外部破坏。
-- 冷启动先扫描 WAL，后决定验证独立物理主库还是合并视图。若已有提交帧，物理主库可能因未完成 Checkpoint 而长度不足或末页不完整；需要验证每个缺失/不完整逻辑页都有已提交 WAL 版本，解析合并视图中的 Page 1 并核对逻辑页数，再加载 schema。不能仅因主库文件头宣称的页数大于物理页数就拒绝可恢复数据，也不能通过填零来容忍不可恢复的缺页。
-- 新提交先完整预检所有已确认提交帧，再截去旧的未发布尾部并追加帧。预检失败保留现有日志，禁止将新的确认事务添加到无法重启恢复的损坏历史上。非末帧 `db_pages_on_commit == 0`，末帧携带提交后页数。必须先 `wal.sync()` 才向 `WalState` 发布批次，读者不会读取未发布的帧。
-- `WalState` 使用共享的 `WalIndex` 与 `SnapshotRegistry`。登记时原子捕获 read mark 和页数；登记后读根页出错则显式注销；已构建句柄由 RAII 注销。
+- 清理 rollback journal 后先扫描 WAL，再决定验证独立物理主库还是合并视图。无已提交 WAL 时，头内页数非零且 version_valid_for 等于 change_counter 才可信；无效页数按完整物理文件推导，mark==0 的快照头也须保留此逻辑页数（见 v7_page_count）。若已有提交帧，物理主库可能因未完成 Checkpoint 而长度不足或末页不完整；需要验证每个缺失/不完整逻辑页都有已提交 WAL 版本，解析合并视图中的 Page 1 并核对逻辑页数，再加载 schema。不能仅因主库文件头宣称的页数大于物理页数就拒绝可恢复数据，也不能通过填零来容忍不可恢复的缺页。
+- 新提交先完整预检所有已确认提交帧，再截去旧的未发布尾部并追加帧。预检失败保留现有日志，禁止将新的确认事务添加到无法重启恢复的损坏历史上。非末帧 `db_pages_on_commit == 0`，末帧携带提交后页数。必须先 `wal.sync()` 才向 `WalState` 发布批次，在同一状态写锁内更新帧索引、已提交帧号、逻辑页数和 `committed_version`；读者不会读取未发布的帧，也不能为已提交的新快照捕获旧版本号。
+- `WalState` 使用共享的 `WalIndex` 与 `SnapshotRegistry`。登记时在同一状态临界区原子捕获 read mark、页数及进程内提交版本；登记后读根页出错则显式注销；已构建句柄由 RAII 注销，并保留三存储租约至最后快照释放；提交和 Checkpoint 在共同门闩下重新校验 StorageLease，交接重新核对文件身份。
 - 恢复和提交发布均在 FrameEntry 中保留已验证的完整帧头和前一累计 CRC。每次实际 WAL 读取（含热缓存）验证精确 WAL 头与完整帧字节、重算 payload 累计校验值，再复用完全相等的版本 Arc。不可将缓存命中、冷启动验证完成、自洽的当前磁盘 CRC 当作可靠身份。CRC32 是非加密校验，不能防御有意制造碰撞或整个自洽日志被外部重写。
 - Checkpoint 先在单写者门闩内完整预检全部已确认帧（包括被更新覆盖、此前已 Passive 回写的帧），并缓存本次真正需要回写的已验证页镜像。任一验证读/metadata/CRC 错误均保留 WAL、不改主库或回写水位，也不得执行 Truncate。成功预检后直接写这些已验证缓冲区，不进行第二次未经校验的读取。该保守校验有 O(F) 历史帧读取与排序开销（F 为当前代际提交帧数）。
 - Checkpoint 只允许回写最小活跃 read mark 及之前的已提交帧：`safe_limit = readers.min_read_mark().unwrap_or(committed_frame)`。对每页取指定范围内最新帧，调整文件长度后同步主库，成功才推进回写水位。旧读者仍在时不截断 WAL。
-- 无任何活跃读者且已回写全部提交帧后，Truncate 才能清除日志。主库已同步时，WAL 成功截断后先失效旧索引/缓存、推进代际，再同步 WAL 长度；最后同步失败也不能留下指向缺失字节的索引。重启若旧 durable WAL 重现，仍可按有效提交前缀回放。当前进程中由 WAL 切换到 Rollback Journal 时仍须成功同步空 WAL 的长度，即使上一次截断同步失败已令内存 committed_frame 为零，禁止旧 WAL 在重启时覆盖后来已确认的原地提交。
+- 无任何活跃读者且已回写全部提交帧后，Truncate 才能清除日志。Checkpoint 与日志模式变化均不属于新逻辑提交，不能重置或递增 `committed_version`；它是单个打开实例的版本号，不是持久化格式字段。主库已同步时，WAL 成功截断后先失效旧索引/缓存、推进代际，再同步 WAL 长度；最后同步失败也不能留下指向缺失字节的索引。重启若旧 durable WAL 重现，仍可按有效提交前缀回放。当前进程中由 WAL 切换到 Rollback Journal 时仍须成功同步空 WAL 的长度，即使上一次截断同步失败已令内存 committed_frame 为零，禁止旧 WAL 在重启时覆盖后来已确认的原地提交。
 - 模式切换和对外交接须没有活动写者，模式变化须没有其他活跃快照；Truncate 必须报告不 busy 且 log_frames 为零。离线交接还要求最终关闭所有 mini-sqlite 会话，不同时用官方 sqlite3 直接打开同一文件。
 
 ## 4. 验证与局限
@@ -54,6 +54,7 @@ cargo test --offline --locked --test wal_recovery_extended -- --nocapture
 cargo test --offline --locked --test wal_live_integrity
 cargo test --offline --locked --test new_review
 cargo test --offline --locked --test concurrency
+cargo test --offline --locked --test v9_snapshot
 cargo fmt --check
 cargo clippy --offline --locked --all-targets -- -D warnings
 cargo test --offline --locked --all-targets
@@ -82,3 +83,7 @@ WAL 恢复先在独立临时 `WalState` 中扫描、核对累计 CRC 和提交�
 主库、私有 Journal 和 WAL 独立持有非阻塞排他文件锁。自定义 Storage 使用进程内租约拒绝已被占用的底层身份；快照同样持有租约，包装器需转发真实底层 Storage ID。这是为防止同一文件同时充当主库与日志，而不是与官方 SQLite 的并发锁协议兼容。
 
 原始反例见 `tests/v6_recovery.rs`；扩展故障、文件身份及锁测试见 `tests/v6_storage_edges.rs`。在内存故障模型中验证完整 WAL 恢复、后续 Checkpoint 写入故障和再次断电。遇到无法判定是否安全重放的损坏仍拒绝打开并保留现场；不代表任意真实设备故障都能恢复。
+
+## 第九版（第十轮）快照版本发布边界修订
+
+旧实现单独采样数据库原子版本再取得读快照，WAL 与 Rollback Journal 均可能在 BEGIN 与 COMMIT 交错时产生已经看到新值却携带旧版本号的快照，错误拒绝写升级。现将提交版本放在 `WalState` 中，借助既有 `write_lock` 与状态写锁把数据、页数、提交版本的发布和读者登记对齐。不改变写者租约的获得顺序，仍须复查 RecoveryRequired；旧快照的 BusySnapshot 仍为正常保护。`tests/v9_snapshot.rs` 的两种门控竞争回归及控制组全部通过；另 2400 次未经延时注入的交错试验未观察到修订前 65 次出现的错误拒绝。故障注入和交错测试仍不能覆盖所有可能调度。

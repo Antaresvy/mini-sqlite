@@ -503,7 +503,7 @@ content_len 返回合法 serial type 在 Body 中的字节数，不读值，也�
 
 选型逻辑先判断 0 与 1，再通过有顺序的范围检查取最小的宽度。某一个边界同时处在两个候选区间时，前面较小位宽分支优先。这个顺序不能打乱。24 位、48 位不是 Rust 原生宽度，但真正存在于磁盘格式，不能在读取侧省略这些 code；官方 SQLite 确实会生成它们。
 
-f64 的处理遵循本书的 Value 表示合同：普通 Real 换成 Float64，NaN 归为 Null。当前 codec 并不追求复现官方某些物理优化，例如将值为整数的 REAL 用较小整数 serial code 存储再依据列亲和性还原。它对当前 Value 表示提供确定性编码，SQL 层另行决定语义。
+f64 的处理遵循本书的 Value 表示合同：普通 Real 换成 Float64，NaN 归为 Null。负零符号位在 Float64 编解码时保留（参见第 2 章 `Value::from_f64`），而 SQLite 的数值比较仍视正负零为相等。当前 codec 并不追求复现官方某些物理优化，例如将值为整数的 REAL 用较小整数 serial code 存储再依据列亲和性还原。它对当前 Value 表示提供确定性编码，SQL 层另行决定语义。
 
 ## 4.8 手算一条真正的 Record
 
@@ -861,6 +861,31 @@ cargo run --offline --locked -- "$d/record.db" \
 
 官方输出内容是 NULL|0|1|-500000|你好，mini-sqlite 还会打印列名表头。我们这里只选择前五列，让两端统一输出可显示文本；如果选择 f，mini-sqlite 格式化 Blob 的显示值为 X'CAFE'，官方 CLI 直接展示 BLOB 则未必相同。两种输出格式差异不意味文件损坏。真正可复验的方式是依据支持的查询范围比较字段类型、语义或 payload 字节。
 
+#### 实机核对负零的符号位
+
+单列 NUMERIC 的负零不是 INTEGER 0，而是保留符号位的 REAL。使用本机 SQLite 3.55.0 创建新文件，再由最终版 mini-sqlite 更新同一值并交接：
+
+```bash
+lab=$(mktemp -d)
+db="$lab/signed-zero.db"
+sqlite3 -init /dev/null "$db" "PRAGMA page_size=4096; CREATE TABLE t(n NUMERIC); INSERT INTO t VALUES(-0.0);"
+cargo run --offline --locked -q -- "$db" ".hex 2 4096" | tail -n 1
+cargo run --offline --locked -q -- "$db" "UPDATE t SET n=n;"
+cargo run --offline --locked -q -- "$db" ".hex 2 4096" | tail -n 1
+sqlite3 -init /dev/null "$db" "SELECT typeof(n),quote(n) FROM t; PRAGMA integrity_check;"
+```
+
+本机实测（更新前后字节相同）：
+
+```text
+00001ff0  00 00 00 00 0a 01 02 07  80 00 00 00 00 00 00 00  |................|
+00001ff0  00 00 00 00 0a 01 02 07  80 00 00 00 00 00 00 00  |................|
+real|0.0
+ok
+```
+
+真正的 Cell 从 0x1ff4 开始：0a（10 字节 Record）、01（rowid）、02（Record 头长）、07（Float64 类型），以及 IEEE-754 大端八字节 80 00 00 00 00 00 00 00。首位为符号位，其余位均为零，证明这不是正零或 INTEGER 0。SQL 文本展示为 0.0 不代表符号位丢失。
+
 本章基础验收仍是 Codec 单元测试，而完整外部双向差分实验在树、Schema、SQL 等阶段逐步扩展。“编解码互相一致”和“官方 SQLite 能够正确读取”是两份不同证据，必须分别建立。
 
 ## 4.14 练习：破坏一个不变量并观察失败位置
@@ -931,6 +956,13 @@ fn record_roundtrip() {
             .all(|(a, b)| a.bit_identical(b))
     );
     assert!(decode_record(&p[..p.len() - 1]).is_err());
+}
+
+#[test]
+fn record_keeps_real_negative_zero_sign_bit() {
+    let v = Value::from_f64(-0.0);
+    let encoded = encode_record(std::slice::from_ref(&v)).unwrap();
+    assert!(decode_record(&encoded).unwrap()[0].bit_identical(&Value::Real(-0.0)));
 }
 ```
 

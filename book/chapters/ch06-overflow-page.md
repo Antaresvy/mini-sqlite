@@ -63,7 +63,7 @@ SQLite 的解法兼顾了“高扇出”与“前缀局部性”：
    *直觉解释*：表叶页允许一条大记录尽量独享整页而不必溢出。规范直接规定 `U - 35`，为页头、指针、长度和行号等元数据留出余量；这里不能用单独一条 Cell 的实际开销反推或改写这个固定阈值。
 4. **Index B-Tree Leaf (`0x0A`) 与 Interior (`0x02`) 最大本地载荷阈值 $X_{\text{index}}$**：
    $$X_{\text{index}} = \left\lfloor \frac{(U - 12) \times 64}{255} \right\rfloor - 23 = \left\lfloor \frac{4084 \times 64}{255} \right\rfloor - 23 = \left\lfloor \frac{261376}{255} \right\rfloor - 23 = 1025 - 23 = 1002\text{ 字节}$$
-   *直觉解释*：$\frac{64}{255} \approx \frac{1}{4}$！SQLite 强制保证**每个索引页（尤其是索引内部页）至少能容纳 4 条 Cell**，从而确保索引 B-Tree 的最小扇出度，避免索引树严重失衡。
+   *直觉解释*：$\frac{64}{255} \approx \frac{1}{4}$！该公式使普通索引页具备容纳多个最大本地载荷 Cell（约 4 条）的容量，避免一条长键独占内部页；它不表示每个索引页实际始终含有至少 4 条记录。平衡算法另行维护结构。
 
 > **💡 SQLite 内核揭秘：为什么 `TableInterior` (`0x05`) 的最大本地载荷是 0？**
 > 因为 Table B+Tree 是严格的 B+Tree：数据只存储在叶页 `0x0D` 中，内部页 `0x05` 的 Cell 只包含 `[left_child: 4B][key: varint_i64]`，根本没有 Payload，也就不可能产生溢出页！而 Index B-Tree 是经典的 B-Tree，内部页 `0x02` 自身也承载完整的索引记录，因此 `IndexInterior` 与 `IndexLeaf` 共享完全相同的 `X = 1002` 与 `M = 489` 溢出规则！
@@ -124,7 +124,7 @@ $$\text{local\_len} = \begin{cases} P, & \text{if } P \le X \text{（无溢出�
 
 ## 6.3 编译期常量与 `compute_local_payload_len()` 实现
 
-在 `src/storage/overflow.rs` 中，我们把上述公式全部实现为 Rust 的 `const` 常量与 `const fn`，让编译器在编译期就能折叠运算并零开销内联：
+在 `src/storage/overflow.rs` 中，我们把上述公式全部实现为 Rust 的 `const` 常量与 `const fn`，使常量实参的计算可以在编译期求值，并便于编译器内联；运行期传入的载荷长度仍需实际计算：
 
 ```rust
 // src/storage/overflow.rs
@@ -586,7 +586,7 @@ idx_body|overflow|4|715
 本章我们攻克了 SQLite 磁盘格式中最精密的一段数学：
 - 推导并验证了 4096 字节页下的全部 Overflow 常量：`OVERFLOW_CHUNK_CAPACITY = 4092`、`MIN_LOCAL_PAYLOAD = 489`、`X_table = 4061`、`X_index = 1002`。
 - 通过 `1204B` 索引记录（`489B 本地 + 715B 溢出`）与 `4600B` 表记录（`508B 本地 + 4092B 整页溢出`）的逐字节推演，理解了 `surplus` 公式如何消除溢出页尾部浪费。
-- 实现了具备五道安全防线的 `read_payload()`，能够抵御 OOM 预分配炸弹、自引用/多跳成环、非法指向 Page 1、提前截断以及链尾多余页等所有损坏场景。
+- 实现了具备五道安全防线的 `read_payload()`，能拒绝超出物理容量上界的预分配请求、自引用/多跳成环、非法指向 Page 1、提前截断以及链尾多余页等已覆盖的损坏场景。物理容量检查不等于内存预算；超大合法载荷仍需额外资源限制。
 
 **本章对应教学标签：`ch6`**。
 
@@ -646,6 +646,13 @@ fn read_only_overflow_reader() {
         compute_local_payload_len(1204, BtreePageType::IndexLeaf),
         (489, true)
     );
+}
+
+#[test]
+fn inline_payload_rejects_wrong_declared_length() {
+    let p = Pager::open(Arc::new(MemoryStorage::new())).unwrap();
+    assert_eq!(read_payload(&p, 3, b"abc", None).unwrap().as_ref(), b"abc");
+    assert!(read_payload(&p, 4, b"abc", None).is_err());
 }
 ```
 

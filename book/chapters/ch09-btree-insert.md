@@ -19,7 +19,7 @@
 
 ### 阶段 1：按条数对半劈（`N / 2`）——立刻翻车
 
-假设一个 4096 字节的 `TableLeaf`（可用空间 `4088` 字节）里已有 10 条 10 字节的短记录（共 120 字节），外加 2 条 1800 字节的大记录（共 3604 字节），总计 `3724` 字节。现在在末尾插入第 3 条 1800 字节的大记录（总字节 `5526 > 4088`）。
+假设普通 4096 字节的 `TableLeaf`（扣除 8 字节页头后可用 `4088` 字节）里已有 10 个完整编码长度为 10B 的短 Cell（每项加 2B 指针，共 120B），外加 2 个完整长度为 1800B 的大 Cell（含指针共 3604B），总计 `3724` 字节。现在在末尾插入第 3 个 1800B Cell，总占用 `5526 > 4088`。这里的 10/1800 均指已编码 Cell 长度（不含槽指针），并非 SQL 文本或 Record 的长度。
 
 如果按条数 `13 / 2 = 6` 对半劈：
 - 左页分到 6 条 10B 短记录：总计 **72 字节**（浪费 98% 空间！）；
@@ -29,11 +29,11 @@
 
 聪明的你马上想到修正方案：不按条数劈，而是计算每条 Cell 的字节开销 `cost[i] = 2 + cell_slot_footprint(cell.len())`，在所有分割点 `split_at in 1..len` 中，寻找一个让**左半字节和 $\le 4088$ 且右半字节和 $\le 4088$**、并且左右字节差最小的分割点！
 
-这已经解决了 99.9% 的情况——**直到遇到下面这组 100% 合法的 SQLite 记录**：
+这解决了许多常见情况——**直到遇到下面这组按完整编码 Cell 长度计算的容量反例**：
 
 1. 一个 `TableLeaf` 里当前装着两条记录：`rowid = 1`（**1800 字节**）和 `rowid = 3`（**1800 字节**），合计 `3604 <= 4088` 字节，完全合法地共存于同一页！
-2. 现在用户执行 `INSERT INTO t VALUES (2, '<3000 字节文本>')`！
-   - 注意 `3000 <= 4061`（`TableLeaf` 最大本地载荷），因此 `rowid = 2` **不会触发溢出页**，整整 3000 字节全部留在本地！
+2. 现在在中间插入一个完整编码长度为 3000B 的 Cell，rowid = 2。可以选择足够短的 Record 本地载荷使整个 Cell 恰为该长度。
+   - 此处 3000B 是 Cell 的假定长度，不是文本字节数；真正判断是否溢出要使用 Record payload 长度与阈值 4061B。后文会用实机 1800B/3000B 文本构造实际大小并核对。
 3. 排序后的三条记录变成：**`[1800B, 3000B, 1800B]`**！
 
 现在请你尝试把这 3 条记录按顺序切成 **2 份**（2-Way Split），一共有两种切法：
@@ -52,7 +52,7 @@
 - 叶页 3：`[rowid=3 (1800B)]`
 - 向上返回：`pages = [P_left, P_mid, P_right]`，`separators = [RowId(1), RowId(2)]`！
 
-为了优雅表达任意 `K >= 2` 路分裂，我们在 `src/storage/btree/balance.rs` 中将分裂结果建模为变长向量结构体 `TableSplitResult`，而不是写死的二元组 `(PageId, RowId, PageId)`：
+对于普通叶页溢满，通常需要 `K >= 2` 路分裂；为统一表达下沉结果，我们在 `src/storage/btree/balance.rs` 中将分裂结果建模为变长向量结构体 `TableSplitResult`，而不是写死的二元组 `(PageId, RowId, PageId)`：
 
 ```rust
 // src/storage/btree/balance.rs
@@ -76,7 +76,7 @@ enum InsertOutcome {
 ```
 
 > **💡 SQLite 内核揭秘：官方 SQLite C 源码是如何解决 `[1800B, 3000B, 1800B]` 的？**
-> SQLite 的 `balance_nonroot()` 函数正是采用了同样思路的“多页重分配器”：它把目标页连同最多 2 个相邻兄弟页的所有 Cell 汇总到一个临时池里，按每页最大容量动态切分成 `k` 个新页（`k` 可能大于原来页数 + 1，即支持 1 拆 3、2 拆 4 等），然后一次性用新生成的 `k - 1` 个分隔键替换父节点中对应的旧槽位！我们的 `TableSplitResult` 用不到 60 行 Rust 代码，精准抓住了这一核心不变量。
+> SQLite 的 `balance_nonroot()` 函数采用相关的多页重分配思路的“多页重分配器”：它把目标页连同最多 2 个相邻兄弟页的所有 Cell 汇总到一个临时池里，按每页最大容量动态切分成 `k` 个新页（`k` 可能大于原来页数 + 1，即支持 1 拆 3、2 拆 4 等），然后一次性用新生成的 `k - 1` 个分隔键替换父节点中对应的旧槽位！我们的 `TableSplitResult` 用不到 60 行 Rust 代码，精准抓住了这一核心不变量。
 
 ---
 
@@ -190,7 +190,7 @@ pub fn encode_table_interior_cell(left_child: PageId, key: RowId) -> Bytes {
 
 在普通内存 B-Tree 中，根节点满了怎么办？通常做法是：把旧根保留为左子节点，新分配一个右子节点，再**新分配一个页面作为新的根节点**，并把树的 `root_page` 指针更新成这个新页号。
 
-**但在 SQLite 中，绝对不允许改变一张表的 `root_page` 页号！** 原因有二：
+**在当前 B-Tree 插入/删除算法中，保持一张表的 `root_page` 不随分裂、收缩而改变。** 这不是 SQLite 对所有操作的永久页号保证；VACUUM 等重建、auto_vacuum 等特性可以迁移页并修订元数据。mini 当前不支持 auto_vacuum。 原因有二：
 1. **`Page 1`（`sqlite_schema`）的根页号永远是 `1`**——SQLite 规范硬编码了 `sqlite_schema` 位于 Page 1，它根本不可能搬去 Page 5！
 2. **任何用户表的 `root_page` 都记录在 `sqlite_schema` 的 `rootpage` 列里**：如果每次用户表长高一层都要去改写 `sqlite_schema`，不仅会把一次普通的 `INSERT` 变成跨表元数据修改，而且当 `sqlite_schema` 自身也满页时还会引发无限递归！
 
@@ -199,9 +199,13 @@ pub fn encode_table_interior_cell(left_child: PageId, key: RowId) -> Bytes {
 当根节点（`depth == 0`）溢出需要分裂成 `K` 个兄弟页时：
 - **绝不复用 `root_page` 作为最左子节点**！而是为全部 `K` 个子节点都调用 `allocate_page(tx)?` 分配新页，把数据全部“下沉”到新页里；
 - 然后**原地把 `root_page` 自己改写成 `TableInterior`（`0x05`）父节点**，填入指向这 `K` 个新子页的路由 Cell 和 `right_most_child`！
-- 如此一来，表的 `root_page` 终生不变，`sqlite_schema` 纹丝不动，且当 `root_page == PageId::ROOT`（Page 1）时，原本紧巴巴的 100 字节文件头依然稳稳留在 `Page 1` 的 `0..100` 字节里，下沉出去的新子页则享受完整的 4088 字节标准容量！
+- 如此一来，表的 `root_page` 在分裂时不变，`sqlite_schema` 纹丝不动，且当 `root_page == PageId::ROOT`（Page 1）时，原本紧巴巴的 100 字节文件头依然稳稳留在 `Page 1` 的 `0..100` 字节里，下沉出去的新子页则享受完整的 4088 字节标准容量！
 
-为了确保每次写入 `Page 1` 时前 100 字节文件头绝不会被清零或写旧，我们在 `src/storage/btree/balance.rs` 中封装了统一的写入守卫 `write_compacted_with_page1_guard()`：
+**Page 1 的单子页例外（虚根）**：源码中的旧注释写成 `K >= 2`，但 `partition_table_leaf_cells` 还支持一个合法边界：Page 1 叶页只有 3988B 的 Cell 和槽位空间，普通叶页有 4088B。若仅一条超大目录 Cell 在普通页能装下、在 Page 1 不能装下，分组结果是 `pages.len() == 1`，`separators.len() == 0`。重写根为零 Cell 的 `TableInterior`，仅设置 `right_most_child`，这叫 virtual root；有效契约是 `pages.len() >= 1`，且 `separators.len() == pages.len() - 1`。不能把普通叶页分裂的 K≥2 一概套到 Page 1。
+
+使用最终版 CLI 创建 `CREATE TABLE big(v TEXT<4000 个空格>);`（用程序生成空格），随后官方 SQLite 的 `PRAGMA integrity_check` 返回 ok，`dbstat` 可见 Page 1 为 internal、ncell=0，普通子叶 ncell=1、payload=4043。第 10 章会处理该虚根在删除后的收缩。
+
+为了确保每次写入 `Page 1` 时保留当前的 100 字节文件头，我们在 `src/storage/btree/balance.rs` 中封装了统一的写入守卫 `write_compacted_with_page1_guard()`：
 
 ```rust
 // src/storage/btree/balance.rs
@@ -541,8 +545,8 @@ fn partition_table_leaf_cells(cells: &[(RowId, Bytes)]) -> Result<Vec<Vec<(RowId
 ```
 
 看看这个函数两阶段配合得多么天衣无缝：
-- **第一阶段（最优 2-Way 字节均衡）**：线性扫描一遍前缀和，寻找所有使 `prefix <= 4088 && suffix <= 4088` 的分割点，选出 `prefix.abs_diff(suffix)` 最小的一个。这样在绝大多数常规场景下，左右两个新页的填充率都接近 50%，页面利用率最高！
-- **第二阶段（3-Way / K-Way 贪心兜底）**：只有当不存在任何合法 2-Way 分割点时（如 `[1800B, 3000B, 1800B]`），才自动降级到贪心装箱，每装满 4088 字节切出一页。因为每条合法 `TableLeaf` Cell 的本地长度上限为 `4061` 字节（加上 Varint 头部和 2B 指针最大约 `4081 <= 4088` 字节），所以 `cost <= max_cap` 在数学上必然成立，**保证算法 100% 终止且每组必定装得进标准叶页**！
+- **第一阶段（最优 2-Way 字节均衡）**：线性扫描一遍前缀和，寻找所有使 `prefix <= 4088 && suffix <= 4088` 的分割点，选出 `prefix.abs_diff(suffix)` 最小的一个。目标是让左右两组成本尽量接近各占总成本的一半，并非承诺每页填充率都接近 50%；当总成本接近两页容量时，两页填充率都可接近 100%。
+- **第二阶段（3-Way / K-Way 贪心兜底）**：只有当不存在任何合法 2-Way 分割点时（如 `[1800B, 3000B, 1800B]`），才自动降级到贪心装箱，每装满 4088 字节切出一页。本地 Payload 上限及溢出指针、头部和槽位共同决定 Cell 成本，代码逐条检查 `cost <= max_cap`；对于每条合法且能装入普通页的 Cell，有限的有序贪心扫描会得到非空、满足容量的各组。Page 1 只有单个超大 Cell 时还可能只生成一组，详见 9.4 节。
 
 ### 2. 内部页分裂：`partition_table_interior()`（上提 Pivot 键！）
 
@@ -586,26 +590,21 @@ fn partition_table_interior(children: &[PageId], keys: &[RowId]) -> Result<Inter
 
 ## 9.7 端到端追踪：亲手走一遍 `[1800B, 3000B, 1800B]` 根叶页 3-Way 下沉分裂
 
-假设一张新表的根页是 `Page(2)`（`TableLeaf`，`depth = 0`），里面已经插入了：
-- `rowid = 1`：Cell 大小 `1804B`（含 4B 头，槽位占 `1804B`，指针 `2B`，总成本 `1806B`）
-- `rowid = 3`：Cell 大小 `1804B`（总成本 `1806B`）
-- 当前占用：`8 + 1806 + 1806 = 3620 <= 4096` 字节。
+以下推演明确把 1800/3000B 定义为已经编码完成的 Record **Payload** 长度，不是原始 BLOB 字段长度，也不是 Cell 长度。rowid 1、2、3 的 Varint 都只有 1B，1800、3000 的长度 Varint 均为 2B；没有 Overflow 指针，因此 Cell 头均为 3B。
+
+- `rowid = 1`：Cell 长 1803B（含头 3B），含槽位成本 1805B。
+- `rowid = 3`：Cell 长 1803B（含槽位 1805B）。
+- 当前占用：`8 + 1805 + 1805 = 3618 <= 4096` 字节。
 
 现在调用 `table_btree_insert(tx, Page(2), RowId(2), &payload_3000b, false)`：
 
 1. **插入并检查容量**：
-   - `entries` 二分定位到 `pos = 1`，插入 `rowid = 2`（Cell 大小 `3005B`，总成本 `3007B`）。
-   - `required_page_bytes = 8 + 1806 + 3007 + 1806 = 6627 > 4096`，触发分裂！
+   - `entries` 二分定位到 `pos = 1`，插入 `rowid = 2`（Cell 长 3003B，含槽位成本 3005B）。
+   - `required_page_bytes = 8 + 1805 + 3005 + 1805 = 6623 > 4096`，触发分裂。
 2. **执行 `partition_table_leaf_cells()`**：
-   - `costs = [1806, 3007, 1806]`，`total_cost = 6619`，`max_cap = 4088`。
-   - 尝试 2-Way：
-     - `split_at = 1`：`prefix = 1806 <= 4088`，但 `suffix = 4813 > 4088` ❌
-     - `split_at = 2`：`prefix = 4813 > 4088` ❌
-   - `best_split` 为 `None`，自动切入 **3-Way 贪心兜底**：
-     - 组 0：`[rowid=1]`（`1806 <= 4088`）
-     - 遇到 `rowid=2`：`1806 + 3007 = 4813 > 4088` → 封箱组 0，开组 1：`[rowid=2]`（`3007 <= 4088`）
-     - 遇到 `rowid=3`：`3007 + 1806 = 4813 > 4088` → 封箱组 1，开组 2：`[rowid=3]`（`1806 <= 4088`）
-   - 返回 3 组！
+   - `costs = [1805, 3005, 1805]`，`total_cost = 6615`，`max_cap = 4088`。
+   - 2-Way 切点 1：右组 `4810 > 4088`；切点 2：左组 `4810 > 4088`，均不合法。
+   - `best_split` 为 `None`，贪心扫描依次得到三个组，每组一条记录（1805B / 3005B / 1805B）。
 3. **根叶页下沉（`is_root = true`）**：
    - 为 3 组分别调用 `allocate_page(tx)`，分得 `Page(3)`、`Page(4)`、`Page(5)`；
    - 写入 3 个新的 `TableLeaf` 页；
@@ -621,6 +620,8 @@ fn partition_table_interior(children: &[PageId], keys: &[RowId]) -> Result<Inter
 - 任何后续 `seek_table_rowid()` 查找 `1` → `1 <= 1` 进 `Page(3)`；查找 `2` → `2 <= 2` 进 `Page(4)`；查找 `3` → `3 > 2` 进 `right_most_child = Page(5)`——100% 精准命中！
 
 ---
+
+如果使用章末的 `encode_record(&[Value::Blob(...)])`，其 BLOB 字段长 1800/3000B，还需加 3B Record 头后才能得到 Payload，Cell 成本依次为 1808/3008/1808B，仍产生三路分裂。进一步使用 SQL 表 `t(id INTEGER PRIMARY KEY, v BLOB)` 时，NULL 主键别名的 Serial Type 又占一字节；本机 mini 文件实测三个叶页的 payload 为 1804、3004、1804，官方 `integrity_check` 为 ok。
 
 ## 9.8 动手与官方 `sqlite3` 双向互测
 
@@ -654,7 +655,7 @@ ok
 2. **如果 `replace_existing == true` 覆盖了旧行，为什么必须在 `encode_table_leaf_cell()` 之前先 `free_overflow_chain()`？**
    这样做有一个隐蔽的好处：**新行如果同样需要溢出页，可以直接通过 `allocate_page(tx)` 复用刚刚释放回 Freelist 的旧溢出页**，避免数据库文件体积在原地更新大 BLOB 时无谓膨胀！
 3. **插入失败（如 `UNIQUE constraint failed`）时的原子性**：
-   注意在 `insert_recursive()` 中，当检测到重复 `rowid` 且 `replace_existing == false` 时，我们在**分配任何新页或写入任何脏页之前**就直接返回 `Err(Error::Constraint(...))`；而即使后续阶段出现意外 I/O 错误，因为所有页面修改都隔离在 `tx: &mut impl PageWriter` 事务缓冲里，外层回滚（Rollback）会整体丢弃脏页，绝不会在磁盘上留下半分裂的损坏树！
+   注意在 `insert_recursive()` 中，当检测到重复 `rowid` 且 `replace_existing == false` 时，我们在**分配任何新页或写入任何脏页之前**就直接返回 `Err(Error::Constraint(...))`；而即使后续阶段出现意外 I/O 错误，因为修改先进入事务缓冲，语句失败应由上层丢弃该语句的脏页。真正的磁盘提交原子性仍依赖第 20–22 章的事务、日志和恢复机制；本章不独立提供断电安全。
 
 ---
 
@@ -663,7 +664,7 @@ ok
 本章我们攻克了存储引擎写路径上最核心的高地——**变长 B+Tree 插入与多路分裂**：
 - 通过反例推演，揭示了固定条数与 2-Way 分裂在 `[1800B, 3000B, 1800B]` 变长场景下的数学死局，并用 `TableSplitResult` 实现了“最优 2-Way 字节均衡 + 3-Way / K-Way 贪心兜底”的自适应分裂算法。
 - 实现了溢出页写路径 `store_overflow_payload()`，并通过原样搬运 `raw_cell` 彻底避免了分裂时的溢出链重分配与泄漏。
-- 实现了不改变 `root_page` 的**根页下沉（Root Sink）**机制与 `write_compacted_with_page1_guard()`，同时完美保护了 Page 1 的 100 字节文件头。
+- 实现了不改变 `root_page` 的**根页下沉（Root Sink）**机制与 `write_compacted_with_page1_guard()`，并保留 Page 1 的 100 字节文件头。Page 1 原地容量不足而单个普通子页足以容纳唯一超大 Cell 时，下沉得到合法虚根。
 
 至此，我们已经能让 B+Tree 不断“生长”了；下一章（第 10 章），我们将实现它的镜像操作——**B+Tree 删除、欠满页合并、根页坍缩以及 Freelist 空闲页链表回收**！
 
@@ -724,6 +725,25 @@ fn n_way_split() {
             .map(|r| r.0.0)
             .collect::<Vec<_>>(),
         vec![1, 2, 3]
+    );
+}
+
+#[test]
+fn root_page_one_keeps_an_ordinary_child_for_a_large_record() {
+    use mini_sqlite::{
+        storage::{BtreePageType, PageReader, SlottedPageRef},
+        types::PageId,
+    };
+    let mut p = Pager::open(Arc::new(MemoryStorage::new())).unwrap();
+    let mut tx = InMemoryWriteTx::begin(&mut p);
+    let rec = encode_record(&[Value::Text("x".repeat(4000))]).unwrap();
+    table_btree_insert(&mut tx, PageId::ROOT, RowId(1), &rec, false).unwrap();
+    let page = tx.read_page(PageId::ROOT).unwrap();
+    let view = SlottedPageRef::parse(PageId::ROOT, &page).unwrap();
+    assert_eq!(view.page_type(), BtreePageType::TableInterior);
+    assert!(
+        scan_table_all(&tx, PageId::ROOT).unwrap()[0].1[0]
+            .bit_identical(&Value::Text("x".repeat(4000)))
     );
 }
 ```

@@ -127,38 +127,38 @@ cargo run --offline --locked -q -- "$db" ".hex 2 4096" | tail -n 1
 | **Cell 指针数组起始偏移** | 叶子页 `108`（`0x6c`），内部页 `112`（`0x70`） | 叶子页 `8`（`0x08`），内部页 `12`（`0x0c`） |
 | **Cell 内容区生长方向** | 从页内偏移 `4096` 向低地址生长 | 从页内偏移 `4096` 向低地址生长 |
 
-短短两屏十六进制输出，已经把 SQLite 整个单文件存储引擎的骨架展露无遗：**一切数据都按 4096 字节对齐切分成页，Page 1 独享前 100 字节文件头，页内元数据向后生长、记录内容从页尾向前生长**。
+短短两屏十六进制输出，已经把 SQLite 整个单文件存储引擎的骨架展露无遗：**本实验及本书实现的数据库按 4096 字节对齐切分成页，Page 1 独享前 100 字节文件头，页内元数据向后生长、记录内容从页尾向前生长**。
 
 ## 为什么是 4096 字节：定长页的底层哲学
 
-在动手写代码之前，我们必须用三层视角彻底搞明白一个根本问题：为什么 SQLite（以及 PostgreSQL、InnoDB、LMDB、RocksDB 的 SSTable Block）不约而同地选择了**定长页（Fixed-Size Page）**，且现代 SQLite 默认把页大小固定在 **4096 字节**？
+在动手写代码之前，我们必须用三层视角彻底搞明白一个根本问题：为什么 SQLite 采用**定长页（Fixed-Size Page）**，且默认页大小通常为 **4096 字节**？同一 SQLite 文件内页大小固定，官方允许 512–65536 字节的二次幂；本书只支持 4096 字节。其他存储引擎同样有块式组织，但不等同于 SQLite 的可直接计算偏移的物理页（例如 RocksDB 的 SST 数据块是近似大小目标，压缩后的实际长度可变）。
 
 ### 第一层：硬件与操作系统的物理现实
 
 磁盘和操作系统内核从来不是按“1 个字节”来搬运数据的：
 
-1. **操作系统虚拟内存页（OS Page）**：在绝大多数 x86_64 Linux、Windows 以及主流服务器上，操作系统的页缓存（Page Cache）与 MMU 页表粒度正是 **4096 字节（4 KiB）**。当数据库按 4096 字节对齐执行 `pread` / `pwrite` 时，一次数据库页读写精确命中单个操作系统页，不会跨越两个 OS 页造成多余的缺页中断或跨页锁竞争。
-2. **现代 NVMe SSD 与高级格式磁盘（4Kn）**：现代固态硬盘的最小物理编程页（NAND Page）通常是 4 KiB、8 KiB 或 16 KiB，传统机械硬盘也早已从 512 字节演进为 4096 字节物理扇区。如果数据库页大小小于 4 KiB（例如早期 SQLite 的 1024 字节默认页），每写一个数据库页，底层 SSD 都必须执行昂贵的 **Read-Modify-Write（读出 4 KiB → 改 1 KiB → 写回 4 KiB）**，引发严重的写放大（Write Amplification）。
+1. **操作系统虚拟内存页（OS Page）**：在绝大多数 x86_64 Linux、Windows 以及主流服务器上，操作系统的页缓存（Page Cache）与 MMU 页表粒度正是 **4096 字节（4 KiB）**。在操作系统页同为 4096 字节的条件下，对齐的数据库读写不会跨过两个缓存页边界。这有助于减少额外跨页处理；实际缺页、缓存命中、设备请求次数和锁行为仍取决于系统及访问状态。
+2. **现代 NVMe SSD 与高级格式磁盘（4Kn）**：现代固态硬盘的最小物理编程页（NAND Page）通常是 4 KiB、8 KiB 或 16 KiB，传统机械硬盘也早已从 512 字节演进为 4096 字节物理扇区。如果数据库页大小小于 4 KiB（例如早期 SQLite 的 1024 字节默认页），小于设备写入粒度的更新可能触发 **Read-Modify-Write（读–改–写）** 并增加写放大；具体是否发生取决于文件系统、控制器缓存、FTL 与写入合并机制。
 
 ### 第二层：B+Tree 扇出与树高平衡
 
-数据库的查询延迟几乎完全由**随机 I/O 次数**（也就是 B+Tree 的树高）决定。页大小直接决定了 B+Tree 内部节点能容纳多少个子节点指针（即扇出 Fanout）：
+冷缓存点查询的随机页访问次数与 B-Tree 的树高相关；实际查询延迟还取决于缓存、访问路径、比较和计算代价。页大小直接决定了 B+Tree 内部节点能容纳多少个子节点指针（即扇出 Fanout）：
 
 - 在 SQLite 的 Table B-Tree 内部页（`0x05`）中，每个 Cell 仅包含 4 字节左子页号 + 1–9 字节 `rowid` Varint（通常约 6–10 字节），加上 2 字节 Cell 指针，平均每条索引项仅占约 **12 字节**。
 - 一页 4096 字节扣除 12 字节页头后可用 4084 字节，单页扇出可达 **340+**。
 - 一棵高度仅为 **3 层**的 4096 字节 B+Tree，内部节点扇出为 `340 × 340 ≈ 115,600` 个叶子页；若每个叶子页存 50 行记录，**仅仅 3 次页读取就能定位近 600 万行数据**，4 层更是可以覆盖超过 10 亿行！
 
-如果页太小（比如 512 字节），扇出骤降到 ~40，树高立刻翻倍；如果页太大（比如 65536 字节），虽然扇出更高，但修改区区 20 字节的一行记录时，Rollback Journal 或 WAL 也必须整页拷贝 64 KiB，造成巨大的日志写放大与缓存内存浪费。**4096 字节恰好落在随机读树高、日志写放大与 OS 页对齐三者交汇的黄金甜点区**。
+如果页太小（比如 512 字节），在相同每 Cell 约 12 字节的估算下扇出降到约 40；给定数据量及叶页容量，树高可能增加，不能直接推导为翻倍；如果页太大（比如 65536 字节），虽然扇出更高，但修改区区 20 字节的一行记录时，Rollback Journal 或 WAL 也必须整页拷贝 64 KiB，造成巨大的日志写放大与缓存内存浪费。**4096 字节恰好落在随机读树高、日志写放大与 OS 页对齐三者交汇的黄金甜点区**。
 
 ### 第三层：缓存管理与空间复用的系统不变量
 
 把整个 `.db` 文件切分成编号为 `1, 2, 3, ...` 的等长 4096 字节块后，存储引擎立刻获得两个极度优雅的系统不变量：
 
 - **O(1) 物理寻址**：任意页 `PageId(p)` 在主 `.db` 文件中的字节偏移永远是 `(p - 1) * 4096`，无需任何外部“页号→文件偏移”映射表。
-- **零外部碎片的页级回收**：当一张表被 `DROP TABLE` 或大量行被 `DELETE` 时，被腾空的 4096 字节页可以直接挂入 Freelist 空闲链表；下次任何其他表需要新页时直接摘下来复用，绝不会像变长堆文件那样产生无法填补的外部碎片空洞。
+- **按页回收与复用**：当一张表被 `DROP TABLE` 或大量行被 `DELETE` 时，被腾空的 4096 字节页可以直接挂入 Freelist 空闲链表；下次任何其他表需要新页时直接摘下来复用，这使完整空闲页可以被同样大小的新页复用，但不保证页内、文件布局或物理设备没有碎片。
 
 > **💡 SQLite 内核揭秘：从 1024 字节到 4096 字节的历史跨越**
-> 从 2004 年 SQLite 3.0.0 到 2016 年的整整 12 年里，SQLite 的默认页大小其实是 **1024 字节**（为了照顾早期 32 位嵌入式设备的极小内存）。直到 **SQLite 3.12.0（2016 年 3 月）**，开发团队才正式将默认页大小提升至 **4096 字节**，官方基准测试显示这一改动让典型工作负载的 I/O 性能提升了 30%–50%。另外，在 100 字节文件头中，页大小字段只占 2 字节（`u16`），最大只能存 `65535`，于是 SQLite 规定了一个著名特例：**当这两字节的值为 `1` 时，实际含义代表 `65536` 字节**！我们在第 2 章的 `DatabaseHeader::parse` 中会精确处理这一特例。
+> 从 2004 年 SQLite 3.0.0 到 2016 年的整整 12 年里，SQLite 的默认页大小其实是 **1024 字节**（为了照顾早期 32 位嵌入式设备的极小内存）。直到 **SQLite 3.12.0（2016 年 3 月）**，开发团队才正式将默认页大小提升至 **4096 字节**。SQLite 官方说明这一默认值更适合现代硬件，实际收益随工作负载而变（见 [3.12.0 默认页大小变更](https://sqlite.org/pgszchng2016.html)）。另外，在 100 字节文件头中，页大小字段只占 2 字节（`u16`），最大只能存 `65535`，于是 SQLite 规定了一个著名特例：**当这两字节的值为 `1` 时，实际含义代表 `65536` 字节**！我们在第 2 章的 `DatabaseHeader::parse` 中会精确处理这一特例。
 
 ## 最简可行方案：先造一个 `.hex` 工具的初版思路
 
@@ -346,7 +346,6 @@ use std::fs::File;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-use crate::catalog::Catalog;
 use crate::database::Database;
 use crate::format::header::{DatabaseHeader, HEADER_SIZE, SUPPORTED_PAGE_SIZE, format_hex_dump};
 use crate::transaction::CheckpointMode;
@@ -392,8 +391,7 @@ pub fn execute_repl_command(
             return Ok(());
         }
         ".tables" => {
-            let snap = db.begin_read_snapshot()?;
-            let cat = Catalog::load(&snap)?;
+            let cat = db.session_catalog()?;
             let names: Vec<&str> = cat.tables.iter().map(|t| t.name.as_str()).collect();
             if !names.is_empty() {
                 println!("{}", names.join("  "));
@@ -401,8 +399,7 @@ pub fn execute_repl_command(
             return Ok(());
         }
         ".schema" => {
-            let snap = db.begin_read_snapshot()?;
-            let cat = Catalog::load(&snap)?;
+            let cat = db.session_catalog()?;
             for entry in &cat.raw_entries {
                 if let Some(sql) = &entry.sql {
                     println!("{sql};");
@@ -467,6 +464,8 @@ pub fn execute_repl_command(
 }
 ```
 
+这里的 `.tables` 和 `.schema` 调用当前会话的 `session_catalog()`，因此可以读取本次事务尚未提交的 DDL，并遵守已有读快照。依次执行 `BEGIN;`、`CREATE TABLE pending(x);`、`.tables`、`.schema`、`ROLLBACK;`、`.tables`，应先能看到 pending，回滚后不再看到它。不要把元命令的目录查询改成独立连接读取。
+
 细看 `.hex` 分支的这几行代码，它把我们前面总结的所有防御性细节全部落地了：
 
 1. **合法性在边界拦截**：`PageId::try_from_u32(raw_page, ".hex command")?` 如果用户输入 `.hex 0`，立刻返回 `Error::Corrupt("unexpected zero PageId while reading .hex command")`，绝不会发生 `0 - 1` 的整数下溢。
@@ -484,7 +483,7 @@ pub fn execute_repl_command(
 | 设计点 | 本章选择 | 未选方案与权衡理由 |
 | :--- | :--- | :--- |
 | **行编辑体验** | 标准库 `io::stdin().lock().lines()` | 未引入 `rustyline` / `reedline`（虽然支持方向键历史记录，但会引入大量终端控制依赖，偏离“8 依赖极简内核”原则） |
-| **输出格式** | 与 `sqlite3 -list -nullvalue NULL` 一致的竖线 `\|` 分隔格式 | 方便在自动化集成测试里直接把 `mini-sqlite` 和官方 `sqlite3` 的 stdout 做逐字节 `assert_eq!` 字符串比对 |
+| **输出格式** | 与 `sqlite3 -list -nullvalue NULL` 一致的竖线 `\|` 分隔格式 | 对照时需要统一表头、NULL、BLOB 及文本转义约定；mini 默认打印列名，而官方 sqlite3 默认不输出表头。批量 API 仅返回最后一个结果表，不等同于官方 CLI 的全部输出 |
 | **`.hex` 读取通道** | 直接 `File::open(path)` 读取主 `.db` 磁盘字节 | 让 `.hex` 成为客观的“磁盘照妖镜”——你能清楚看到未 Checkpoint 前主 `.db` 尚未变化、执行 `.checkpoint` 后主 `.db` 字节立刻更新的真实物理过程 |
 | **单行语句输入** | REPL 按行提交 | 保持 `repl.rs` 精炼在 120 行左右；多行脚本可通过 `mini-sqlite db.db "SQL1; SQL2;"` 或管道传入 |
 
@@ -643,6 +642,13 @@ fn read_second_page_and_reject_zero() {
     assert_eq!(p, vec![0xab, 0, 0]);
     assert!(dump(&p).contains("ab 00 00"));
     assert!(read_page_prefix(&mut b, 0, 1).is_err());
+}
+
+#[test]
+fn partial_page_prefix_stops_at_eof_and_rejects_oversize() {
+    let mut b = std::io::Cursor::new(vec![1; 4099]);
+    assert_eq!(read_page_prefix(&mut b, 2, 8).unwrap(), vec![1; 3]);
+    assert!(read_page_prefix(&mut b, 2, 4097).is_err());
 }
 ```
 

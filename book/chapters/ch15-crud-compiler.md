@@ -637,6 +637,45 @@ DmlOpcode::ResolveInsertRowid => {
 
 一个常见问题是：既然槽位是 NULL，SELECT 为什么输出整数主键而非 NULL？回想第 13 章的 `BoundColumnRef::is_rowid_alias` 与第 7 章的 `rowid` 解析。表达式读取的是 `ScopeRows` 中的行元组，而不是盲目地从 Record 读取槽位。同理，构造索引键时的 `index_key` 会检查 `table.rowid_alias_col`，把 rowid 还原成 `Value::Integer`。因此同一列的主表存储和逻辑索引表达式有不同职责，但逻辑值一致。
 
+#### V9 复核：普通列转换不等于行号类型检查
+
+第 13 章中的普通 INTEGER/NUMERIC 列已修订 REAL 下界与负零转换。行号是独立的 B-Tree 整数键，真实 SQLite 的 INTEGER PRIMARY KEY 类型检查比普通列严格。V9 修复 `integer_rowid`（`src/vdbe/dml.rs`），施加亲和性之后仍保留对**原始输入存储类**的判断：
+
+```rust
+fn integer_rowid(value: &Value, affinity: crate::catalog::TypeAffinity) -> Result<RowId> {
+    match apply_affinity(value, affinity) {
+        Value::Integer(r) => Ok(RowId(r)),
+        // SQLite requires TEXT rowid inputs to convert to INTEGER through
+        // affinity. A TEXT negative zero or decimal at the -2^63 boundary
+        // instead converts to REAL and must fail the rowid constraint.
+        // An originally REAL operand may still be assigned if it is integral
+        // and in range (including -0.0 and -2^63).
+        Value::Real(f)
+            if matches!(value, Value::Real(_))
+                && f.fract() == 0.0
+                && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f) =>
+        {
+            Ok(RowId(f as i64))
+        }
+        _ => Err(Error::Constraint(
+            "INTEGER PRIMARY KEY requires integer value".into(),
+        )),
+    }
+}
+```
+
+**第十轮审查的错误与修复**：v8 未区分原始值是 REAL 还是由 TEXT 转出的 REAL。SQLite 3.55.0 与 V9 都接受直接 REAL `-0.0` 与 `-9223372036854775808.0`，但拒绝主键中的 TEXT `'-0.0'`、`'-1e-999'`、`'-9223372036854775808.0'` 等；文本 `'0.0'`、`'1.0'`、`'-9223372036854775808'` 则可转成 INTEGER。必须先分清 TEXT 经亲和性是否真的得到 INTEGER，再决定能否写入整数行号。普通列的 REAL 保留规则不因此被放宽或改窄。
+
+用独立空库观察语句级约束失败（不要用于已有数据）：
+
+```sql
+CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT);
+INSERT INTO t VALUES(1,'original');
+INSERT INTO t VALUES(2,'good'),(' -0.0 ','bad');
+```
+
+官方 SQLite 3.55.0 报 datatype mismatch，V9 报 INTEGER PRIMARY KEY requires integer value，第二条 INSERT 均全部回退，随后由官方 SQLite 读取两份文件都只有 `1|original`，且 integrity_check 为 ok。旧版曾错误写入 `0|bad` 与 `2|good`，物理完整性检查仍为 ok，因此只看 integrity_check 不足以发现语义约束错误。完整引擎 `cargo test --offline --locked --test v9_sql` 中的两项持久化回归，分别在 DELETE、WAL 模式下测试含唯一二级索引的多行 INSERT 与多行 UPDATE 失败，并在显式交接后以官方 SQLite 比较剩余行和完整性；另一项检查显式事务在语句 ABORT 后仍能继续提交。14 项相关回归全部通过。
+
 #### V4 复核：rowid 到达 i64::MAX 不能回绕到 1
 
 旧版本把 `max_table_rowid(...).and_then(RowId::next_after).unwrap_or(RowId::FIRST)` 写得很简短，却混淆了两个不同的状态：空表与最大 rowid 已经等于 i64::MAX。当表同时含 1 和 9223372036854775807 时，旧算法会尝试再次写入 1，错误报告重复主键。
@@ -771,6 +810,19 @@ cargo test --offline --locked --test dml_bytecode explain_uses_the_active_sessio
 
 结果是一个测试通过。它在 API 层同时验证了 `Connection` 安全边界与 EXPLAIN 的只读语义。
 
+
+V8 的多语句返回契约也与原子性不同：`Database::execute` 和 `Connection::execute` 都返回最后一个**带列元数据的结果表**，其后不产生结果表的 DML/COMMIT/ROLLBACK 不覆盖该结果。零行的 SELECT 仍是结果表；若所有语句都不返回表则返回空结果。错误仍通过 Result 立即返回，多语句调用也不会因此变成隐式的整批事务。
+
+```sql
+CREATE TABLE t(x);
+INSERT INTO t VALUES(11),(22),(33);
+BEGIN;
+SELECT x FROM t LIMIT 1;
+COMMIT;
+```
+
+两边返回的数据行为 11。这是查询结果传递规则而非整批事务保证。V9 同时令流式正 LIMIT 在最后一个有效结果后直接停机；排序/聚合仍可能先物化输入，详见第 14、19 章。REPL 的 `.tables`、`.schema` 也改为使用会话可见的 Catalog，因而能看到本会话尚未提交的 DDL。见完整引擎 `tests/v8_api.rs`。
+
 ---
 
 ## 15.5 万圣节问题与两阶段 `UPDATE` / `DELETE`
@@ -845,6 +897,25 @@ DmlOpcode::StageMutation => self.staged.push_back(std::mem::take(current)),
 
 
 由于 `NextSource` 消费队列，`StageMutation` 通过 `std::mem::take(current)` 移动整行候选变更到第二个队列，避免把整行再重复 clone 一次。这个 Rust 所有权模式很适合解释器：字段保留所有权，在下一个循环进入时可直接复位为默认值；旧临时状态转由暂存队列负责释放。DELETE 不执行 EvalAssignment，对它来说当前行新值实际上不需要，仍用同一个状态结构便于代码共享。
+
+V7/V8 的上下文布尔名称修复也直接作用于写侧 `bind_scalar`：SET 右值与 WHERE 中，真实声明的 TRUE/FALSE 列必须先于字面量解析。如下独立实验：
+
+```sql
+CREATE TABLE t("true","false",x);
+INSERT INTO t VALUES(0,7,1),(1,8,2),(1,0,3);
+UPDATE t SET x=false WHERE true;
+SELECT * FROM t ORDER BY rowid;
+```
+
+本版与 SQLite 的数据行一致：
+
+```text
+0|7|1
+1|8|8
+1|0|0
+```
+
+同一道绑定规则须覆盖 DELETE 的 WHERE，相关差分见完整引擎 `tests/v7_sql.rs`。这与第二阶段如何变更表和索引无关：即使物理写入原子，错误的列绑定仍会写错数据。
 
 #### V4 复核：磁盘 Record 比 Catalog 的列数少也是合法的
 
@@ -1419,7 +1490,7 @@ ok
 本章打通了当前支持的 SQL 写路径，并攻克了存储格式兼容与更新语义中的多个经典陷阱：
 
 1. **DDL 完整性与安全边界**：`DROP TABLE` 通过后序遍历 `free_index_btree` 与 `free_table_btree` 回收所有内节点、叶子页与溢出链，杜绝孤立页泄漏；`CREATE TABLE` 显式拒绝需要隐式 `sqlite_autoindex_*` 的列约束，守住二进制兼容底线。
-2. **`INSERT` 规范化**：严格执行列类型亲和性、`NOT NULL` 校验以及 `INTEGER PRIMARY KEY` 在 Record 中写 `NULL` 槽位的 SQLite 编码规范。
+2. **`INSERT` 规范化**：执行普通列亲和性、`NOT NULL` 校验及 `INTEGER PRIMARY KEY` 的 Record NULL 槽位编码；主键转换保留原输入存储类：实际 REAL 可使用范围内整值，而 TEXT 必须按亲和性真正转换成 INTEGER；类型失败按语句回滚，见 15.4.3 的历史反例与 v9 回归。
 3. **真实 DML 字节码**：编译器为 INSERT、UPDATE、DELETE 生成可步进的表达式、行收集和 B-Tree 变更指令；EXPLAIN 与执行共用指令流。
 4. **两阶段 + 逐行变更 + `StatementGuard`**：先收集目标行快照彻底消灭万圣节问题，再逐行删旧插新精准匹配 SQLite 的行级即时 `UNIQUE` 冲突语义，并依赖 RAII `StatementGuard` 保证语句级原子回滚。
 
@@ -1511,6 +1582,74 @@ fn project_last_assignment_before_not_null_and_update_short_row() {
         scan_table_all(&tx, table.root_page).unwrap()[0].1,
         vec![Value::Integer(3), Value::Text("hello".into())]
     );
+}
+
+#[test]
+fn mutation_projection_keeps_negative_zero_numeric() {
+    use mini_sqlite::{
+        catalog::Catalog, sql::binder::BoundExpr, storage::FileStorage,
+        vdbe::row_program::project_update,
+    };
+    use std::process::Command;
+    let f = tempfile::NamedTempFile::new().unwrap();
+    assert!(
+        Command::new("sqlite3")
+            .arg(f.path())
+            .arg("CREATE TABLE t(v NUMERIC); INSERT INTO t VALUES(1)")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&p).unwrap();
+    let table = &cat.tables[0];
+    let row = scan_table_all(&p, table.root_page).unwrap().remove(0);
+    let update = project_update(
+        table,
+        row.0,
+        row.1,
+        &[(0, BoundExpr::Literal(Value::Real(-0.0)))],
+    )
+    .unwrap();
+    match update {
+        Mutation::Update { values, .. } => assert!(values[0].bit_identical(&Value::Real(-0.0))),
+        _ => panic!(),
+    };
+}
+
+#[test]
+fn staged_dml_refuses_rowid_changing_update_before_the_full_dml_vm() {
+    use mini_sqlite::{
+        catalog::Catalog, sql::binder::BoundExpr, storage::FileStorage,
+        vdbe::row_program::project_update,
+    };
+    use std::process::Command;
+    let f = tempfile::NamedTempFile::new().unwrap();
+    assert!(
+        Command::new("sqlite3")
+            .arg(f.path())
+            .arg(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT); INSERT INTO t VALUES(1,'original')"
+            )
+            .status()
+            .unwrap()
+            .success()
+    );
+    let p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&p).unwrap();
+    let table = &cat.tables[0];
+    let row = scan_table_all(&p, table.root_page).unwrap().remove(0);
+    // This explicit row-value teaching adapter cannot yet change rowid;
+    // the integrated ch24 DML VM enforces SQLite's stricter TEXT coercion.
+    assert!(matches!(
+        project_update(
+            table,
+            row.0,
+            row.1,
+            &[(0, BoundExpr::Literal(Value::Text("-0.0".into())))]
+        ),
+        Err(mini_sqlite::Error::UnsupportedFeature(_))
+    ));
 }
 ```
 
