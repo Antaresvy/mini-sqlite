@@ -96,7 +96,7 @@ pub struct Vm<'r, R: PageReader> {
 | :--- | :--- | :--- | :--- |
 | `AggBufOpen { buf_id }` | 初始化 `agg_buffers[buf_id]` | 顺序 | 创建 Sort-Based Grouping 聚合缓冲区 |
 | `AggBufPush { buf_id, scope_cursors }` | 捕获当前 `scope_cursors` 行快照追加到 `captured` | 顺序 | 收集所有通过 `WHERE` 过滤的输入行 |
-| `AggBufEval { buf_id, group_by, having, projection, order_by, orders }` | 按 `group_by` 排序分组，流式执行累加器，过滤 `having`，求值 `projection` 与 `order_by`（含聚合排序！） | 顺序 | 空输入时：无 `group_by` 产出 1 行默认聚合，有 `group_by` 产出 0 行 |
+| `AggBufEval { buf_id, group_by, having, projection, order_by, orders }` | 在内存中收集行并按 `group_by` 排序分组，逐组计算，过滤 `having`，求值 `projection` 与 `order_by`（含聚合排序！） | 顺序 | 空输入时：无 `group_by` 产出 1 行默认聚合，有 `group_by` 产出 0 行 |
 | `AggBufNext { buf_id, out_start, count, jump_if_done }` | 取出下一组聚合结果写入 `r[out_start..+count]` | 若已耗尽则 `pc = jump_if_done` | 驱动聚合结果输出循环 |
 | `ResultRow { start_reg, count }` | 切片读取 `r[start_reg..start_reg+count]` | 暂停并返回 `StepResult::Row` | 向上层调用方产出一条完整结果行 |
 
@@ -170,52 +170,113 @@ pub struct DmlVm<'tx> {
 
 ### 案例 1：带类型亲和性转换的二级索引等值查 + 回表
 
-对于 `SELECT v FROM t WHERE v = '0'`（`t.v` 为 `INTEGER` 列且建有索引 `ix`），编译器在 `IdxSeek` 前主动发射 `ApplyAffinity`，确保 `'0'` 先按 `INTEGER` 亲和性转为 `0` 再去索引 B-Tree 查找：
+`t.v` 的亲和性是 INTEGER。对字面量 `'0'` 的转换在规划阶段就已经完成，所以执行时可以直接加载 `Integer(0)`。查找索引后仍然执行原来的过滤条件，避免仅从索引键推断出不正确的结果。
+
+<!-- measured:26 -->
+
+**本机实测**　Rust 编译器打印的实际执行计划及指令。
+
+```sql
+CREATE TABLE t(id INTEGER PRIMARY KEY,v INTEGER);
+CREATE INDEX ix ON t(v);
+EXPLAIN SELECT v FROM t WHERE v='0';
+```
 
 ```text
+plan
+-- Physical Plan --
+Project [v]
+  Filter
+    IndexScan index=ix on t bound=Eq(Integer(0)) (with Rowid table lookup)
+
+-- VDBE Bytecode --
 addr  opcode
 ----  ------------------------------------------------------------
 0000  Init { jump_to: 1 }
 0001  Transaction { write: false }
-0002  OpenReadIndex { cursor: 1, root_page: PageId(3), orders: [Asc] }
-0003  OpenReadTable { cursor: 0, root_page: PageId(2) }
-0004  LoadConst { dest_reg: 0, value: Text("0") }
-0005  ApplyAffinity { reg: 0, affinity: Integer }     -- Text("0") -> Integer(0)!
-0006  IdxSeek { cursor: 1, key_reg: 0, inclusive: true, jump_if_missing: 12 }
-0007  IdxKeyCol { cursor: 1, col_idx: 0, dest_reg: 1 }
-0008  IfKeyNotEq { reg: 1, key_reg: 0, target: 12 }   -- 越过等值区间立刻退出
-0009  IdxRowid { cursor: 1, dest_reg: 2 }
-0010  SeekRowid { cursor: 0, rowid_reg: 2, jump_if_missing: 11 }
-0011  EvalExpr -> r[3]                                -- 投影 t.v
-0012  ResultRow { start_reg: 3, count: 1 }
-0013  IdxNext { cursor: 1, jump_to: 7 }
-0014  Close { cursor: 0 }
-0015  Close { cursor: 1 }
-0016  Halt
+0002  OpenReadIndex { cursor: 0, root_page: PageId(3), orders: [Asc] }
+0003  OpenReadTable { cursor: 1, root_page: PageId(2) }
+0004  LoadConst { dest_reg: 3, value: Integer(0) }
+0005  IdxSeek { cursor: 0, key_reg: 3, inclusive: true, jump_if_missing: 15 }
+0006  IdxKeyCol { cursor: 0, col_idx: 0, dest_reg: 4 }
+0007  IfKeyPastUpper { reg: 4, upper: Integer(0), inclusive: true, target: 15 }
+0008  IdxRowid { cursor: 0, dest_reg: 5 }
+0009  SeekRowid { cursor: 1, rowid_reg: 5, jump_if_missing: 14 }
+0010  EvalExpr -> r[2]
+0011  IfZero { reg: 2, target: 14 }
+0012  EvalExpr -> r[1]
+0013  ResultRow { start_reg: 1, count: 1 }
+0014  IdxNext { cursor: 0, jump_to: 6 }
+0015  Close { cursor: 0 }
+0016  Close { cursor: 1 }
+0017  Halt
 ```
+
+<!-- end:26 -->
 
 ### 案例 2：`LEFT JOIN` 的索引嵌套循环连接（`IndexNestedLoopJoin`）
 
-在 `tests/vdbe_execution.rs` 中，对 `SELECT u.name, o.amount FROM users u LEFT JOIN orders o ON u.id = o.user_id ORDER BY u.id ASC, o.id ASC;` 执行 `EXPLAIN`，可以看到外层循环扫描 `users`（cursor 0），每行驱动内层在 `idx_orders_uid`（cursor 2）上执行 `IdxSeek` + `SeekRowid`（cursor 1）；若内层未命中任何满足 `ON` 的行，由 `matched` 标志寄存器触发 `NullRow { cursor: 1 }` 补齐一行右表全 `NULL` 后再进入 `SorterInsert`：
+使用 `ch24` 的 CLI 创建干净数据库并编译查询：
+
+```bash
+join_lab=$(mktemp -d)
+cargo run --offline --locked --quiet -- "$join_lab/join.db" \
+  "CREATE TABLE users(id INTEGER PRIMARY KEY,name TEXT);CREATE TABLE orders(id INTEGER PRIMARY KEY,user_id INTEGER,amount INTEGER);CREATE INDEX idx_orders_uid ON orders(user_id);EXPLAIN SELECT u.name,o.amount FROM users u LEFT JOIN orders o ON u.id=o.user_id ORDER BY u.id ASC,o.id ASC;"
+```
+
+实际输出如下。外层 `users` 为游标 2，右表索引为游标 0，右表为游标 1；寄存器 5 保存 matched 标志。地址 24 判断是否已有匹配，只有尚未命中才执行地址 25 的 `NullRow`。
 
 ```text
-外层循环 (Rewind/Next cursor=0):
-  matched_reg = 0
-  key_reg = u.id -> ApplyAffinity(Integer) -> IdxSeek(cursor=2, jump_if_missing=check_left)
-  内层循环:
-    IdxKeyCol -> IfKeyNotEq(check_left)
-    IdxRowid -> SeekRowid(cursor=1)
-    EvalExpr(ON 残余条件) -> IfZero(next_idx)
-    matched_reg = 1
-    EvalExpr(排序键 & 投影列) -> SorterInsert
-  next_idx:
-    IdxNext(cursor=2, jump_to=内层循环)
-  check_left:
-    IfNotZero(matched_reg, next_outer)   -- 已有匹配，跳过补齐
-    NullRow { cursor: 1 }                -- 右表全 NULL 补齐！
-    EvalExpr(排序键 & 投影列) -> SorterInsert
-  next_outer:
-    Next(cursor=0, jump_to=外层循环)
+plan
+-- Physical Plan --
+Sort (keys=2)
+  Project [name, amount]
+    IndexNestedLoopJoin (Left) right=orders using index=idx_orders_uid
+      TableScan table=users alias=u root=Page(2)
+
+-- VDBE Bytecode --
+addr  opcode
+----  ------------------------------------------------------------
+0000  Init { jump_to: 1 }
+0001  Transaction { write: false }
+0002  SorterOpen { sorter: 0, orders: [Asc, Asc] }
+0003  OpenReadIndex { cursor: 0, root_page: PageId(4), orders: [Asc] }
+0004  OpenReadTable { cursor: 1, root_page: PageId(3) }
+0005  OpenReadTable { cursor: 2, root_page: PageId(2) }
+0006  Rewind { cursor: 2, jump_if_empty: 32 }
+0007  LoadConst { dest_reg: 5, value: Integer(0) }
+0008  EvalExpr -> r[6]
+0009  ApplyAffinity { reg: 6, affinity: Integer }
+0010  IdxSeek { cursor: 0, key_reg: 6, inclusive: true, jump_if_missing: 24 }
+0011  IdxKeyCol { cursor: 0, col_idx: 0, dest_reg: 7 }
+0012  IfKeyNotEq { reg: 7, key_reg: 6, target: 24 }
+0013  IdxRowid { cursor: 0, dest_reg: 8 }
+0014  SeekRowid { cursor: 1, rowid_reg: 8, jump_if_missing: 23 }
+0015  EvalExpr -> r[9]
+0016  IfZero { reg: 9, target: 23 }
+0017  LoadConst { dest_reg: 5, value: Integer(1) }
+0018  EvalExpr -> r[1]
+0019  EvalExpr -> r[2]
+0020  EvalExpr -> r[3]
+0021  EvalExpr -> r[4]
+0022  SorterInsert { sorter: 0, key_start: 3, key_count: 2, val_start: 1, val_count: 2 }
+0023  IdxNext { cursor: 0, jump_to: 11 }
+0024  IfNotZero { reg: 5, target: 31 }
+0025  NullRow { cursor: 1 }
+0026  EvalExpr -> r[1]
+0027  EvalExpr -> r[2]
+0028  EvalExpr -> r[3]
+0029  EvalExpr -> r[4]
+0030  SorterInsert { sorter: 0, key_start: 3, key_count: 2, val_start: 1, val_count: 2 }
+0031  Next { cursor: 2, jump_to: 7 }
+0032  Close { cursor: 2 }
+0033  Close { cursor: 0 }
+0034  Close { cursor: 1 }
+0035  SorterSort { sorter: 0, jump_if_empty: 39 }
+0036  SorterData { sorter: 0, val_start: 1, val_count: 2 }
+0037  ResultRow { start_reg: 1, count: 2 }
+0038  SorterNext { sorter: 0, jump_to: 36 }
+0039  Halt
 ```
 
 ### 案例 3：`GROUP BY ... ORDER BY count(*) DESC` 聚合排序
@@ -259,11 +320,11 @@ pub enum Error {
 }
 ```
 
-全部 12 个变体的精确触发条件、对应 SQLite C API 错误码及调用方建议处理策略如下表所示：
+全部 12 个变体的典型触发条件、可类比的 SQLite C API 错误码及调用方建议处理策略如下表所示。这里是语义类比，不代表本项目实现了 SQLite 的 C API 或返回其数值错误码：
 
 | `Error` 变体 | 对应 SQLite 错误码 | 典型触发位置与场景 | 建议处理策略 |
 | :--- | :--- | :--- | :--- |
-| `Io(io::Error)` | `SQLITE_IOERR` | `FileStorage` / `FaultInjectionStorage` 读写、截断或 `fsync` 系统调用失败 | **绝不截断日志文件**；保留现场，由上层决定重试或告警 |
+| `Io(io::Error)` | `SQLITE_IOERR` | `FileStorage` / `FaultInjectionStorage` 读写、截断或 `fsync` 系统调用失败 | 恢复期间遇到 I/O 错误不得据此判定日志无效而清除；保留可用现场并报告错误 |
 | `Corrupt(String)` | `SQLITE_CORRUPT` | 魔数错误、截断文件头/Varint、保留 Serial Type `10/11`、Freeblock/Overflow/B-Tree 成环、Journal CRC32 不匹配 | 停止访问该损坏库，检查备份或运行 `PRAGMA integrity_check` 诊断 |
 | `UnsupportedFeature(String)` | `SQLITE_ERROR` / 拒绝 | 非 4096B 页、UTF-16、`auto_vacuum`、`WITHOUT ROWID`、`AUTOINCREMENT`、部分/表达式索引、`CHECK`、`UNIQUE`/`INT PK`、触发器/视图/外键 | 明确属于 Level 2 子集外特性；提示用户使用官方 `sqlite3` 处理 |
 | `DatabaseLocked` | `SQLITE_BUSY` | 另一进程持有 `flock` 排他锁；或存在活跃读快照阻断 `prepare_for_sqlite3()` / `set_journal_mode()` | 释放活跃读快照或等待其他进程关闭后重试 |
@@ -273,7 +334,7 @@ pub enum Error {
 | `Syntax { line, column, message }` | `SQLITE_ERROR` | 词法扫描（未闭合字符串/非法字符）或 Pratt 语法分析失败 | 按 `line:column` 定位修正 SQL 语句 |
 | `Schema(String)` | `SQLITE_ERROR` | 表/列/索引不存在、重复建表、歧义列名、类型绑定失败 | 检查 `sqlite_schema`（`.schema`）修正表名或列名 |
 | `Constraint(String)` | `SQLITE_CONSTRAINT` | 违反 `INTEGER PRIMARY KEY` 主键唯一性、非空约束或两阶段 `UPDATE` 键冲突 | `StatementGuard` 已自动回滚本条语句；事务仍存活，可继续或 `ROLLBACK` |
-| `Execution(String)` | `SQLITE_ERROR` | 运行期求值异常（如游标类型错配、长度算术溢出、除零或非法参数） | 检查 SQL 表达式或游标编译逻辑 |
+| `Execution(String)` | `SQLITE_ERROR` | 运行期求值异常（如游标类型错配、长度算术溢出或非法参数；普通 SQL 除零返回 NULL） | 检查 SQL 表达式或游标编译逻辑 |
 | `Transaction(String)` | `SQLITE_MISUSE` | 嵌套 `BEGIN`、无活跃事务时执行 `COMMIT`/`ROLLBACK`、非法事务状态迁移 | 修正应用层事务边界配对 |
 
 ## B.5 SQL 语义、三值逻辑与类型亲和性规范速查

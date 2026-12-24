@@ -1,12 +1,14 @@
 # 第 20 章：事务、内存写集撤销与语句级原子性 `StatementGuard`
 
+> **运行版本**　章末独立实验使用 `ch20`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 > **本章目标**：正式进入 **Part 5：事务、崩溃恢复与并发控制**！很多人在写完 B-Tree 增删改和 SQL 执行器后，以为只要加上 `BEGIN` / `COMMIT` / `ROLLBACK` 三个关键字就算支持事务了。本章将用经典的 Tokio Mini-Redis 渐进式推导，揭示为什么仅有显式事务远远不够，为什么 Rust 的 `?` 运算符不会自动撤销已经改脏的 B-Tree 页面，并教你如何用 **Savepoint + Rust 生命周期 + RAII `Drop`** 打造编译期防漏的 `StatementGuard<'tx>`，最后拆解独立 `Connection` 会话事务隔离的设计。
 
 ---
 
 ## 20.1 开场反例：为什么仅有 `BEGIN / COMMIT / ROLLBACK` 是不够的？
 
-假设我们已经为数据库加上了显式事务，所有修改都先暂存在内存写集 `WriteTransaction` 中，直到 `COMMIT` 才落盘。现在，用户在一个显式事务里执行了下面 4 条 SQL：
+假设我们已经为数据库加上了显式事务，所有修改都先暂存在内存写集 `WriteTransaction` 中，直到 `COMMIT` 才落盘。先在两台引擎各自的空数据库中建立 `CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);`。现在，用户在一个显式事务里执行了下面 4 条 SQL：
 
 ```sql
 BEGIN;
@@ -638,7 +640,7 @@ fn independent_connections_isolate_explicit_transactions() {
 ```
 
 > **🔬 动手与 sqlite3 互测：验证 `ABORT` 语义一致性**
-> 运行以下命令验证本章全部测试，并在 `sqlite3 :memory:` 中亲手输入开场的 4 行 SQL（去掉 `-bail` 标志让 `sqlite3` 在错误后继续执行 `COMMIT`）：
+> 运行以下命令验证本章相关测试：
 > ```bash
 > cargo test --test crash_recovery statement_guard_rolls_back_only_failing_statement_inside_explicit_tx
 > cargo test --test vdbe_execution independent_connections_isolate_explicit_transactions
@@ -647,7 +649,27 @@ fn independent_connections_isolate_explicit_transactions() {
 > cargo test --offline --locked --test new_review wal_read_only_no_append
 > cargo test --offline --locked --test new_review mixed_sessions_must_not_dirty_read
 > ```
-> 在官方 `sqlite3` 中，你会看到第 3 条语句报错 `Runtime error: UNIQUE constraint failed: users.id`，紧接着 `COMMIT;` 依然成功，最终 `SELECT * FROM users;` 精确输出 `1|Alice`！
+下面用相同 SQL 文件分别向两台引擎逐行输入语句。这里不能把整个 SQL 脚本作为 mini-sqlite 的第二个命令行参数（整批遇错会提前返回），官方 sqlite3 也不要使用 `-bail`。
+
+```bash
+tx_lab=$(mktemp -d)
+cat > "$tx_lab/abort.sql" <<'SQL'
+CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
+BEGIN;
+INSERT INTO users VALUES(1,'Alice');
+INSERT INTO users VALUES(2,'Bob'),(3,'Charlie'),(1,'Duplicate');
+COMMIT;
+SELECT id,name FROM users ORDER BY id;
+SQL
+sqlite3 -batch -init /dev/null -nullvalue NULL :memory: < "$tx_lab/abort.sql"
+cargo run --offline --locked --quiet -- "$tx_lab/tx.db" < "$tx_lab/abort.sql"
+```
+
+实测两者均在多行 INSERT 报唯一键错误，但继续执行 COMMIT 后仍有下面这一条数据行；mini-sqlite REPL 还会显示提示符及列标题，sqlite3 批处理因曾发生错误返回非零退出码。
+
+```text
+1|Alice
+```
 
 ---
 
@@ -678,16 +700,35 @@ fn independent_connections_isolate_explicit_transactions() {
 4. **未提交连接的自动清理**：
    如果一个持有 `BEGIN` 活跃事务的 `Connection` 在另一个线程中意外 `panic` 退出，请追踪 `Connection` → `ActiveTxHandle` → `WriteTransaction` → `Arc<WalReadSnapshot>` 的完整 `Drop` 链条，确认它是否会泄露任何锁或活跃读者注册表条目。
 
+<!-- measured:20 -->
+
+**本机实测**　两台引擎各自建库，核对最后一条查询。这里保留 Rust 的列标题。
+
+```sql
+CREATE TABLE t(x INTEGER);
+INSERT INTO t VALUES(7);
+BEGIN; UPDATE t SET x=9; ROLLBACK;
+SELECT x FROM t;
+```
+
+```text
+x
+7
+```
+
+<!-- end:20 -->
+
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch20`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch20`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch20
 cargo test --offline --locked --test chapter_20
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_20.rs`：
+下面是 `ch20` 中的 `tests/chapter_20.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -709,4 +750,9 @@ fn discarded_statement() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

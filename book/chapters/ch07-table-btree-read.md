@@ -1,5 +1,7 @@
 # 第 7 章：Table B+Tree 结构与显式栈只读游标
 
+> **运行版本**　章末独立实验使用 `ch7`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 前面六章我们一直在打磨“单页”与“单条记录”的积木：文件头、分页缓存、Varint、Record、Slotted Page 以及 Overflow 溢出链。从本章开始，所有积木正式装配成一棵真正的多级磁盘数据结构——**SQLite Table B+Tree**！
 
 学完本章后，你将迎来一个激动人心的里程碑：我们的 `mini-sqlite` 将能够直接打开官方 `sqlite3` 生成的多级数据库文件（哪怕包含负数 `rowid`、300 多行跨多级内部页、以及 6000 字节的溢出大文本），用 $O(\log N)$ 二分查找精准定位任意一行，并用显式栈游标 `TableBtreeCursor` 按 `rowid` 严格升序扫描全表！
@@ -665,7 +667,7 @@ pub fn max_table_rowid(reader: &impl PageReader, root_page: PageId) -> Result<Op
 - 负 64 位整数主键 `-9999999999`（9 字节补码 Varint）；
 - 主键 `0` 与空 BLOB `X''`；
 - 递归 CTE 插入 300 条每条 ~1.4KB 的行（迫使官方 `sqlite3` 分裂出树高 $\ge 2$ 的多级 B+Tree）；
-- 1 条包含 **6000 字节长文本**（跨 2 个溢出页）的 `rowid = 5000` 大行。
+- 1 条包含 **6000 字节长文本**（本样本使用 1 个溢出页）的 `rowid = 5000` 大行。
 
 然后由我们的 `Pager` + `scan_table_all` + `seek_table_rowid` + `max_table_rowid` + `table_tree_height` 原样读出并逐字节校验：
 
@@ -781,16 +783,31 @@ mod tests {
 4. **思考题**：
    在第 7.8 节的测试里，我们是通过 `scan_table_all(&pager, PageId::ROOT)` 读出 `sqlite_schema` 的第 0 行、再硬编码取 `cols[3]` 才拿到了 `items` 表的 `rootpage`。如果数据库里有几十张表、索引、视图和触发器，我们怎么知道每张表有哪些列、每列是什么类型亲和度、哪一列是 `rowid` 别名？答案就在第 8 章——**`sqlite_schema` 自举与 Catalog 元数据引擎**！
 
+<!-- measured:7 -->
+
+**本机实测**　上面 items 样本的页类型、页数和 Cell 总数。最后两行是 Rust 读取的行数及键范围。
+
+```text
+internal|1|150
+leaf|151|303
+overflow|1|0
+COUNT(*)|MIN(id)|MAX(id)
+303|-9999999999|5000
+```
+
+<!-- end:7 -->
+
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch7`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch7`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch7
 cargo test --offline --locked --test chapter_07
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_07.rs`：
+下面是 `ch7` 中的 `tests/chapter_07.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -830,4 +847,9 @@ fn allocate_after_max_rowid_finds_positive_gap() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

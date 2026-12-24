@@ -1,7 +1,7 @@
 # 第 17 章：查询规划器、`EXPLAIN` 与索引下推的语义防线
 
 > **对应代码模块**：`src/planner/logical.rs`、`src/planner/physical.rs`、`src/planner/optimizer.rs`、`src/vdbe/compiler.rs`、`tests/acceptance_review.rs`  
-> **对应教学标签**：`ch17`
+> **对应教学标签**：`ch17`。章末的阶段测试在此标签运行。正文的完整 CLI 与跨模块回归测试在 `ch24` 仓库根目录运行。
 
 ---
 
@@ -40,7 +40,7 @@ CompiledProgram (线性 VDBE 字节码：SeekRowid / IdxSeek / IfKeyPastUpper / 
 `src/planner/logical.rs` 定义了 `LogicalPlan` 及其构造函数 `from_bound_select`。请注意它严格按照 SQL 标准求值顺序自底向上堆叠算子：`Scan` -> `Join` -> `Filter (WHERE)` -> `Aggregate / Project` -> `Distinct` -> `Sort (ORDER BY)` -> `Limit`：
 
 ```rust
-// src/planner/logical.rs (第 6-46 行)
+// src/planner/logical.rs
 #[derive(Debug, Clone)]
 pub enum LogicalPlan {
     EmptyRow,
@@ -89,7 +89,7 @@ pub enum LogicalPlan {
 当进入物理规划层（`src/planner/physical.rs`），抽象的 `Scan` 分化为三种具体的物理访问路径，而 `IndexScan` 携带了描述索引查找边界的 `IndexRangeBound`：
 
 ```rust
-// src/planner/physical.rs (第 6-40 行)
+// src/planner/physical.rs
 #[derive(Debug, Clone)]
 pub enum IndexRangeBound {
     Eq(Value),
@@ -143,10 +143,10 @@ pub enum PhysicalPlan {
 
 ## 17.3 规则下推引擎：`RowidSeek` 与 `IndexScan`
 
-来看 `src/planner/optimizer.rs` 中 `lower_logical` 处理 `LogicalPlan::Filter` 的核心逻辑（第 84-158 行）：
+来看 `src/planner/optimizer.rs` 中 `lower_logical` 处理 `LogicalPlan::Filter` 的核心逻辑：
 
 ```rust
-// src/planner/optimizer.rs (第 84-158 行)
+// src/planner/optimizer.rs
 LogicalPlan::Filter { input, predicate } => {
     if let LogicalPlan::Scan {
         scope_idx,
@@ -230,7 +230,7 @@ LogicalPlan::Filter { input, predicate } => {
 同时，用户既可能写 `WHERE v >= 10`，也可能反过来写 `WHERE 10 <= v`。`match_index_bound` 在匹配 `(Literal, Column)` 时会自动翻转比较方向（`Lt -> Gt`、`Le -> Ge`、`Gt -> Lt`、`Ge -> Le`、`Eq -> Eq`），让左右对称的写法享有完全一致的索引加速：
 
 ```rust
-// src/planner/optimizer.rs (第 270-340 行)
+// src/planner/optimizer.rs
 fn match_rowid_eq(expr: &BoundExpr, scope_idx: usize) -> Option<Value> {
     let BoundExpr::Binary {
         left,
@@ -309,12 +309,12 @@ fn match_index_bound(
 
 规划器产出 `PhysicalPlan` 之后，`src/vdbe/compiler.rs` 负责把 `RowidSeek` 和 `IndexScan` 翻译成精准的线性指令序列。
 
-### 17.4.1 `RowidSeek` 的 5 条极简字节码
+### 17.4.1 `RowidSeek` 的点查路径
 
-对于 `SELECT v FROM t WHERE id = 1`（`id INTEGER PRIMARY KEY`），整个访问路径只需要 5 条核心指令，完全不需要 `Rewind` 和 `Next` 循环：
+对于 `SELECT v FROM t WHERE id = 1`（`id INTEGER PRIMARY KEY`），本机 `EXPLAIN` 共输出 9 条指令。访问表用到 `OpenReadTable`、`LoadConst`、`SeekRowid`、`Close` 四条指令。命中时，`on_row` 生成的 `EvalExpr` 与 `ResultRow` 负责投影和输出。未命中时，地址 4 直接跳到地址 7 关闭游标。其余三条是 `Init`、`Transaction` 和 `Halt`。主键至多对应一行，因此不需要 `Rewind` 和 `Next` 循环。
 
 ```rust
-// src/vdbe/compiler.rs (第 440-469 行)
+// src/vdbe/compiler.rs
 PhysicalPlan::RowidSeek {
     scope_idx,
     table,
@@ -324,10 +324,7 @@ PhysicalPlan::RowidSeek {
     let cur = self.alloc_cursor();
     self.scope_cursors[*scope_idx] = Some(cur);
     let r_key = self.alloc_reg();
-    self.emit(Opcode::OpenReadTable {
-        cursor: cur,
-        root_page: table.root_page,
-    });
+    self.emit_open_read_table(cur, table);
     self.emit(Opcode::LoadConst {
         dest_reg: r_key,
         value: target_rowid.clone(),
@@ -349,12 +346,12 @@ PhysicalPlan::RowidSeek {
 
 ### 17.4.2 `IndexScan` 的“定位 -> 上界截断 -> 回表”闭环
 
-二级索引扫描（`src/vdbe/compiler.rs` 第 470-588 行）会同时打开两个游标：`idx_cur`（指向 Index B-Tree）和 `tbl_cur`（指向基表 Table B+Tree），并把 `self.scope_cursors[*scope_idx]` 绑定为 `tbl_cur`（供上层 `Filter` 和 `Project` 读取完整行）。
+二级索引扫描（`src/vdbe/compiler.rs`）会同时打开两个游标：`idx_cur`（指向 Index B-Tree）和 `tbl_cur`（指向基表 Table B+Tree），并把 `self.scope_cursors[*scope_idx]` 绑定为 `tbl_cur`（供上层 `Filter` 和 `Project` 读取完整行）。
 
 整个循环体的指令骨架如下：
 
 ```rust
-// src/vdbe/compiler.rs (第 529-569 行，核心循环体节选)
+// src/vdbe/compiler.rs (核心循环体节选)
 let loop_start = self.ops.len();
 self.emit(Opcode::IdxKeyCol {
     cursor: idx_cur,
@@ -429,12 +426,12 @@ SELECT v FROM t WHERE v = '0';
 
 在 **P1-1 修复** 中，我们加装了双层安全防线：
 
-1. **第一层防线（防漏查 / False Negatives）**：在 `match_index_bound` 第 319 行，构造 `IndexRangeBound` 之前，**强制对搜索字面量应用索引列的 `TypeAffinity`**：
+1. **第一层防线（防漏查 / False Negatives）**：在 `match_index_bound` 中，构造 `IndexRangeBound` 之前，**用索引列亲和性准备比较键**：
    ```rust
    let normalized = crate::sql::affinity::comparison_key(lit, col.affinity);
    ```
    这样 `WHERE v = '0'` 中的 `Text("0")` 在进入 `IdxSeek` 之前就被规范化为了 `Integer(0)`，精准命中索引树里的 `Integer(0)`！
-2. **第二层防线（防误查 / False Positives）**：在 `lower_logical` 第 136-139 行，即便已经生成了 `IndexScan`，我们**依然在外层保留完整的 `PhysicalPlan::Filter { input: Box::new(scan), predicate }`**！
+2. **第二层防线（防误查 / False Positives）**：在 `lower_logical` 中，即便已经生成了 `IndexScan`，我们**依然在外层保留完整的 `PhysicalPlan::Filter { input: Box::new(scan), predicate }`**！
 
 > **💡 SQLite 内核揭秘：为什么保留外层残余 `Filter` 是极其高明的保守工程策略？**  
 > 思考一个更刁钻的边界场景：假设列 `v` 是 `TEXT` 亲和性，但表里通过某种历史写入或 `CAST` 混入了不同存储类的值，或者 SQL 里有 `WHERE v = 10 AND other_col > 5`。如果规划器激进地把整个 `Filter` 删掉，任何细微的亲和性差异或附加条件都会导致 `IndexScan` 产出多余的假阳性行。  
@@ -451,7 +448,7 @@ SELECT v FROM t WHERE v = '0';
 为了让开发者和用户清晰洞察规划器与编译器的每一次决策，`src/planner/optimizer.rs` 中的 `explain_plan` 会递归格式化 `PhysicalPlan` 树，再由 `Database::execute_explain` 将它与 `format_bytecode(&compiled.ops)` 拼接输出。
 
 ```rust
-// src/planner/optimizer.rs (第 343-386 行，节选)
+// src/planner/optimizer.rs (节选)
 pub fn explain_plan(plan: &PhysicalPlan, indent: usize) -> String {
     use std::fmt::Write;
     let pad = "  ".repeat(indent);
@@ -484,10 +481,21 @@ pub fn explain_plan(plan: &PhysicalPlan, indent: usize) -> String {
 }
 ```
 
-下面对比同一条查询 `SELECT v FROM t WHERE v = '0'` 在建索引前后的 `EXPLAIN` 输出，你会直观看到 P1-1 修复是如何体现在执行计划与真实字节码中的：
+在 `ch24` 仓库根目录依次执行。每次只把一条 `EXPLAIN` 放在命令末尾，因为 CLI 只显示最后一条语句的结果。
 
-**建索引前（`EXPLAIN SELECT v FROM t WHERE v = '0'`）**：
+```bash
+plan_lab=$(mktemp -d)
+plan_db="$plan_lab/plan.db"
+cargo run --offline --locked --quiet -- "$plan_db" \
+  "CREATE TABLE t(id INTEGER PRIMARY KEY,v INTEGER); INSERT INTO t VALUES(1,0); EXPLAIN SELECT v FROM t WHERE v = '0';"
+cargo run --offline --locked --quiet -- "$plan_db" \
+  "CREATE INDEX ix ON t(v); EXPLAIN SELECT v FROM t WHERE v = '0';"
+```
+
+**建索引前**
+
 ```text
+plan
 -- Physical Plan --
 Project [v]
   Filter
@@ -498,19 +506,21 @@ addr  opcode
 ----  ------------------------------------------------------------
 0000  Init { jump_to: 1 }
 0001  Transaction { write: false }
-0002  OpenReadTable { cursor: 0, root_page: Page(2) }
-0003  Rewind { cursor: 0, jump_if_empty: 0009 }
+0002  OpenReadTable { cursor: 0, root_page: PageId(2) }
+0003  Rewind { cursor: 0, jump_if_empty: 9 }
 0004  EvalExpr -> r[2]
-0005  IfZero { reg: 2, target: 0008 }
+0005  IfZero { reg: 2, target: 8 }
 0006  EvalExpr -> r[1]
 0007  ResultRow { start_reg: 1, count: 1 }
-0008  Next { cursor: 0, jump_to: 0004 }
+0008  Next { cursor: 0, jump_to: 4 }
 0009  Close { cursor: 0 }
 0010  Halt
 ```
 
-**建索引后（`CREATE INDEX ix ON t(v); EXPLAIN SELECT v FROM t WHERE v = '0'`）**：
+**建索引后**
+
 ```text
+plan
 -- Physical Plan --
 Project [v]
   Filter
@@ -521,28 +531,28 @@ addr  opcode
 ----  ------------------------------------------------------------
 0000  Init { jump_to: 1 }
 0001  Transaction { write: false }
-0002  OpenReadIndex { cursor: 0, root_page: Page(3), orders: [Asc] }
-0003  OpenReadTable { cursor: 1, root_page: Page(2) }
+0002  OpenReadIndex { cursor: 0, root_page: PageId(3), orders: [Asc] }
+0003  OpenReadTable { cursor: 1, root_page: PageId(2) }
 0004  LoadConst { dest_reg: 3, value: Integer(0) }
-0005  IdxSeek { cursor: 0, key_reg: 3, inclusive: true, jump_if_missing: 0015 }
+0005  IdxSeek { cursor: 0, key_reg: 3, inclusive: true, jump_if_missing: 15 }
 0006  IdxKeyCol { cursor: 0, col_idx: 0, dest_reg: 4 }
-0007  IfKeyPastUpper { reg: 4, upper: Integer(0), inclusive: true, target: 0015 }
+0007  IfKeyPastUpper { reg: 4, upper: Integer(0), inclusive: true, target: 15 }
 0008  IdxRowid { cursor: 0, dest_reg: 5 }
-0009  SeekRowid { cursor: 1, rowid_reg: 5, jump_if_missing: 0014 }
+0009  SeekRowid { cursor: 1, rowid_reg: 5, jump_if_missing: 14 }
 0010  EvalExpr -> r[2]
-0011  IfZero { reg: 2, target: 0014 }
+0011  IfZero { reg: 2, target: 14 }
 0012  EvalExpr -> r[1]
 0013  ResultRow { start_reg: 1, count: 1 }
-0014  IdxNext { cursor: 0, jump_to: 0006 }
+0014  IdxNext { cursor: 0, jump_to: 6 }
 0015  Close { cursor: 0 }
 0016  Close { cursor: 1 }
 0017  Halt
 ```
 
-请看 `0004` 和 `0007` 两行：`'0'` 已经被规范化成了 `Integer(0)`，而 `0010-0011` 保留了外层 `Filter` 校验！整段字节码清晰、紧凑、毫无黑魔法。
+建索引后，地址 4 和 7 使用同一个整数键 `Integer(0)`。地址 10 和 11 重新执行完整的 WHERE 条件，防止把索引候选直接当作查询结果。
 
 > **🦀 Rust 惯用法与避坑：为什么 `if lead.order != SortOrder::Asc { continue; }` 是必要的？**  
-> 在 `lower_logical` 第 118 行，我们目前只为前导列是 `ASC` 的索引启用 `IndexScan` 与 `IndexNestedLoopJoin`。因为如果索引前导列是 `DESC`，逻辑上的“下界 `v >= 10`”在索引树物理顺序中实际上变成了“从头扫描直到遇到 `< 10` 的截断上界”，`IdxSeek` 与 `IfKeyPastUpper` 的方向必须全部反转。在尚未实现反向范围下推前，显式 `continue` 回退到 `TableScan` 是最安全的工程选择——宁可多扫几页，绝不返回错误结果！
+> 在 `lower_logical` 中，我们目前只为前导列是 `ASC` 的索引启用 `IndexScan` 与 `IndexNestedLoopJoin`。因为如果索引前导列是 `DESC`，逻辑上的“下界 `v >= 10`”在索引树物理顺序中实际上变成了“从头扫描直到遇到 `< 10` 的截断上界”，`IdxSeek` 与 `IfKeyPastUpper` 的方向必须全部反转。在尚未实现反向范围下推前，显式 `continue` 回退到 `TableScan` 是最安全的工程选择——宁可多扫几页，绝不返回错误结果！
 
 ---
 
@@ -559,7 +569,7 @@ addr  opcode
 在 `tests/acceptance_review.rs` 中，我们专门为 **P1-1 索引亲和性不变式**编写了回归测试：在建索引前运行 `SELECT v FROM t WHERE v='0'`，建索引后再运行完全相同的 SQL，强制断言结果必须逐字节一致！
 
 ```rust
-// tests/acceptance_review.rs (第 161-170 行)
+// tests/acceptance_review.rs
 #[test]
 fn index_must_preserve_affinity() {
     let db = Database::open_in_memory().unwrap();
@@ -575,7 +585,7 @@ fn index_must_preserve_affinity() {
 > **🔬 动手与 sqlite3 互测：验证官方 SQLite 的 `EXPLAIN QUERY PLAN` 与 `Affinity` 指令**  
 > 在终端运行以下命令，观察官方 `sqlite3` 如何在走索引前处理 `v = '0'`：
 > ```bash
-> sqlite3 :memory: "
+> sqlite3 -batch -bail -init /dev/null :memory: "
 >   CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);
 >   INSERT INTO t VALUES(1, 0);
 >   CREATE INDEX ix ON t(v);
@@ -584,7 +594,7 @@ fn index_must_preserve_affinity() {
 >   SELECT v FROM t WHERE v = '0';
 > "
 > ```
-> 你会在官方 `EXPLAIN` 里看到一条显式的 `Affinity` 指令把 `'0'` 转成数值后再喂给 `SeekGE`，最终稳定输出 `0`！再运行 `cargo test --test acceptance_review index_must_preserve_affinity`，确认我们的修复与官方行为完全一致。
+> SQLite 3.55.0 实测计划为 `SEARCH t USING COVERING INDEX ix (v=?)`。地址 3 的 `Affinity` 为地址 4 的 `SeekGE` 准备数值键，查询返回 `0`。项目 CLI 在规划阶段调用 `comparison_key`，还会按 rowid 回表。运行 `cargo test --offline --locked --test acceptance_review index_must_preserve_affinity` 验证结果。
 
 ---
 
@@ -609,14 +619,15 @@ fn index_must_preserve_affinity() {
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch17`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch17`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch17
 cargo test --offline --locked --test chapter_17
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_17.rs`：
+下面是 `ch17` 中的 `tests/chapter_17.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -660,4 +671,9 @@ fn real_vm_materializes_old_short_records_with_snapshot_schema() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

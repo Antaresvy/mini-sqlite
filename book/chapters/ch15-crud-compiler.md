@@ -1,7 +1,7 @@
 # 第 15 章：DDL 与 DML 执行：从 `CREATE TABLE` 到驯服万圣节问题
 
 > **对应代码模块**：`src/database.rs`、`src/vdbe/dml.rs`、`tests/dml_bytecode.rs`、`src/storage/btree/balance.rs`、`src/storage/btree/index.rs`、`tests/acceptance_review.rs`  
-> **对应教学标签**：`ch15`
+> **对应教学标签**：`ch15`。章末的阶段测试在此标签运行。正文的完整 CLI 与跨模块回归测试在 `ch24` 仓库根目录运行。
 
 ---
 
@@ -28,62 +28,17 @@
 
 
 ```rust
-Statement::Update(_) | Statement::Delete(_) => {
-    let (filter, assignments) = match stmt {
-        Statement::Update(upd) => (upd.filter.as_ref(), Some(&upd.assignments)),
-        Statement::Delete(del) => (del.filter.as_ref(), None),
-        _ => unreachable!(),
-    };
-    ops.push(DmlOpcode::MaterializeSource);
-    let source_loop = ops.len();
-    ops.push(DmlOpcode::NextSource { jump_if_done: 0 });
-    if let Some(f) = filter {
-        ops.push(DmlOpcode::Filter {
-            expr: bind_scalar(&scope, f)?,
-            jump_if_false: source_loop,
-        });
-    }
-    if let Some(assigns) = assignments {
-        // SQLite resolves every target and RHS even if it is later
-        // overwritten, but applies only the last assignment to each
-        // column. In particular an earlier NULL must not trigger a
-        // NOT NULL check if a later value replaces it.
-        let mut last = vec![None; table.columns.len()];
-        let assignments = assigns
-            .iter()
-            .enumerate()
-            .map(|(pos, (name, expr))| {
-                let column = col_index(name)?;
-                let expr = bind_scalar(&scope, expr)?;
-                last[column] = Some(pos);
-                Ok((column, expr))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for (pos, (column, expr)) in assignments.into_iter().enumerate() {
-            if last[column] == Some(pos) {
-                ops.push(DmlOpcode::EvalAssignment { column, expr });
-            }
+fn apply_dml_or_ddl(tx: &mut WriteTransaction, stmt: &Statement) -> Result<()> {
+    match stmt {
+        Statement::CreateTable(ct) => exec_create_table(tx, ct),
+        Statement::CreateIndex(ci) => exec_create_index(tx, ci),
+        Statement::DropTable { name, if_exists } => exec_drop_table(tx, name, *if_exists),
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
+            let program = compile_dml(&tx.catalog, stmt)?;
+            DmlVm::new(program, tx)?.run()
         }
+        _ => unreachable!(),
     }
-    ops.push(DmlOpcode::StageMutation);
-    ops.push(DmlOpcode::Goto {
-        target: source_loop,
-    });
-    let write_loop = ops.len();
-    ops[source_loop] = DmlOpcode::NextSource {
-        jump_if_done: write_loop,
-    };
-    ops.push(DmlOpcode::NextStaged { jump_if_done: 0 });
-    for index in 0..indexes.len() {
-        ops.push(DmlOpcode::IndexDelete { index });
-    }
-    ops.push(DmlOpcode::TableDelete);
-    if assignments.is_some() {
-        append_insert(&mut ops, indexes.len());
-    }
-    ops.push(DmlOpcode::Goto { target: write_loop });
-    let end = ops.len();
-    ops[write_loop] = DmlOpcode::NextStaged { jump_if_done: end };
 }
 ```
 
@@ -160,9 +115,8 @@ fn exec_create_table(tx: &mut WriteTransaction, stmt: &CreateTableStmt) -> Resul
                 col.name
             )));
         }
-        let is_rowid_alias = col.primary_key
-            && pk_count == 1
-            && col.declared_type.trim().eq_ignore_ascii_case("INTEGER");
+        let is_rowid_alias =
+            col.primary_key && pk_count == 1 && col.declared_type.eq_ignore_ascii_case("INTEGER");
         if col.unique || (col.primary_key && !is_rowid_alias) {
             return Err(Error::UnsupportedFeature(format!(
                 "implicit autoindex for UNIQUE or non-rowid PRIMARY KEY on '{}.{}' is not supported (use INTEGER PRIMARY KEY or CREATE UNIQUE INDEX)",
@@ -185,6 +139,12 @@ fn exec_create_table(tx: &mut WriteTransaction, stmt: &CreateTableStmt) -> Resul
     tx.catalog = Catalog::load(tx)?;
     Ok(())
 }
+```
+
+这里按 ASCII 忽略大小写，同时保留引号内的空格。`" INTEGER"` 的首字符是空格，SQLite 会为这种主键建自动索引。如果先调用 `trim()`，引擎就会把它误当作 rowid 别名。建表和重新读取目录时必须使用相同的判断。
+
+```bash
+cargo test --offline --locked --test v6_sql_edges quoted_type_whitespace_requires_an_autoindex_in_both_ddl_paths
 ```
 
 #### 表与索引共用的名称空间
@@ -568,7 +528,7 @@ SELECT id,a,b FROM t ORDER BY id;
 
 注意我们仍会绑定每个 VALUES 表达式，不能因为其目标槽位最终不使用就忽略未知列或未知函数。为此新增真实指令 EvalInsertDiscard，对未被选择的表达式求值但不覆盖目标列。这样既保留指令级可观察性，也保证后续约束只检查最终被选择的值。被丢弃的表达式不能写进 Record，也不能改变自动 rowid 选择结果。
 
-可以复现实验：
+在 `ch24` 的仓库根目录运行下列命令。
 
 ```bash
 lab2=$(mktemp -d)
@@ -604,7 +564,7 @@ addr  opcode
 ```bash
 cargo run --offline --locked --quiet -- "$lab2/duplicate.db" \
   "INSERT INTO t(A,a,ID,id,b,B) VALUES(2,NULL,NULL,99,'first','last'),(4,5,1,77,'x','y'); SELECT id,a,b FROM t ORDER BY id;"
-sqlite3 "$lab2/duplicate.db" 'PRAGMA integrity_check; SELECT id,a,b FROM t ORDER BY id;'
+sqlite3 -batch -bail -init /dev/null "$lab2/duplicate.db" 'PRAGMA integrity_check; SELECT id,a,b FROM t ORDER BY id;'
 ```
 
 实际结果如下：
@@ -735,13 +695,13 @@ cargo test --offline --locked --test dml_v4 automatic_rowids_follow_signed_maxim
 cargo test --offline --locked --test dml_v4 saturated_rowid_allocator_probes_positive_holes_and_keeps_indexes_consistent
 ```
 
-第三条测试使用真实 SQLite 构造包含 250 个正整数键、负数键及 i64::MAX 的索引数据库，再验证三个新 rowid 都是不同且未占用的正整数，最后交回 SQLite 执行完整性检查。另一个注入测试提供「100 个碰撞候选后紧跟一个可用项」来确认探测预算确实有效，不能偷偷执行第 101 次探测。
+第三条测试使用真实 SQLite 构造索引数据库，插入 1 到 250、-2 和 i64::MAX 后删掉 139，再验证三个新 rowid 都是不同且未占用的正整数，最后交回 SQLite 执行完整性检查。另一个注入测试提供「100 个碰撞候选后紧跟一个可用项」来确认探测预算确实有效，不能偷偷执行第 101 次探测。
 
 本项目仍不支持 AUTOINCREMENT 的 sqlite_sequence 语义。
 
 ### 15.4.4 真实 EXPLAIN 实验：列映射、Record、索引逐层观察
 
-以下所有命令在仓库根目录执行，实验数据库建在新的临时目录中。避免在日常使用的数据库上做实验。
+在 `ch24` 仓库根目录创建独立的写入实验库。请在同一终端保留 `$lab`，15.5 和 15.8.2 会继续使用它。
 
 ```bash
 lab=$(mktemp -d)
@@ -891,13 +851,13 @@ DmlOpcode::StageMutation => self.staged.push_back(std::mem::take(current)),
 官方 SQLite 的 `ALTER TABLE ... ADD COLUMN` 可以只改 sqlite_schema，而不重写此前每条物理记录。例如：
 
 ```bash
-lab=$(mktemp -d)
-sqlite3 "$lab/alter.db" "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); ALTER TABLE t ADD COLUMN b TEXT; CREATE INDEX ix ON t(b);"
-cargo run --offline --locked --quiet -- "$lab/alter.db" "UPDATE t SET b='hello';"
-sqlite3 "$lab/alter.db" "PRAGMA integrity_check; SELECT * FROM t;"
+alter_lab=$(mktemp -d)
+sqlite3 -batch -bail -init /dev/null "$alter_lab/alter.db" "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); ALTER TABLE t ADD COLUMN b TEXT; CREATE INDEX ix ON t(b);"
+cargo run --offline --locked --quiet -- "$alter_lab/alter.db" "UPDATE t SET b='hello';"
+sqlite3 -batch -bail -init /dev/null "$alter_lab/alter.db" "PRAGMA integrity_check; SELECT * FROM t;"
 # ok
 # 1|hello
-rm -r "$lab"
+# 保留 15.4.4 的 $lab，后文还会读取 write.db。
 ```
 
 旧 DML 将解码得到的一元素 Vec 当作完整逻辑行，随后直接写入 new_values[1]，在官方合法 SQLite 文件上也会越界 panic。修复必须发生在读入物理行的边界，而不能简单在赋值处把 Vec 补到目标列号，否则未访问的其他尾列、索引回填、检查器和 WHERE 可能观察到不同逻辑值。
@@ -979,16 +939,30 @@ Statement::Update(_) | Statement::Delete(_) => {
     ops.push(DmlOpcode::NextSource { jump_if_done: 0 });
     if let Some(f) = filter {
         ops.push(DmlOpcode::Filter {
-            expr: bind_expr(&scope, f)?,
+            expr: bind_scalar(&scope, f)?,
             jump_if_false: source_loop,
         });
     }
     if let Some(assigns) = assignments {
-        for (col, expr) in assigns {
-            ops.push(DmlOpcode::EvalAssignment {
-                column: col_index(col)?,
-                expr: bind_expr(&scope, expr)?,
-            });
+        // SQLite resolves every target and RHS even if it is later
+        // overwritten, but applies only the last assignment to each
+        // column. In particular an earlier NULL must not trigger a
+        // NOT NULL check if a later value replaces it.
+        let mut last = vec![None; table.columns.len()];
+        let assignments = assigns
+            .iter()
+            .enumerate()
+            .map(|(pos, (name, expr))| {
+                let column = col_index(name)?;
+                let expr = bind_scalar(&scope, expr)?;
+                last[column] = Some(pos);
+                Ok((column, expr))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (pos, (column, expr)) in assignments.into_iter().enumerate() {
+            if last[column] == Some(pos) {
+                ops.push(DmlOpcode::EvalAssignment { column, expr });
+            }
         }
     }
     ops.push(DmlOpcode::StageMutation);
@@ -1419,7 +1393,7 @@ cargo test --offline --locked --test acceptance_review update_collision_must_abo
 ```bash
 cargo run --offline --locked --quiet -- "$lab/write.db" \
   "INSERT INTO t(v,id) VALUES('c',NULL);UPDATE t SET v=v||'!' WHERE id>1;DELETE FROM t WHERE id=1;SELECT id,v FROM t ORDER BY id;"
-sqlite3 "$lab/write.db" 'PRAGMA integrity_check; SELECT id,v FROM t ORDER BY id;'
+sqlite3 -batch -bail -init /dev/null "$lab/write.db" 'PRAGMA integrity_check; SELECT id,v FROM t ORDER BY id;'
 ```
 
 实际输出（mini-sqlite 行中带列标题，官方 sqlite3 默认不带）：
@@ -1433,7 +1407,7 @@ ok
 3|c!
 ```
 
-打开官方 SQLite 前上一条 mini-sqlite CLI 已正常退出并检查了交接条件。官方执行完整性检查得到 ok，且 SELECT 给出的行与 mini-sqlite 一致。这个实验同时覆盖了 INSERT 列位置映射、自动 rowid、UPDATE 拼接、唯一索引同步重写、DELETE 索引与表页同步维护。随后还可以用 `sqlite3 "$lab/write.db" "SELECT id FROM t WHERE v='c!';"` 验证查询索引结果为 3。只有在测试目录不再使用时才清理实验文件。
+打开官方 SQLite 前上一条 mini-sqlite CLI 已正常退出并检查了交接条件。官方执行完整性检查得到 ok，且 SELECT 给出的行与 mini-sqlite 一致。这个实验同时覆盖了 INSERT 列位置映射、自动 rowid、UPDATE 拼接、唯一索引同步重写、DELETE 索引与表页同步维护。随后还可以用 `sqlite3 -batch -bail -init /dev/null "$lab/write.db" "SELECT id FROM t WHERE v='c!';"` 验证查询索引结果为 3。只有在测试目录不再使用时才清理实验文件。
 
 对照两种反例：如果写表后忘记写索引，扫描原始表可能依然返回 2 和 3，但 `PRAGMA integrity_check` 会报告索引条目缺失；如果索引中的 rowid 仍是旧 rowid，则索引回表可能错误返回另一行。由此得到一个通用的数据库工程测试原则：对于多个冗余物理结构上的逻辑变更，仅测试 SELECT 全表扫描不足以证明一致性；还要独立验证索引读路径和完整性不变量。
 
@@ -1462,14 +1436,15 @@ ok
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch15`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch15`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch15
 cargo test --offline --locked --test chapter_15
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_15.rs`：
+下面是 `ch15` 中的 `tests/chapter_15.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -1539,4 +1514,9 @@ fn project_last_assignment_before_not_null_and_update_short_row() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

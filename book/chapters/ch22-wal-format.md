@@ -1,5 +1,7 @@
 # 第 22 章：WAL 预写日志格式、提交边界帧与崩溃索引重建
 
+> **运行版本**　章末独立实验使用 `ch22`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 > **本章目标**：上一章的 Rollback Journal 虽然坚如磐石，但它有三个难以逾越的天花板：每次提交需要 **4 次 `sync`**（含日志清理屏障）、往主 `.db` 做大量**随机写**、以及写主库期间**读写完全互斥**。本章将介绍现代嵌入式与云原生数据库的吞吐利器——**WAL（Write-Ahead Logging）**，完整推导 `MSWAL001` 的 32 字节文件头、24 字节帧头、`db_pages_on_commit > 0` 原子提交边界、累积 CRC32 校验链与 `salt` 代际防串帧机制，并深度复盘我们在 WAL 落地过程中真实踩中的两个 **P0 级严重缺陷（P0-1 与 P0-2）**。
 
 ---
@@ -299,6 +301,15 @@ pub fn frame_offset(frame_no: u64) -> u64 {
 ```rust
 // src/transaction/wal/recovery.rs
 pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -> Result<()> {
+    // A failed read or barrier must leave the caller's index untouched so
+    // that retrying recovery cannot publish or duplicate unconfirmed frames.
+    let mut recovered = WalState::new(state.db_pages_at_commit);
+    scan_wal(wal_storage, &mut recovered)?;
+    *state = recovered;
+    Ok(())
+}
+
+fn scan_wal(wal_storage: &dyn Storage, state: &mut WalState) -> Result<()> {
     let wal_len = wal_storage.len()?;
     if wal_len == 0 {
         // A previous TRUNCATE may have succeeded only in the OS cache. Before
@@ -400,9 +411,11 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
     };
     if wal_len > valid_len {
         wal_storage.set_len(valid_len)?;
-        wal_storage.sync()?;
     }
-    Ok(())
+    // Even a complete, checksum-valid commit can exist only in the OS
+    // cache after a failed sync. Make the whole prefix durable before
+    // publishing it: a torn checkpoint must be recoverable from this WAL.
+    wal_storage.sync()
 }
 ```
 
@@ -412,10 +425,17 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
 
 因此打开时连空 WAL 也要执行 `sync()`。同步失败就停止打开。还有一个易混淆的情形，第一次追加仅写出合法的 32 字节头。扫描确认没有提交帧后要把该头一起清掉并同步，否则回滚模式下一次崩溃会留下两个非空日志。完整坏帧与无法判定先后的双日志继续保留并报错。
 
-看看 `pending` 缓冲区如何优雅地处理各种崩溃尾部形态：
+### 为什么完整的提交帧也需要同步
+
+本机故障注入测试 `wal_reopen_checkpoint_ok` 先确认 A=2、B=0，再将两者一起改为 1，并让 WAL 的提交同步失败。此时缓存里可以读到一整笔校验正确的事务，磁盘上却只保留了旧的 A=2。如果立刻回写主库，断电后重放旧 WAL 就会把 A 单独改回 2。
+
+恢复器先在临时 `WalState` 中构建索引，验证完提交边界后同步整个有效前缀。同步失败时不发布索引，也不允许写回主库。这样即使下一次检查点只写了一半，仍有完整的恢复依据。在 `ch24` 可运行 `cargo test --offline --locked --test v6_recovery -- --nocapture` 观察两条路径。
+
+下表列出扫描时的处理顺序。
 
 | 磁盘上的 WAL 尾部异常形态 | 扫描器判定逻辑 | 恢复后文件与索引结果 |
 | :--- | :--- | :--- |
+| 完整且校验正确的提交前缀 | 可能仅在系统缓存中 | 同步成功再发布临时索引，失败则拒绝打开 |
 | 文件长度为 `0B` | 上次截断可能未同步 | 同步空 WAL 成功后才能使用主库 |
 | 只有合法头或已验证但无提交的帧 | 没有已提交页 | 清零长度并同步，避免下次启动时出现两套非空日志 |
 | 非空且不足 32B 的头 | 无法区分首次追加撕裂与历史日志被截短 | `Error::Corrupt`，保留原字节 |
@@ -827,16 +847,34 @@ fn wal_recovery_truncates_uncommitted_and_torn_trailing_frames() {
 4. **Group Commit（组提交）构想**：
    目前 `WalEngine::commit_pages` 每次提交调一次 `wal_storage.sync()`。在高并发多线程写入场景下，如果在 `write_lock` 排队等待的 5 个写事务把各自的帧连续写入 `-mini-wal` 后，合并成**一次** `wal_storage.sync()` 再一起返回成功，写吞吐量（TPS）能提升多少？实现 Group Commit 时，`db_pages_on_commit` 应该打在哪些帧上？
 
+<!-- measured:22 -->
+
+**本机实测**　两台引擎各自建库，核对最后一条查询。这里保留 Rust 的列标题。
+
+```sql
+PRAGMA journal_mode=WAL;
+CREATE TABLE t(x); INSERT INTO t VALUES(1),(2);
+SELECT SUM(x) AS total FROM t;
+```
+
+```text
+total
+3
+```
+
+<!-- end:22 -->
+
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch22`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch22`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch22
 cargo test --offline --locked --test chapter_22
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_22.rs`：
+下面是 `ch22` 中的 `tests/chapter_22.rs` 全文。
 
 ```rust
 use mini_sqlite::transaction::wal::WalHeader;
@@ -855,4 +893,9 @@ fn decode_checksummed_header() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

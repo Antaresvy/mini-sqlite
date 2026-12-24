@@ -1,5 +1,7 @@
 # 第 12 章：递归下降与 Pratt 表达式语法分析器
 
+> **运行版本**　章末独立实验使用 `ch12`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 第 11 章的词法分析器已经把一维 SQL 文本切分成了带有精确行列与字节跨度的 `Vec<SpannedToken>`。但扁平的 Token 序列里还没有结构——编译器并不知道 `1 + 2 * 3` 应该先算乘法，也不知道 `NOT a IS NULL AND b = 1` 中 `NOT` 到底修饰 `a` 还是修饰整个 `a IS NULL`。
 
 本章我们将构建 SQL 编译器的第二道核心关卡：**语法分析器（Parser）**，由 `src/sql/ast.rs`（强类型抽象语法树）和 `src/sql/parser.rs`（混合解析引擎）共同构成：
@@ -24,11 +26,13 @@ SELECT 'a' || 'b' = 'ab';          -- 1 (|| 优先级高于 =)
 CREATE TABLE t_rowid(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE t_intpk(id INT PRIMARY KEY, name TEXT);
 CREATE TABLE t_uniq(id INTEGER PRIMARY KEY, email TEXT UNIQUE);
-SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema;
+SELECT type, name, tbl_name, rootpage, coalesce(sql,'') FROM sqlite_schema ORDER BY rowid;
 SQL
 ```
 
-实验 2 的输出往往让很多资深开发者大吃一惊：
+<!-- measured:12 -->
+
+**本机实测**　第 12.1 节实验 2 的 SQLite 目录记录。
 
 ```text
 table|t_rowid|t_rowid|2|CREATE TABLE t_rowid(id INTEGER PRIMARY KEY, name TEXT)
@@ -37,6 +41,9 @@ index|sqlite_autoindex_t_intpk_1|t_intpk|4|
 table|t_uniq|t_uniq|5|CREATE TABLE t_uniq(id INTEGER PRIMARY KEY, email TEXT UNIQUE)
 index|sqlite_autoindex_t_uniq_1|t_uniq|6|
 ```
+
+<!-- end:12 -->
+
 
 看到了吗？在 SQLite 规范里：
 - **只有精确写为单列 `INTEGER PRIMARY KEY`**（而不是 `INT PRIMARY KEY`！）才是 Table B+Tree 原生 `rowid` 的别名，**不生成任何额外索引页**；
@@ -572,6 +579,101 @@ cargo test --offline --locked --test identifier_regression
 
 前一命令覆盖两个原样保留的 v4 反例，后一命令扩展到名称位置的多组关键字、引用、内部转义、Unicode 与外部文件重开。兼容性边界更严格：SQLite 完整文法会在某些位置允许裸关键字变成名称，本项目不实现这一回退机制，仅明确要求引用它们。旧数据库中的这类裸关键字定义可拒绝打开，但不能被错误解释后继续写入。
 
+### 类型声明的原始拼写是 SQL 语义的一部分
+
+Lexer 跳过注释，不意味着 Parser 可以将类型 token 以空格连接后替代原始声明。SQLite 的声明类型来自起始到最终语法 token 之间的原始文本：`FOO /* TEXT */ BAR` 中的 TEXT 参与亲和性判定，`FOO /* TEXT */` 的 TEXT 在最后一个类型 token 之后，不参与判定。参数中的空格及注释也必须保留；仅检查参数是一个或两个合法数字，而不重建其拼写。
+
+位于开头的单个非空引用类型使用解码后的名称，并保留其中的首尾空格。`"INTEGER "` 类型具有整数亲和性，但不是精确的 INTEGER rowid 别名。当前版本拒绝以引用类型起首并含多个名称或参数，以及解码为空或纯空白的引用类型（`""`、`" "`、`[]`、双反引号空名）；它们不能和省略类型（BLOB affinity）混淆。这个拒绝是当前子集的兼容边界，不是 SQLite 本身的语法限制。否则可能因写入值的存储类错误而导致官方 SQLite 的索引完整性检查失败。
+
+最终 main 的实际 Parser 方法如下。注意记录 start/end 的同时依旧完整消费、验证语法，不能为了保存原始 span 而接受任意非法 token：
+
+```rust
+    fn parse_declared_type(&mut self) -> Result<String> {
+        let start = self.peek().span.start;
+        let first_quoted = match self.peek_tok() {
+            Token::QuotedIdent(name) => Some(name.clone()),
+            _ => None,
+        };
+        let mut parts = 0usize;
+        while self.peek_tok().is_identifier()
+            && !self.at_ddl_word("CONSTRAINT")
+            && !self.at_ddl_word("COLLATE")
+            && !self.at_unsupported_column_clause()
+        {
+            self.expect_ident()?;
+            parts += 1;
+        }
+        if parts == 0 {
+            return Ok(String::new());
+        }
+        let has_parameters = self.eat(&Token::LParen);
+        if has_parameters {
+            // Validate one or two signed numeric parameters without rebuilding
+            // the declaration: SQLite affinity sees its original SQL span.
+            for parameter in 0..2 {
+                if !self.eat(&Token::Minus) {
+                    self.eat(&Token::Plus);
+                }
+                let num = self.bump();
+                if !matches!(num.token, Token::Integer(_) | Token::Float(_)) {
+                    return Err(self.syntax_err("expected numeric type parameter"));
+                }
+                if parameter == 0 && self.eat(&Token::Comma) {
+                    continue;
+                }
+                break;
+            }
+            self.expect(&Token::RParen, "')' after type parameters")?;
+        }
+        if let Some(name) = first_quoted {
+            // A single quoted type is dequoted as one name, preserving its
+            // whitespace. SQLite's dequoting of a larger span can discard
+            // trailing tokens; do not guess its affinity or rowid alias.
+            // Also reject an explicitly empty/space-only quoted type: unlike
+            // an omitted type it has NUMERIC affinity, not BLOB.
+            if parts != 1 || has_parameters || name.trim().is_empty() {
+                return Err(Error::UnsupportedFeature(
+                    "complex or empty quoted column type".into(),
+                ));
+            }
+            return Ok(name);
+        }
+        // SQLite derives affinity from the raw declared-type span up to the
+        // final grammar token, including interior comments and whitespace.
+        // A comment after the last type token is not part of the declaration.
+        let end = self.tokens[self.pos - 1].span.end;
+        Ok(self.src[start..end].to_owned())
+    }
+```
+
+以下实验使用最终 main，先由 Rust 创建库，明确正常关闭后，用官方 SQLite 查询真实磁盘内容与完整性：
+
+```bash
+lab=$(mktemp -d)
+db="$lab/affinity.db"
+cargo run --offline --locked -q -- "$db" "CREATE TABLE t(
+  a FOO /* TEXT */ BAR,b FOO /* TEXT */,c \"INTEGER \",d FOO(1 /* TEXT */));
+  INSERT INTO t VALUES('001','001','001','001');"
+sqlite3 -init /dev/null -list "$db" '
+  SELECT typeof(a),quote(a),typeof(b),quote(b),typeof(c),quote(c),typeof(d),quote(d) FROM t;
+  PRAGMA integrity_check;'
+```
+
+**本机实测**（SQLite 3.55.0）：四列的存储类和值与官方新建库完全相同；最后一行是磁盘完整性检查。
+
+```text
+text|'001'|integer|1|integer|1|text|'001'
+ok
+```
+
+再运行：
+
+```bash
+cargo test --offline --locked --test v6_type_affinity_edges
+```
+
+五项回归覆盖中间及尾部注释、引用特殊类型的成功或明确拒绝、空类型与省略类型，以及打开外部数据库后继续更新和建索引。禁止把复杂类型猜成某种亲和性后继续写入不确定的库。
+
 ### 索引定义的唯一性来自结构位置
 
 CREATE INDEX 和 CREATE UNIQUE INDEX 的分歧由 parse_create 的开头决定：先吃 CREATE，然后只在紧接该 token 的位置消费可选 Token::Unique。词法分析器已经去掉注释、识别出标识符，所以索引叫 `nonunique_idx`、名字带空格 `"ordinary UNIQUE"`，或使用 `CREATE /* UNIQUE */ INDEX` 时，unique 都为 false。
@@ -892,7 +994,7 @@ fn infix_binding_power(tok: &Token) -> Option<(BinaryOp, u8, u8)> {
         }
         let is_rowid_alias = col.primary_key
             && pk_count == 1
-            && col.declared_type.trim().eq_ignore_ascii_case("INTEGER");
+            && col.declared_type.eq_ignore_ascii_case("INTEGER");
         if col.unique || (col.primary_key && !is_rowid_alias) {
             return Err(Error::UnsupportedFeature(format!(
                 "implicit autoindex for UNIQUE or non-rowid PRIMARY KEY on '{}.{}' is not supported (use INTEGER PRIMARY KEY or CREATE UNIQUE INDEX)",
@@ -952,17 +1054,18 @@ fn parser_precedence_and_raw_sql_capture() {
 
 > **🔬 动手与 sqlite3 互测：验证 `raw_sql` 与隐式 Autoindex 拦截**
 > ```bash
-> rm -f /tmp/parse_test.db
+> lab=$(mktemp -d)
+> db="$lab/parse_test.db"
 > # 1. 合法的 INTEGER PRIMARY KEY 建表，检查 sqlite_schema 中的 raw_sql
-> cargo run --quiet -- /tmp/parse_test.db "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
-> sqlite3 /tmp/parse_test.db "SELECT sql FROM sqlite_schema WHERE name='users';"
+> cargo run --quiet -- "$db" "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+> sqlite3 "$db" "SELECT sql FROM sqlite_schema WHERE name='users';"
 > # 2. 尝试 INT PRIMARY KEY，确认被明确拒绝而非静默生成损坏库
-> cargo run --quiet -- /tmp/parse_test.db "CREATE TABLE bad(id INT PRIMARY KEY);"
+> cargo run --quiet -- "$db" "CREATE TABLE bad(id INT PRIMARY KEY);"
 > # 3. 验证复杂优先级表达式计算结果与官方 sqlite3 一致
-> cargo run --quiet -- /tmp/parse_test.db "SELECT 1 + 2 * 3, NOT NULL IS NULL, 'a' || 'b' = 'ab';"
+> cargo run --quiet -- "$db" "SELECT 1 + 2 * 3, NOT NULL IS NULL, 'a' || 'b' = 'ab';"
 > sqlite3 :memory: "SELECT 1 + 2 * 3, NOT NULL IS NULL, 'a' || 'b' = 'ab';"
 > ```
-> 第 2 条命令会返回清晰的 `UnsupportedFeature` 提示；第 3 条命令两端输出完全一致：`7|0|1`。
+> INT PRIMARY KEY 建表命令预期退出码为 1，返回清晰的 `UnsupportedFeature`；最后两条查询的结果行一致：`7|0|1`。Rust CLI 还打印了 `expr|expr|expr` 列名行，不能拿整段 stdout 做相等断言。
 
 ---
 
@@ -980,7 +1083,7 @@ fn parser_precedence_and_raw_sql_capture() {
 
 1. **支持 `BETWEEN ... AND ...` 运算符**：在 Pratt 解析循环中，`BETWEEN` 是一个特殊的“三元中缀运算符”（`x BETWEEN lo AND hi`），且其内部的 `AND` 不能被外层逻辑 `AND` 抢走！试思考：解析 `lo` 时应该传入多大的 `min_bp`（提示：高于 `BinaryOp::And` 的 `20`）？
 2. **支持 `IN (v1, v2, ...)` 与 `NOT IN (...)`**：在 `parse_expr` 的后缀循环中，参考 `IS [NOT] NULL` 的实现，添加对 `IN` 列表表达式的解析。
-3. **支持一元正号 `+x`**：目前 `parse_expr` 支持一元 `-x`（`bp = 70`），请补充一元 `+x` 的解析，并在 SQLite 中思考：`SELECT +'42';` 在 SQLite 里是原样返回字符串还是做数值转换？（提示：先用官方 `sqlite3` 验证！）
+3. **研究已支持的一元正号 `+x`**：当前 `parse_expr` 已能构造 UnaryOp::Plus。比较 `SELECT +'42';` 与 `SELECT -'42';`，并通过官方 SQLite 的 `typeof(+'42')` 观察一元正号为何保留文本类型；尝试设计同时覆盖不同存储类和嵌套运算符的回归用例。
 
 ### PRAGMA 参数的上下文
 
@@ -988,14 +1091,15 @@ fn parser_precedence_and_raw_sql_capture() {
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch12`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch12`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch12
 cargo test --offline --locked --test chapter_12
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_12.rs`：
+下面是 `ch12` 中的 `tests/chapter_12.rs` 全文。
 
 ```rust
 use mini_sqlite::sql::{Statement, parse_one_statement};
@@ -1048,6 +1152,23 @@ fn comparison_before_equality() {
         }
     ));
 }
+
+#[test]
+fn declared_type_retains_sql_span_and_rejects_unsound_quoted_forms() {
+    let Statement::CreateTable(table) =
+        parse_one_statement("CREATE TABLE t(x FOO /* TEXT */ BAR)").unwrap()
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(table.columns[0].declared_type, "FOO /* TEXT */ BAR");
+    assert!(parse_one_statement(r#"CREATE TABLE t(x "FOO" "TEXT")"#).is_err());
+    assert!(parse_one_statement(r#"CREATE TABLE t(x "")"#).is_err());
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

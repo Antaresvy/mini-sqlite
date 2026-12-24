@@ -1,5 +1,7 @@
 # 第 8 章：`sqlite_schema` 自举与数据库元数据目录
 
+> **运行版本**　章末独立实验使用 `ch8`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 上一章末尾，我们已经用 `scan_table_all(&pager, PageId::ROOT)` 窥见了 SQLite 最优雅的“自举（Bootstrap）”魔法：**整个数据库的元信息（所有表、索引、视图、触发器的名字、根页号和建表 SQL），本身就存放在 Page 1 上的一张普通 Table B+Tree 里！** 这张内置系统表就是 `sqlite_schema`（在旧版 SQLite 中又称 `sqlite_master`）。
 
 本章我们将完成 **M1 里程碑（只读兼容官方 `sqlite3`）的最后一块拼图**：在 `src/catalog/{table,index,schema}.rs` 中构建内存元数据目录 `Catalog`，精确实现 SQLite 的 5 条类型亲和度（`TypeAffinity`）判定规则，厘清极其容易踩坑的 `INTEGER PRIMARY KEY` 与 `INT PRIMARY KEY` 差异，并建立严格的 **Fail-Safe 兼容性防线**——遇到 `WITHOUT ROWID`、`AUTOINCREMENT`、`TRIGGER`、`VIEW`、`STRICT`、`CHECK`、`DEFAULT`、`GENERATED` 或复合主键时，绝不静默误读或破坏数据，而是以清晰的 `Error::UnsupportedFeature` 礼貌拒绝！
@@ -546,7 +548,7 @@ pub fn parse_create_table_ddl(
     let mut columns = Vec::with_capacity(stmt.columns.len());
     for col in stmt.columns {
         let is_rowid_alias =
-            col.primary_key && col.declared_type.trim().eq_ignore_ascii_case("INTEGER");
+            col.primary_key && col.declared_type.eq_ignore_ascii_case("INTEGER");
         if col.unique || (col.primary_key && !is_rowid_alias) {
             return Err(Error::UnsupportedFeature(format!(
                 "implicit autoindex for '{}.{}' is not supported",
@@ -765,10 +767,9 @@ mod tests {
 > **🔬 动手与 sqlite3 互测：亲眼观察 `INT PRIMARY KEY` 生成的隐式自动索引**
 > 在终端执行以下命令，直观对比 `INTEGER PRIMARY KEY` 与 `INT PRIMARY KEY` 在 `sqlite_schema` 中的差异：
 > ```bash
-> sqlite3 :memory: "
+> sqlite3 -box :memory: "
 >   CREATE TABLE t_integer(id INTEGER PRIMARY KEY, v TEXT);
 >   CREATE TABLE t_int(id INT PRIMARY KEY, v TEXT);
->   .mode box
 >   SELECT type, name, tbl_name, rootpage, coalesce(sql, '<NULL>') AS sql FROM sqlite_schema;
 > "
 > ```
@@ -812,16 +813,35 @@ mod tests {
 4. **动手把官方库里的任意表打印成漂亮表格**：
    结合第 7 章和第 8 章，写一个小工具函数：给定任意官方 `sqlite3` 文件路径，调用 `Catalog::load()` 列出所有表，然后对每张表调用 `scan_table_all()`，当 `table.rowid_alias_col == Some(idx)` 时把 `rowid` 填回 `cols[idx]`，打印出与 `sqlite3 .mode box` 一模一样的表头与行数据！
 
+### 类型名中的空格会改变表结构
+
+在最终 `main` 运行 `cargo test --offline --locked --test v6_sql quoted_type_with_trailing_space`。`"INTEGER "` 中的末尾空格属于引号内的类型名。它仍具有整数亲和性，但没有精确匹配 `INTEGER`，所以不能省略普通主键的隐式索引。本引擎尚未实现这种索引，建表和目录加载都会拒绝它。
+
+同一个 Parser 将原始声明类型的 span 交给 Catalog，例如 `FOO /* TEXT */ BAR` 的中间注释参与 SQLite 的字符串亲和性判定，`FOO /* TEXT */` 的尾随注释却不在类型 span 中。对单个非空引用类型保留解码后的精确拼写；复杂或空引用类型明确拒绝，不能用 trim、拼接 token 或猜测亲和性再继续写库。详见第 12 章新增实测及 `main` 中的 `cargo test --offline --locked --test v6_type_affinity_edges`，其中包含重开外部文件、写入与索引完整性检查。
+
+<!-- measured:8 -->
+
+**本机实测**　将目录表投影为类型、名称和根页号，按根页号排序。
+
+```text
+table|t_integer|2
+table|t_int|3
+index|sqlite_autoindex_t_int_1|4
+```
+
+<!-- end:8 -->
+
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch8`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch8`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch8
 cargo test --offline --locked --test chapter_08
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_08.rs`：
+下面是 `ch8` 中的 `tests/chapter_08.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -874,4 +894,9 @@ fn catalog_materializes_short_records_after_add_column() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

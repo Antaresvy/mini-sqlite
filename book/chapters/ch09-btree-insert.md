@@ -1,6 +1,8 @@
 # 第 9 章：Table B+Tree 插入与 3-Way 分裂算法
 
-经过前八章的厚积薄发，我们的 `mini-sqlite` 已经能丝滑读取官方 `sqlite3` 生成的任意复杂只读数据库。从本章开始，我们正式跨入 **M2 里程碑：可写存储引擎**！
+> **运行版本**　章末独立实验使用 `ch9`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
+经过前八章的厚积薄发，我们的 `mini-sqlite` 已经可以读取本书支持的 SQLite 文件格式子集（包括测试覆盖的多级表树和溢出载荷）；不支持的格式和 schema 仍会被拒绝。从本章开始，我们正式跨入 **M2 里程碑：可写存储引擎**！
 
 写 B+Tree 最难的不是把一条记录塞进有空位的叶页，而是**当 4096 字节叶页放不下新记录时如何分裂（Split）**，以及**如何把分裂逐层向上传播直到根节点下沉长高**。更令人拍案叫绝的是：教科书里“一分为二（2-Way Split）”的 B+Tree 算法，在 SQLite 这种支持**变长记录**的真实数据库里竟然是**数学上不成立的**！
 
@@ -622,25 +624,26 @@ fn partition_table_interior(children: &[PageId], keys: &[RowId]) -> Result<Inter
 
 ## 9.8 动手与官方 `sqlite3` 双向互测
 
-从这一章开始，我们的互测从“单向读官方库”升级为**真正的双向硬核互测**：由 `mini-sqlite` 写入包含 3-Way 分裂、多级内部页分裂与溢出大行的完整 `.db` 文件，然后**交给官方 `sqlite3` 执行 `PRAGMA integrity_check;` 接受最严苛的工业级格式审计**！
+先用 Rust 写一棵表树，再把文件交给本机 SQLite 检查。这个实验在 `main` 的仓库根目录运行，脚本只向新建的临时目录写入数据。
 
-> **🔬 动手与 sqlite3 互测：用官方 `sqlite3 PRAGMA integrity_check` 审计我们的 3-Way 分裂！**
-> 你可以在集成测试或临时脚本中执行以下验证流程：
-> 1. 用 `mini-sqlite` 创建一张表并依次插入 `rowid = 1`（1800B）、`rowid = 3`（1800B）、`rowid = 2`（3000B），再继续插入 500 条含 6000B 溢出大文本的行，触发多级叶页与内部页分裂；
-> 2. 落盘后在终端调用官方 `sqlite3` 验尸：
-> ```bash
-> sqlite3 /tmp/mini_insert_test.db "
->   PRAGMA integrity_check;
->   SELECT count(*), min(id), max(id) FROM items;
-> "
-> ```
-> 如果输出第一行干干净净地写着 **`ok`**，且 `count(*)`、`min(id)`、`max(id)` 与插入数据丝毫不差，就说明我们的：
-> - 100 字节文件头（`db_size_pages`、`file_change_counter`）、
-> - 4 字节最小槽位、
-> - Overflow 精确阈值链、
-> - 3-Way 分裂与 `TableInterior` 路由不变量、
-> - 根页下沉与 Page 1 保护
-> 已经全部通过了全球最严格嵌入式数据库的二进制审核！
+```bash
+python3 book/verify_labs.py
+```
+
+插入主键 1、3、2，正文长度分别为 1800、1800、3000 字节。按键排列时中间的大行与左右任意一行都不能同页。脚本在此时读取 `dbstat`，然后按键 4 到 503 分批追加 500 条 6000 字节文本，逐次检查交接结果。最后用 `PRAGMA integrity_check` 和 `SELECT count(*),min(id),max(id) FROM items` 核对文件。
+
+<!-- measured:9 -->
+
+**本机实测**　前三行触发分裂后的页分布，以及追加 500 行后 SQLite 的完整性检查、行数、最小键和最大键。
+
+```text
+internal|1
+leaf|3
+ok
+503|1|503
+```
+
+<!-- end:9 -->
 
 ---
 
@@ -684,14 +687,15 @@ fn partition_table_interior(children: &[PageId], keys: &[RowId]) -> Result<Inter
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch9`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch9`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch9
 cargo test --offline --locked --test chapter_09
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_09.rs`：
+下面是 `ch9` 中的 `tests/chapter_09.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -724,4 +728,9 @@ fn n_way_split() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

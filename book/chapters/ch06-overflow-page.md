@@ -1,11 +1,13 @@
 # 第 6 章：Overflow Page 溢出页链与精确阈值数学
 
+> **运行版本**　章末独立实验使用 `ch6`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 上一章结尾我们留下了一个尖锐的问题：一个标准 4096 字节的 `TableLeaf` 槽页，扣除 8 字节页头和 2 字节指针后，最多只能容纳 `4086` 字节的单个 Cell。如果用户插入一篇 10KB 的 Markdown 文章、一张 200KB 的缩略图 BLOB，或者对一个 1200 字节的长 URL 字段建立索引，B-Tree 页面该怎么办？
 
 答案是 **Overflow Page（溢出页链）**。本章我们将深入 SQLite 规范中最容易写错、也是字节级兼容性成败关键的**本地载荷阈值数学公式**（精确到 1 字节的 `X = 4061`、`X = 1002` 与 `M = 489`），亲手推导官方真实案例（1204 字节索引记录为何精确拆成 `489B 本地 + 715B 溢出`），并在 `src/storage/overflow.rs` 中实现带 OOM 物理容量拦截与环路防御的溢出链读取器 `read_payload()`。
 
 > **📌 里程碑边界说明（M1 只读兼容 → M2 写路径）**：
-> 按照本书渐进式里程碑节奏，本章聚焦于 **Overflow 磁盘格式数学、阈值计算 `compute_local_payload_len()` 以及安全读取与拼接 `read_payload()`**——有了它们，第 7 章就能无损读取官方 `sqlite3` 生成的任意超大行与多级 B-Tree！而溢出页的分配写入 `store_overflow_payload()` 与回收释放 `free_overflow_chain()` 需要依赖 Freelist 页面分配器，我们将在 **第 9 章（B-Tree 插入分裂）** 与 **第 10 章（删除合并与 Freelist）** 中完整展开其写路径。
+> 按照本书渐进式里程碑节奏，本章聚焦于 **Overflow 磁盘格式数学、阈值计算 `compute_local_payload_len()` 以及安全读取与拼接 `read_payload()`**——有了它们，第 7 章就能无损读取官方 `sqlite3` 生成的支持范围和载荷资源上限内的大行与多级 B-Tree！而溢出页的分配写入 `store_overflow_payload()` 与回收释放 `free_overflow_chain()` 需要依赖 Freelist 页面分配器，我们将在 **第 9 章（B-Tree 插入分裂）** 与 **第 10 章（删除合并与 Freelist）** 中完整展开其写路径。
 
 ---
 
@@ -15,7 +17,7 @@
 
 ### 反例 1：允许单个 Cell 跨连续多页存放
 
-如果把 10KB 记录直接平铺在连续的 3 个物理页上，整个 B-Tree 的“定长页”抽象瞬间瓦解——分页缓存（Pager）、槽页指针偏移、页分裂算法以及 WAL 帧格式（每帧严格 4096 字节）全部要推倒重来。
+如果把 10KB 记录直接平铺在连续的 3 个物理页上，整个 B-Tree 的“定长页”抽象瞬间瓦解——分页缓存（Pager）、槽页指针偏移、页分裂算法以及 WAL 帧格式（每帧包含一个 4096 字节页镜像，另有帧头）全部要推倒重来。
 
 ### 反例 2：只要超过阈值，就把整条 Payload 全部搬到溢出页，本地留 0 字节
 
@@ -58,7 +60,7 @@ SQLite 的解法兼顾了“高扇出”与“前缀局部性”：
    *直觉解释*：$\frac{32}{255} \approx \frac{1}{8}$，扣除 12 字节页头和约 23 字节的 Cell 头部与指针开销后，即使每条记录都溢出，一个 4096 字节的 B-Tree 页至少也能放下约 8 条记录的本地前缀。
 3. **Table B-Tree Leaf (`0x0D`) 最大本地载荷阈值 $X_{\text{table}}$**：
    $$X_{\text{table}} = U - 35 = 4096 - 35 = 4061\text{ 字节}$$
-   *直觉解释*：表叶页允许一条大记录尽量独享整页而不必溢出——扣除 8B 页头 + 2B 指针 + 最多 9B `payload_len` varint + 最多 9B `rowid` varint + 4B 预留安全余量，正好是 `U - 35 = 4061` 字节！
+   *直觉解释*：表叶页允许一条大记录尽量独享整页而不必溢出。规范直接规定 `U - 35`，为页头、指针、长度和行号等元数据留出余量；这里不能用单独一条 Cell 的实际开销反推或改写这个固定阈值。
 4. **Index B-Tree Leaf (`0x0A`) 与 Interior (`0x02`) 最大本地载荷阈值 $X_{\text{index}}$**：
    $$X_{\text{index}} = \left\lfloor \frac{(U - 12) \times 64}{255} \right\rfloor - 23 = \left\lfloor \frac{4084 \times 64}{255} \right\rfloor - 23 = \left\lfloor \frac{261376}{255} \right\rfloor - 23 = 1025 - 23 = 1002\text{ 字节}$$
    *直觉解释*：$\frac{64}{255} \approx \frac{1}{4}$！SQLite 强制保证**每个索引页（尤其是索引内部页）至少能容纳 4 条 Cell**，从而确保索引 B-Tree 的最小扇出度，避免索引树严重失衡。
@@ -95,7 +97,7 @@ $$\text{local\_len} = \begin{cases} P, & \text{if } P \le X \text{（无溢出�
    - 因此整个索引 Record 总长度：
      $$P = 1\text{ (hdr\_len)} + 2\text{ (st\_body)} + 1\text{ (st\_rowid)} + 1200\text{ (body)} + 0\text{ (rowid=1)} = 1204\text{ 字节}$$
 2. **在 Table Leaf (`0x0D`) 中存放这条记录**：
-   - 表 Record 长度约 `1203` 字节（`INTEGER PRIMARY KEY` 在表 Record 中存为 `NULL`，Serial Type `0` 占 1B，Header 占 4B，总计 `1204` 或 `1203` 字节）。
+   - 表 Record 长度恰为 `1204` 字节：`INTEGER PRIMARY KEY` 在表 Record 中用 `NULL` 占位，Serial Type `0` 占 1B；文本 Serial Type 占 2B，加上 1B 头长 Varint，Header 共 4B，正文 1200B。
    - 因为 $P \le X_{\text{table}} = 4061$，**不触发溢出**，`local_len = P`，`has_overflow = false`！
 3. **在 Index Leaf (`0x0A`) 中存放这条 `P = 1204` 字节的索引记录**：
    - 因为 $1204 > X_{\text{index}} = 1002$，**触发溢出**！
@@ -112,7 +114,7 @@ $$\text{local\_len} = \begin{cases} P, & \text{if } P \le X \text{（无溢出�
 
 | 场景示例 | 页类型 | 总载荷 $P$ | 阈值 $X$ | 余数 $K$ | 本地字节 `local_len` | 溢出字节 | 溢出页数 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 普通短表行 | `TableLeaf` | 1203 | 4061 | — | 1203 | 0 | 0 |
+| 1200B 文本表行 | `TableLeaf` | 1204 | 4061 | — | 1204 | 0 | 0 |
 | 1200B 文本索引行 | `IndexLeaf` | 1204 | 1002 | 1204 (> X) | **489** | **715** | 1 |
 | 刚好省 1 页的表行 | `TableLeaf` | 4600 | 4061 | 508 (≤ X) | **508** | **4092** | 1 |
 | 10KB 大表行 | `TableLeaf` | 10000 | 4061 | 1816 (≤ X) | **1816** | **8184** | 2 |
@@ -417,7 +419,7 @@ if total_len <= local_bytes.len() {
 
 ## 6.7 单元测试与官方 `sqlite3` 实测互验
 
-以下是 `src/storage/overflow.rs` 中经过编译验证的完整单元测试，覆盖了全部阈值断言、1204B 索引案例、10KB 读写往返、Freelist 回收以及自引用溢出环路拦截：
+以下是 `src/storage/overflow.rs` 中经过编译验证的完整单元测试，覆盖了全部阈值断言、1204B 索引案例、另一个独立的 1203B 表载荷示例（不是上一节 1200B 文本生成的 Record）、10KB 读写往返、Freelist 回收以及自引用溢出环路拦截：
 
 ```rust
 // src/storage/overflow.rs
@@ -496,33 +498,49 @@ mod tests {
 > 在终端中执行以下命令，让官方 `sqlite3` 真正写出一张带索引的 1200 字节文本表，并查看页数与溢出页指针：
 >
 > ```bash
-> rm -f /tmp/ovf_demo.db
-> sqlite3 /tmp/ovf_demo.db "
+> lab=$(mktemp -d)
+> db="$lab/ovf_demo.db"
+> sqlite3 -init /dev/null "$db" "
 >   PRAGMA page_size=4096;
 >   CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT);
 >   CREATE INDEX idx_body ON docs(body);
 >   INSERT INTO docs VALUES (1, printf('%01200d', 42));
 >   SELECT name, rootpage FROM sqlite_schema;
 >   PRAGMA page_count;
+>   SELECT name,pagetype,pageno,payload FROM dbstat
+>     WHERE name IN ('docs','idx_body') ORDER BY pageno;
 > "
 > ```
 >
 > 你会看到 `PRAGMA page_count` 输出 **4**！为什么只有 1 行 1200 字节的数据却占了 4 个 4KB 页面？
 > - **Page 1**：`sqlite_schema` 根页；
-> - **Page 2**：`docs` 表叶页（`1203B <= 4061B`，完全本地存放，无溢出）；
+> - **Page 2**：`docs` 表叶页（`1204B <= 4061B`，完全本地存放，无溢出）；
 > - **Page 3**：`idx_body` 索引叶页（`1204B > 1002B`，本地只放了 **489 字节**，末尾 4 字节指向 **Page 4**！）；
 > - **Page 4**：`idx_body` 的溢出页，前 4 字节为 `00 00 00 00`（链尾），紧接着正是第 490~1204 字节的剩余 **715 字节**，末尾以 ASCII `'4'` `'2'`（`0x34 0x32`）收尾！
 >
-> 你可以用 `xxd` 亲自验明正身：
+> 你可以用 `od` 亲自验明正身：
 > ```bash
 > # 查看 Page 4 前 16 字节（00 00 00 00 后接大量 '0' 即 0x30）
-> xxd -s $((3 * 4096)) -l 16 /tmp/ovf_demo.db
+> od -An -v -tx1 -j $((3 * 4096)) -N 16 "$db"
 > # 查看 Page 4 偏移 4 + 715 - 16 处，应当正好看到 "0000000000000042"！
-> xxd -s $((3 * 4096 + 4 + 715 - 16)) -l 16 /tmp/ovf_demo.db
+> od -An -v -tx1 -j $((3 * 4096 + 4 + 715 - 16)) -N 16 "$db"
 > ```
-> 当你在终端里亲眼看到 `3030 3030 3432` 精准落在字节偏移 `4 + 715` 处的那一刻，公式里那几个看似神秘的数字（`489`、`1002`、`4061`、`4092`）就彻底活过来了！
+> 当你在终端里亲眼看到 `3030 3030 3432` 精确出现在溢出页的有效载荷末端（它的结束偏移为 `4 + 715`，不包含终点）的那一刻，公式里那几个看似神秘的数字（`489`、`1002`、`4061`、`4092`）就彻底活过来了！
 
 ---
+
+<!-- measured:6 -->
+
+**本机实测**　dbstat 给出的对象、页类型、页号、载荷字节数，以及溢出数据末尾的 16 字节。
+
+```text
+docs|leaf|2|1204
+idx_body|leaf|3|489
+idx_body|overflow|4|715
+0000000000000042
+```
+
+<!-- end:6 -->
 
 ## 6.8 工程权衡、性能考量与常见陷阱
 
@@ -588,18 +606,19 @@ mod tests {
 3. **验证页大小推广公式**：
    假设未来你想支持 `PRAGMA page_size = 8192`（即 $U = 8192$），请代入本章公式手工算出新的 `OVERFLOW_CHUNK_CAPACITY`、`MIN_LOCAL_PAYLOAD`、`X_table` 和 `X_index`，并思考：如果 `page_size` 变成运行时动态配置，哪些 `const` 需要改成 `PageLayout` 结构体的方法？
 4. **用官方 `sqlite3` 探测多跳溢出链**：
-   用 `sqlite3` 插入一条 `zeroblob(20000)` 的记录，计算它需要多少个溢出页，然后用 `xxd` 顺着每页前 4 字节的 `next_overflow` 页号手动“跳”完整条链表，确认最后一页的前 4 字节恰好是 `00 00 00 00`。
+   用 `sqlite3` 插入一条 `zeroblob(20000)` 的记录，计算它需要多少个溢出页，然后用 `od` 顺着每页前 4 字节的 `next_overflow` 页号手动“跳”完整条链表，确认最后一页的前 4 字节恰好是 `00 00 00 00`。
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch6`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch6`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch6
 cargo test --offline --locked --test chapter_06
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_06.rs`：
+下面是 `ch6` 中的 `tests/chapter_06.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -630,4 +649,9 @@ fn read_only_overflow_reader() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

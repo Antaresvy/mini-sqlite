@@ -1,7 +1,7 @@
 # 第 16 章：Index B-Tree 深度剖析：为什么它不是 B+Tree？
 
 > **对应代码模块**：`src/storage/btree/index.rs`、`src/storage/btree/cell.rs`、`src/sql/comparison.rs`、`tests/review_reference_cases.rs`  
-> **对应教学标签**：`ch16`
+> **对应教学标签**：`ch16`。章末的阶段测试在此标签运行。正文的完整 CLI 与跨模块回归测试在 `ch24` 仓库根目录运行。
 
 ---
 
@@ -55,7 +55,7 @@
 在 `src/storage/btree/index.rs` 中，一条二级索引项的载荷就是一笔标准的 SQLite Record，把被索引的列按声明顺序依次排列，最后追加一个 `Value::Integer(rowid.get())` 作为唯一决胜列（Tie-breaker）。即便非唯一索引上有多行具有相同的列值，末尾的 `rowid` 也能保证整棵 Index B-Tree 中的每一个完整键都是全局唯一的：
 
 ```rust
-// src/storage/btree/index.rs (第 36-59 行)
+// src/storage/btree/index.rs
 pub fn encode_index_key(cols: &[Value], rowid: RowId) -> Result<Bytes> {
     let mut all = Vec::with_capacity(cols.len() + 1);
     all.extend_from_slice(cols);
@@ -85,7 +85,7 @@ pub fn decode_index_key(payload: &[u8]) -> Result<(Vec<Value>, RowId)> {
 二级索引可能是多列复合索引，且每一列可以独立声明 `ASC` 或 `DESC`（例如 `CREATE INDEX idx ON t(a ASC, b DESC)`）。在 `src/sql/comparison.rs` 中，`compare_index_key_slices` 严格按 SQLite 存储类全序 `NULL < Numeric < Text < Blob` 逐列比较，对标记为 `SortOrder::Desc` 的列翻转比较结果，而末尾的 `rowid` 决胜列保持默认的 `ASC`：
 
 ```rust
-// src/sql/comparison.rs (第 147-164 行)
+// src/sql/comparison.rs
 pub fn compare_index_key_slices(
     lhs: &[Value],
     rhs: &[Value],
@@ -113,7 +113,7 @@ pub fn compare_index_key_slices(
 仔细观察 `src/storage/btree/cell.rs` 中 `IndexInteriorCellRef` 的内存布局，你会发现 SQLite 设计者的神来之笔：
 
 ```rust
-// src/storage/btree/cell.rs (第 160-189 行, 240-247 行)
+// src/storage/btree/cell.rs
 pub struct IndexInteriorCellRef<'a> {
     pub left_child: PageId,
     pub payload_len: usize,
@@ -142,10 +142,10 @@ pub fn encode_index_interior_cell(left_child: PageId, leaf_cell_body: &[u8]) -> 
 
 ### 16.4.1 `IndexStackFrame` 状态机的核心不变量
 
-来看 `IndexStackFrame` 与 `IndexBtreeCursor` 的定义（`src/storage/btree/index.rs` 第 61-85 行）：
+来看 `IndexStackFrame` 与 `IndexBtreeCursor` 的定义（`src/storage/btree/index.rs`）：
 
 ```rust
-// src/storage/btree/index.rs (第 61-85 行)
+// src/storage/btree/index.rs
 #[derive(Debug)]
 struct IndexStackFrame {
     page_id: PageId,
@@ -178,7 +178,7 @@ pub struct IndexBtreeCursor {
 来看 `advance_after_current` 的完整实现——不到 40 行代码，精准实现了经典 B-Tree 的无遗漏中序状态机：
 
 ```rust
-// src/storage/btree/index.rs (第 246-286 行)
+// src/storage/btree/index.rs
 fn advance_after_current(&mut self, reader: &impl PageReader) -> Result<bool> {
     let Some(top) = self.stack.last_mut() else {
         self.exhausted = true;
@@ -232,7 +232,7 @@ fn advance_after_current(&mut self, reader: &impl PageReader) -> Result<bool> {
 1. 在每个 `IndexInterior` 页内二分查找第一个满足 `cell_prefix >= key_prefix` 的下标 `lo`，将 `(page_id, slot_idx: lo)` 压栈，然后**总是下降到 `cell[lo].left_child`**（因为左子树末尾可能存在前缀同样等于 `key_prefix`、但 `rowid` 更小的记录！）；
 2. 到达 `IndexLeaf` 后同样二分查找 `lo`；如果该叶子页所有键都小于 `key_prefix`（即 `lo >= count`），我们只需调用 `self.advance_after_current(reader)`——它会自动弹出这个叶子帧，**恰好停在父内节点的 `slot_idx = lo` 上**，瞬间命中内节点键！
 
-来看 `seek_prefix` 的完整实现（`src/storage/btree/index.rs` 第 107-189 行）：
+来看 `seek_prefix` 的完整实现（`src/storage/btree/index.rs`）：
 
 ```rust
 // IndexBtreeCursor::seek_prefix (src/storage/btree/index.rs)
@@ -441,7 +441,7 @@ fn partition_index_leaf_promote(cells: &[Bytes]) -> Result<(Vec<Vec<Bytes>>, Vec
 
 ### 16.5.3 删除内节点键：先证明能够安全移动
 
-旧删除实现有两个非常危险的分支：当目标处于内节点而左子树最右叶已经为空时，返回 `Ok(false)`；当替换记录导致父页超容量时，仍返回成功，尽管源叶已经失去前驱。若上层 DML 继续删除表记录，索引中留下真实的旧键或失去替换键。1000 行的官方 SQLite 索引删除全部表行后，仍有两个内节点键，这是实际复现而非假设。
+旧删除实现有两个非常危险的分支：当目标处于内节点而左子树最右叶已经为空时，返回 `Ok(false)`；当替换记录导致父页超容量时，仍返回成功，尽管源叶已经失去前驱。若上层 DML 继续删除表记录，索引中留下真实的旧键或失去替换键。下文用 1000 行索引检查这条路径。删除全部行后，索引也必须为空。
 
 新版采用两层策略：
 
@@ -727,10 +727,10 @@ fn free_index_btree_recursive(
 
 ## 16.6 工程避坑与真实踩坑复盘：1000 行索引为什么少了 2 行？
 
-在开发 Index B-Tree 时，我们特意设计了一个针对物理结构的诊断函数 `count_index_cells_by_level(reader, root_page) -> Result<(usize, usize)>`（`src/storage/btree/index.rs` 第 348-390 行），分别统计一棵 Index B-Tree 中 `0x0A` 叶子页的 Cell 总数和 `0x02` 内节点的 Cell 总数：
+在开发 Index B-Tree 时，我们特意设计了一个针对物理结构的诊断函数 `count_index_cells_by_level(reader, root_page) -> Result<(usize, usize)>`（`src/storage/btree/index.rs`），分别统计一棵 Index B-Tree 中 `0x0A` 叶子页的 Cell 总数和 `0x02` 内节点的 Cell 总数：
 
 ```rust
-// src/storage/btree/index.rs (第 348-390 行)
+// src/storage/btree/index.rs
 pub fn count_index_cells_by_level(
     reader: &impl PageReader,
     root_page: PageId,
@@ -758,18 +758,25 @@ pub fn count_index_cells_by_level(
                     let c = IndexInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
                     walk(reader, c.left_child, depth + 1, leaf_total, interior_total)?;
                 }
-                walk(reader, view.right_most_child().unwrap(), depth + 1, leaf_total, interior_total)
+                walk(
+                    reader,
+                    view.right_most_child().unwrap(),
+                    depth + 1,
+                    leaf_total,
+                    interior_total,
+                )
             }
             _ => unreachable!(),
         }
     }
-    let (mut leaf, mut interior) = (0, 0);
+    let mut leaf = 0;
+    let mut interior = 0;
     walk(reader, root_page, 0, &mut leaf, &mut interior)?;
     Ok((leaf, interior))
 }
 ```
 
-当我们用官方 `sqlite3` 创建表 `b(v INTEGER)`、插入 `1..=1000` 并执行 `CREATE INDEX ix_b ON b(v)` 后，运行 `count_index_cells_by_level` 得到了一个极具说服力的数字：
+当我们用官方 `sqlite3` 创建表 `b(v INTEGER)`、插入 `1..=1000` 并执行 `CREATE INDEX ix_b ON b(v)` 后，用 16.8 的 `dbstat` 按页类型统计。下列数字来自 SQLite 3.55.0、4096 字节页和这组键。
 
 - **叶子节点 Cell 数**：`leaf = 998`
 - **内节点 Cell 数**：`interior = 2`（根页是 `0x02` 内节点，持有 2 个真实索引项和 3 个叶子页指针）
@@ -777,11 +784,11 @@ pub fn count_index_cells_by_level(
 
 | 遍历实现 | 扫到的行数 | 是否通过 `PRAGMA integrity_check` | 隐患 |
 | :--- | :--- | :--- | :--- |
-| 错误的“B+Tree 叶子扫描器” | **998 行** | —（只读不改） | **静默丢掉 2 行！**且在 100 行以内的小表测试里（单叶未分裂，`interior == 0`）完全测不出来！ |
+| 只计算叶子项（按 dbstat 推算） | **998 行** | —（只读不改） | 漏掉根页的 2 个键 |
 | 正确的显式栈中序遍历 `IndexBtreeCursor` | **1000 行** | `ok` | 严格按 `1, 2, ..., 1000` 有序输出，覆盖所有叶子与内节点 |
 
 > **🦀 Rust 惯用法与避坑：为什么只测 10 行数据的单元测试会让你产生致命幻觉？**  
-> 在 4096 字节页上，一条 `(INTEGER, rowid)` 索引记录大约只占 10～12 字节，单个 `0x0A` 根叶子页能塞下 300 多条记录。如果你的索引测试只插 10 条、50 条甚至 100 条数据，整棵 Index B-Tree 根本不会分裂，永远只有 1 个叶子页（`interior == 0`），叶子扫描和真正的中序遍历表现一模一样！直到生产环境数据量突破 400 行发生第一次分裂，内节点 `0x02` 出现，缺失数据的 Bug 才会突然爆发。**编写 B-Tree 测试时，必须显式断言 `interior > 0` 且 `leaf + interior == N`！**
+> 一棵尚未分裂的树只有根叶页，扫描叶子就能返回全部行。第一次分裂的时机取决于键宽、页大小和建树过程。为确保测试真的经过内节点，先断言 `interior > 0`，再检查 `leaf + interior == N`。
 
 另一个容易忽略的细节是 **1200 字节长文本索引的 Overflow Page**。因为 `IndexLeaf` / `IndexInterior` 的内联阈值是 `1002` 字节（远小于 `TableLeaf` 的 `4061` 字节），所以一条 1200 字节的字符串在主表 `TableLeaf` 里是完全内联的，但一旦给它建索引 `CREATE INDEX ix_a ON a(v)`，它在 Index B-Tree 里就会**立刻触发 Overflow Page 分配**！在 `IndexLeafCellRef::read_full_payload` 与 `IndexInteriorCellRef::read_full_payload` 中正确拼接溢出链，是双向兼容官方 `sqlite3` 的硬指标。
 
@@ -804,7 +811,7 @@ pub fn count_index_cells_by_level(
 我们在 `src/storage/btree/index.rs` 与 `tests/review_reference_cases.rs` 中构建了双向互测：既让 `mini-sqlite` 读取官方 `sqlite3` 生成的 1000 行索引 + 1200B 溢出索引，也让官方 `sqlite3` 用 `PRAGMA integrity_check` 和 `dbstat` 虚拟表检验 `mini-sqlite` 写出的索引文件！
 
 ```rust
-// tests/review_reference_cases.rs (第 45-79 行)
+// tests/review_reference_cases.rs
 #[test]
 fn review_case_2_1000_row_index_covers_interior_keys_without_missing_rows() {
     let dir = TempDir::new().unwrap();
@@ -822,11 +829,14 @@ fn review_case_2_1000_row_index_covers_interior_keys_without_missing_rows() {
         let cat = mini_sqlite::catalog::Catalog::load(&snap).unwrap();
         let ix = cat.indexes.iter().find(|i| i.name == "ix_b").unwrap();
         let (leaf, interior) = count_index_cells_by_level(&snap, ix.root_page).unwrap();
-        assert!(interior > 0, "expected interior keys, got leaf={leaf} interior={interior}");
+        assert!(
+            interior > 0,
+            "expected interior keys, got leaf={leaf} interior={interior}"
+        );
         assert_eq!(leaf + interior, 1000);
         drop(snap);
 
-        // 通过 Index B-Tree 范围扫描必须完整返回全部 1000 行，绝不漏掉内节点键！
+        // Range scan via Index B-Tree MUST return all 1000 rows without dropping interior keys!
         let res = db
             .execute("SELECT v FROM b WHERE v >= 1 ORDER BY v ASC;")
             .unwrap();
@@ -843,22 +853,40 @@ fn review_case_2_1000_row_index_covers_interior_keys_without_missing_rows() {
 }
 ```
 
-> **🔬 动手与 sqlite3 互测：亲眼用 `dbstat` 虚拟表验证 `0x02` 内节点与 `overflow` 页**  
-> 在终端执行以下官方 `sqlite3` 命令，直接透视 `ix_a` 和 `ix_b` 的物理页类型分布：
-> ```bash
-> sqlite3 /tmp/idx_demo.db "
->   PRAGMA page_size=4096;
->   CREATE TABLE a(v TEXT);
->   INSERT INTO a VALUES(printf('%01200d', 0));
->   CREATE INDEX ix_a ON a(v);
->   CREATE TABLE b(v INTEGER);
->   WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<1000)
->     INSERT INTO b SELECT i FROM seq;
->   CREATE INDEX ix_b ON b(v);
->   SELECT name, pagetype, count(*), sum(ncell) FROM dbstat WHERE name IN ('ix_a','ix_b') GROUP BY name, pagetype;
-> "
-> ```
-> 你会清晰看到：`ix_a` 有一张 `leaf` 页和一张 `overflow` 页；`ix_b` 有一张 `internal` 页（`sum(ncell) > 0`）和若干 `leaf` 页，两者 `sum(ncell)` 之和恰好等于 `1000`！再运行 `cargo test --test review_reference_cases`，确认 `review_case_1` 与 `review_case_2` 全部绿色通过。
+在 `ch24` 仓库根目录运行。先用带有 `dbstat` 的 SQLite 创建临时文件，再让项目 CLI 读取同一棵树。两次调用分别检查物理页布局和范围扫描的结果。
+
+```bash
+index_lab=$(mktemp -d)
+sqlite3 -batch -bail -init /dev/null "$index_lab/index.db" "
+  PRAGMA page_size=4096;
+  CREATE TABLE a(v TEXT);
+  INSERT INTO a VALUES(printf('%01200d', 0));
+  CREATE INDEX ix_a ON a(v);
+  CREATE TABLE b(v INTEGER);
+  WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<1000)
+    INSERT INTO b SELECT i FROM seq;
+  CREATE INDEX ix_b ON b(v);
+  SELECT name, pagetype, count(*), sum(ncell) FROM dbstat
+    WHERE name IN ('ix_a','ix_b') GROUP BY name, pagetype ORDER BY name, pagetype;
+  PRAGMA integrity_check;
+"
+cargo run --offline --locked --quiet -- "$index_lab/index.db" \
+  "SELECT COUNT(*) AS n FROM b WHERE v>=1;"
+```
+
+前四行依次给出索引名、页类型、页数和条目数。最后两行是项目 CLI 的列名和计数。
+
+```text
+ix_a|leaf|1|1
+ix_a|overflow|1|0
+ix_b|internal|1|2
+ix_b|leaf|3|998
+ok
+n
+1000
+```
+
+溢出页保存索引记录的剩余字节，不会增加条目数。要验证反向交接，运行 `cargo test --offline --locked --test review_reference_cases`。其中前两项让项目写库，再由 SQLite 检查文件。
 
 ---
 
@@ -878,7 +906,7 @@ cargo test --offline --locked --test index_integrity_v3
 
 本章彻底揭开了 SQLite Index B-Tree 的真实面貌：
 
-1. **经典 B-Tree 而非 B+Tree**：`0x02` 内节点直接存储真实索引记录而不向下复制，使得 `leaf_cells + interior_cells == N` 且 `interior_cells > 0`。
+1. **经典 B-Tree 而非 B+Tree**：`0x02` 内节点直接存储真实索引记录而不向下复制，使得 `leaf_cells + interior_cells == N`。分裂后的多层索引还应满足 `interior_cells > 0`。
 2. **显式栈严格中序遍历**：`IndexBtreeCursor` 利用 `IndexStackFrame` 的 `slot_idx` 语义，在叶子耗尽回溯父帧时产出内节点键，再推进到右邻子树最左叶，完美兼容 `seek_prefix` 定位与 VDBE 逐行步进。
 3. **无重复分裂与安全删除**：字节平衡 pivot 将真实 Cell 移至内节点；安全前驱/后继移动预先检查源叶和目标容量，复杂下溢使用事务内根页保留重建，`free_index_btree` 释放内节点和叶子的全部溢出链。
 
@@ -895,14 +923,15 @@ cargo test --offline --locked --test index_integrity_v3
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch16`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch16`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch16
 cargo test --offline --locked --test chapter_16
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_16.rs`：
+下面是 `ch16` 中的 `tests/chapter_16.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -987,4 +1016,9 @@ fn unique_promoted_key_and_interior_delete() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

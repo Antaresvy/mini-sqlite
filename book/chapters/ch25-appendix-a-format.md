@@ -1,6 +1,6 @@
 # 附录 A：SQLite 3 二进制文件格式与 `mini-sqlite` 日志格式速查手册
 
-本附录汇集了 `mini-sqlite` 在磁盘上读写的所有二进制协议细节——既涵盖与官方 SQLite 3（Level 2）字节级互操作的主库 `.db` 格式，也涵盖 `mini-sqlite` 专用的 `-mini-journal` 回滚日志与 `-mini-wal` 预写日志格式。所有偏移量、大端序规则与边界常数均直接对照仓库源码（`src/format/`、`src/storage/`、`src/transaction/`）核验。
+本附录汇集了 `mini-sqlite` 在磁盘上读写的所有二进制协议细节——既涵盖与官方 SQLite 3（Level 2）字节级互操作的主库 `.db` 格式，也涵盖 `mini-sqlite` 专用的 `-mini-journal` 回滚日志与 `-mini-wal` 预写日志格式。本附录讲述所支持的文件格式子集及教学日志；关键偏移量、大端序规则与边界常数可对照仓库源码（`src/format/`、`src/storage/`、`src/transaction/`）核验。
 
 > **通用字节序约定**
 > 除非特别说明，SQLite 3 主库文件、`-mini-journal` 与 `-mini-wal` 中的所有多字节无符号/有符号整数（`u16`、`u32`、`u64`、`i16`、`i24`、`i32`、`i48`、`i64`、`f64`）一律采用 **大端序（Big-Endian, Network Byte Order）**。物理页号 `PageId` 从 `1` 开始编号，Page `n` 在主库文件中的字节偏移为 `(n - 1) * 4096`。
@@ -35,7 +35,11 @@ SQLite 3 数据库文件的第 1 页（`PageId::ROOT = 1`）前 `100` 字节固�
 | `92..96` | 4 B | `u32 BE` | `version_valid_for` | `1` | 标明 `sqlite_version_number` 对应的 `change_counter` |
 | `96..100` | 4 B | `u32 BE` | `sqlite_version_number` | `3_055_000` | 写入引擎版本号（`3 * 1_000_000 + 55 * 1_000 + 0` = SQLite 3.55.0） |
 
-一份由 `DatabaseHeader::new_default(1)` 编码出的标准 100 字节十六进制转储如下（可通过 REPL 的 `.hex 1 100` 直接查看）：
+**生成默认文件头（`main`）**。在仓库根目录运行示例。`examples/book_header.rs` 调用 `DatabaseHeader::new_default(1).encode(&mut bytes)`，只输出 100 字节。`hexdump -Cv` 保留重复行，`sed` 去掉末尾单独显示长度的地址行。这样可以单独核对编码器，不受建表和插入引起的计数变化影响。
+
+```bash
+cargo run --offline --locked -q --example book_header | hexdump -Cv | sed '$d'
+```
 
 ```text
 00000000  53 51 4c 69 74 65 20 66  6f 72 6d 61 74 20 33 00  |SQLite format 3.|
@@ -44,10 +48,10 @@ SQLite 3 数据库文件的第 1 页（`PageId::ROOT = 1`）前 `100` 字节固�
 00000030  00 00 00 00 00 00 00 00  00 00 00 01 00 00 00 00  |................|
 00000040  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
 00000050  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 01  |................|
-00000060  00 2e 9d c8                                       |....|
+00000060  00 2e 9d 98                                       |....|
 ```
 
-注意最后 4 字节 `0x002e9dc8` 换算为十进制正是 `3_055_000`。
+最后 4 字节 `00 2e 9d 98` 按大端序解读为 `0x002e9d98 = 3_055_000`。与第 1 章的两页文件相比，默认头中的 `change_counter`、`db_size_pages`、`schema_cookie` 和 `version_valid_for` 分别是 `1、1、0、1`，因为这里还没有执行建表和插入。
 
 在解析文件头时，区分“损坏文件（`Error::Corrupt`）”与“合法但超出 Level 2 子集的特性（`Error::UnsupportedFeature`）”至关重要。`src/format/header.rs` 中的 `validate_supported()` 明确划定了这条红线：
 
@@ -307,7 +311,7 @@ pub const fn compute_local_payload_len(
 
 | 场景 | 页面类型 | 总载荷 $P$ | 阈值 $X$ | 计算过程 | 本地字节 `local_len` | 溢出字节与页数 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 案例 1：1200B 文本入表 | `TableLeaf` | `1203` B | `4061` B | $1203 \le 4061$，不溢出 | `1203` B | `0` B（0 页） |
+| 案例 1：第 6 章的 1200B 文本入表 | `TableLeaf` | `1204` B | `4061` B | $1204 \le 4061$，不溢出 | `1204` B | `0` B（0 页） |
 | 案例 2：1200B 文本建索引（审核案例 1） | `IndexLeaf` | `1204` B | `1002` B | $K = 489 + ((1204 - 489) \bmod 4092) = 1204 > 1002 \Rightarrow M$ | **`489` B** | `715` B（1 页） |
 | 案例 3：属性测试大文本入表 | `TableLeaf` | `4800` B | `4061` B | $K = 489 + ((4800 - 489) \bmod 4092) = 489 + 219 = 708 \le 4061$ | **`708` B** | `4092` B（恰好 1 满页！） |
 | 案例 4：10KB 大 BLOB 入表 | `TableLeaf` | `10000` B | `4061` B | $K = 489 + ((10000 - 489) \bmod 4092) = 489 + 1327 = 1816 \le 4061$ | **`1816` B** | `8184` B（恰好 2 满页！） |
@@ -518,9 +522,9 @@ Step 7: zero 24B hdr + set_len(0) + journal.sync()       ══▶ [提交完成
 | `0..8` | 8 B | `[u8; 8]` | `WAL_MAGIC` | 固定 ASCII `"MSWAL001"` |
 | `8..16` | 8 B | `u64 BE` | `generation` | WAL 代际号，每次 `TRUNCATE` 重置 WAL 时递增，供 `WalFrameCache` 隔离旧缓存 |
 | `16..20` | 4 B | `u32 BE` | `page_size` | 固定 `4096`（不等于 `4096` 时 `WalHeader::decode` 返回 `None`） |
-| `20..24` | 4 B | `u32 BE` | `salt1` | 当前代际随机盐值 1，用于区分本次 WAL 与前代残留帧 |
-| `24..28` | 4 B | `u32 BE` | `salt2` | 当前代际随机盐值 2 |
-| `28..32` | 4 B | `u32 BE` | `header_crc32` | 对头部前 28 字节 `h[0..28]` 计算的 `CRC32`（同时作为第 1 帧累积校验和的初始 `prev_crc`） |
+| `20..24` | 4 B | `u32 BE` | `salt1` | 当前代际盐值 1，教学实现按固定初值与增量演进；只用于区分代际 |
+| `24..28` | 4 B | `u32 BE` | `salt2` | 当前代际盐值 2，同样按固定初值与增量演进 |
+| `28..32` | 4 B | `u32 BE` | `header_crc32` | 对头部前 28 字节 `h[0..28]` 计算的 `CRC32`。头部校验独立于帧链校验；第 1 帧的 `prev_crc = 0` |
 
 ### 2. 4120 字节 WAL 帧结构（`WAL_FRAME_SIZE = 24 + 4096 = 4120`）
 
@@ -530,7 +534,7 @@ Step 7: zero 24B hdr + set_len(0) + journal.sync()       ══▶ [提交完成
 | :--- | :--- | :--- | :--- | :--- |
 | `+0..+4` | 4 B | `u32 BE` | `page_id` | 该帧对应的主库物理页号（非零 `PageId`） |
 | `+4..+8` | 4 B | `u32 BE` | `db_pages_on_commit` | **提交边界标志**：中间帧为 `0`；事务最后一帧为提交后的数据库总页数（`> 0`） |
-| `+8..+12` | 4 B | `u32 BE` | `salt1` | 必须与 `WalHeader.salt1` 完全一致，否则判定为旧代际残留并终止扫描 |
+| `+8..+12` | 4 B | `u32 BE` | `salt1` | 必须与 `WalHeader.salt1` 完全一致，否则视为完整坏帧，报告错误并保留日志 |
 | `+12..+16` | 4 B | `u32 BE` | `salt2` | 必须与 `WalHeader.salt2` 完全一致 |
 | `+16..+20` | 4 B | `u32 BE` | `cumulative_crc` | 链式累积 `CRC32(prev_crc \|\| page_id \|\| db_pages_on_commit \|\| salt1 \|\| salt2 \|\| page_bytes)` |
 | `+20..+24` | 4 B | `[u8; 4]` | `reserved` | 填充 `0x00` |
@@ -546,7 +550,7 @@ Step 7: zero 24B hdr + set_len(0) + journal.sync()       ══▶ [提交完成
                          (Frame 3 未提交 + Torn 尾部在恢复时被安全截断)
 ```
 
-恢复器逐帧验证 `salt1/salt2` 与 `cumulative_crc`，仅接纳**以最后一个 `db_pages_on_commit > 0` 结尾的连续有效帧前缀**；若中途遇到 `Error::Io` 则立即向上返回且**绝不截断文件**，保护磁盘上完好的已提交帧。
+恢复器逐帧验证 `salt1/salt2` 与 `cumulative_crc`，仅接纳以最后一个 `db_pages_on_commit > 0` 结尾的连续有效帧前缀。上图假设第 3 帧完整有效、最后一段不足一个帧，允许截断这段已验证的未提交尾部。若遇到非空的短头、完整坏头、完整坏帧或读取 I/O 错误，返回错误并保留文件，不能把不确定的损坏误判为未提交尾部。恢复结果经 WAL 同步后才发布内存索引。没有提交帧的有效 WAL 可以清空。
 
 ### 4. `mini-sqlite` 附属日志与官方 SQLite 日志格式对比
 
@@ -556,10 +560,10 @@ Step 7: zero 24B hdr + set_len(0) + journal.sync()       ══▶ [提交完成
 | :--- | :--- | :--- | :--- |
 | 回滚日志文件名 | `<db>-mini-journal` | `<db>-journal` | `Database::open` 检测到 `<db>-journal` 存在即返回 `Error::ExternalJournalPresent` |
 | WAL 文件名 | `<db>-mini-wal` | `<db>-wal` + `<db>-shm` | `Database::open` 检测到 `-wal` 或 `-shm` 即拒绝打开，要求先在官方 `sqlite3` 完成 Checkpoint |
-| 校验和算法 | 标准 IEEE `CRC32`（`crc32fast`） | 自定义双 32 位滚动校验（`s0, s1`） | 主库 `.db` 100% 字节级兼容；交接前调用 `prepare_for_sqlite3()` 将 `-mini-wal` 彻底回写并 `TRUNCATE` |
-| 进程内并发索引 | 内存 `WalState` + `readers` 注册表 | 共享内存 `mmap` `-shm` 哈希表 | 进程间靠 `flock` 互斥，进程内多线程靠 `WalState` 实现无锁读快照与安全 Checkpoint |
+| 校验和算法 | 标准 IEEE `CRC32`（`crc32fast`） | 自定义双 32 位滚动校验（`s0, s1`） | 主库在 Level 2 子集内离线互操作；交接采用 `close_for_handoff()` 并检查成功，确保所有句柄与快照退出且日志已经同步 |
+| 进程内并发索引 | 内存 `WalState` + `readers` 注册表 | 共享内存 `mmap` `-shm` 哈希表 | mini-sqlite 句柄之间使用文件锁与进程内协调；不共享官方 SQLite 锁协议。WalState 由 RwLock 等同步机制保护 |
 
-`src/transaction/wal/format.rs` 中链式校验和的计算实现清晰展示了每一帧如何密码学般锚定在前一帧与当前代际的盐值上：
+`src/transaction/wal/format.rs` 中链式校验和的计算实现清晰展示了每一帧如何进行非密码学的错误检测，关联前一帧与当前代际的盐值上：
 
 ```rust
 pub fn compute_cumulative_crc(
@@ -585,4 +589,4 @@ pub fn compute_cumulative_crc(
 
 1. **手算 Record 编码**：写出 SQL 行 `(NULL, 0, 1, -1, 'Hi')` 的完整十六进制 Record 字节流，并用 `encode_record` 的单元测试验证你的手算结果（提示：5 个 Serial Type 分别为 `0, 8, 9, 1, 17`，头部共 6 字节，Body 共 3 字节）。
 2. **手算 Index 溢出临界值**：某二级索引项编码后的 Record 长度为 `P = 5000` 字节，在 `U = 4096` 下计算 `K`、`local_len` 以及需要分配的溢出页数量。
-3. **十六进制实战读页**：用 `cargo run --offline -- /tmp/demo.db` 打开一个包含一张表的数据库，依次运行 `.dbinfo` 与 `.hex 1 128`，亲手在转储结果中圈出 `page_size`、`schema_cookie`、Page 1 的 B-Tree 类型字节（偏移 `100`）与 `cell_count`（偏移 `103..105`）。
+3. **十六进制实战读页（`ch24`）**。沿用第 1 章的 `$db`，用 `cargo run --offline --locked -q -- "$db"` 打开文件，依次运行 `.dbinfo` 与 `.hex 1 128`，圈出 `page_size`、`schema_cookie`、Page 1 的 B-Tree 类型字节（偏移 `100`）与 `cell_count`（偏移 `103..105`）。

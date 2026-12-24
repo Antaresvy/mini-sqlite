@@ -26,7 +26,7 @@
 
 ### 18.1.1 建立一份不会偷偷变化的实验数据
 
-在仓库根目录打开终端。下面的命令只创建一个新的临时目录，不覆盖已有数据库。CLI 接受数据库路径及一条 SQL 参数；多条语句可以拼在同一个参数中。后续使用同一份数据库进行访问路径实验。
+在 `ch24` 仓库根目录打开终端。下面的命令只创建一个新的临时目录，不覆盖已有数据库。CLI 接受数据库路径及一条 SQL 参数；多条语句可以拼在同一个参数中。保留这个终端。后文的单条 SQL 可作为 `"$mini" "$db"` 的第二个参数运行。除非列出表头，结果块只展示数据行。
 
 ```bash
 cargo build --offline --locked
@@ -308,10 +308,11 @@ LEFT OUTER JOIN table_ref ON expr
 pub struct BoundTable {
     pub scope_idx: usize,
     pub meta: TableMeta,
+    /// The only visible qualifier. Defaults to the table name when unaliased.
     pub alias: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoundColumnRef {
     pub scope_idx: usize,
     pub col_idx: usize,
@@ -370,6 +371,7 @@ for jc in &stmt.joins {
 
     tables.push(BoundTable { scope_idx, meta, alias });
     let on = bind_expr(&tables, &jc.on)?;
+    reject_aggregate(&on, "JOIN ON")?;
 
     joins.push(BoundJoin {
         kind: jc.kind,
@@ -381,7 +383,7 @@ for jc in &stmt.joins {
 
 在三张表的 FROM 链中，第一段 ON 可见 scope 0 与 1，第二段 ON 可见 scope 0、1、2。借助逐步绑定，我们不依赖优化器事后猜测某个表达式引用了哪个表。形式化一点，连接第 i 个右表时，ON 的自由列引用必须属于当时已经出现的作用域。它不应该读取还没有参加连接的将来表实例。
 
-投影与 WHERE 则在所有表均加入之后绑定。对于未限定的列名，Binder 遍历已经绑定的表：没有同名列是错误；只有一个匹配则采用它；多个匹配则返回 ambiguous column name。对于限定名，从匹配的表别名或元数据表名中定位。一旦绑定成功，VM 求值不再重复查表名。
+投影与 WHERE 则在所有表均加入之后绑定。对于未限定的列名，Binder 遍历已经绑定的表：没有同名列是错误；只有一个匹配则采用它；多个匹配则返回 ambiguous column name。对于限定名，绑定器只匹配 `BoundTable.alias`。没有显式别名时，该字段才使用表名。一旦绑定成功，VM 求值不再重复查表名。
 
 用我们的数据运行：
 
@@ -396,7 +398,20 @@ SELECT u.id AS user_id,o.id AS order_id
 FROM users u JOIN orders o ON u.id=o.user_id;
 ```
 
-当前 Binder 对别名采用匹配并查找的简化策略。不要根据这个例子擅自推断所有重复别名、作用域遮蔽、相关子查询以及表别名与真实表名隐藏规则都已完整支持。下一步扩展名称解析器时，应有独立反例并在绑定阶段拒绝不支持或不明确的输入。
+用 18.1.1 的数据做一次自连接。左侧取别名 `a`，右侧保留原名。这样能看出通配符究竟展开了哪一次表引用。
+
+```sql
+SELECT a.*, USERS.* FROM users AS a JOIN users ON a.id=1 AND users.id=2;
+```
+
+```text
+id|name|id|name
+1|Ada|2|Bo
+```
+
+如果允许用左侧的原表名匹配 `USERS.*`，就会重复输出 Ada。单独执行 `SELECT users.id FROM users u;` 时，原名已被隐藏，得到 `no such column: users.id`。改用 `SELECT users.* FROM users u;` 则报 `no such table/alias: users`。
+
+如果两个表分别只有列 `x` 和 `y`，且共用限定名 `a`，通配符 `a.*` 会按 FROM 顺序展开这两列。引用单列时若同时命中多个实例，绑定器会报告列名歧义。给每个实例分配独立的别名，能明确指定要读取哪一行。
 
 ### 18.3.4 为什么绑定后还需要 affinity？
 
@@ -695,6 +710,7 @@ LEFT JOIN orders o ON u.id=o.user_id AND o.amount>100;
 这是没有 ORDER BY、没有索引时配套当前修订版显示的实际程序。为了便于复核，保留了真实的地址、寄存器编号和跳转目标。源码以后改变寄存器分配时，数字可能不同，控制流含义不会因此变化。
 
 ```text
+plan
 -- Physical Plan --
 Project [id, id]
   NestedLoopJoin (Left)
@@ -703,6 +719,7 @@ Project [id, id]
 
 -- VDBE Bytecode --
 addr  opcode
+----  ------------------------------------------------------------
 0000  Init { jump_to: 1 }
 0001  Transaction { write: false }
 0002  OpenReadTable { cursor: 0, root_page: PageId(2) }
@@ -906,7 +923,7 @@ ORDER BY u.id,o.id;
 0030  Halt
 ```
 
-现在外层 users 使用 cursor 2，右表 orders 使用 cursor 1，索引使用 cursor 0。地址 7 评价 left_key_expr 得到本次用户 ID；地址 8 对查询键实施右索引首列亲和性。地址 9 以 inclusive=true 定位第一个大于或等于该前缀的索引位置。
+现在外层 users 使用 cursor 2，右表 orders 使用 cursor 1，索引使用 cursor 0。地址 7 评价 left_key_expr 得到本次用户 ID；地址 8 的 `ApplyAffinity` 调用 `comparison_key` 准备比较键。右列为数值亲和性时，已有整数保留原精度。地址 9 以 inclusive=true 定位第一个大于或等于该前缀的索引位置。
 
 为什么随后还需要地址 11 的 `IfKeyNotEq`？因为 seek_prefix 的含义不是“精确找到全部等于 key 的结果”，而是 lower_bound。若找不到相等键却存在较大的键，IdxSeek 仍可以成功。当扫描到第一个前缀大于该键的条目，就必须离开当前内层循环。
 
@@ -930,13 +947,18 @@ ORDER BY u.id,o.id;
 
 `IndexBtreeCursor::seek_prefix` 在每次搜索前清除旧路径栈及访问状态。之后按当前页的 cell_count 二分查找，根据 key prefix 选择子页或叶子页条目。当前页若为 IndexInterior，会沿左孩子或最右孩子下降；后续 advance 能在中序遍历中经过内部条目。因此同键组可以跨越页边界或包含内部节点。
 
-当前优化规则也允许复合索引首列 ASC 的前缀查找。比如以下索引：
+当前优化规则也允许复合索引首列 ASC 的前缀查找。在新的内存库中做一次对照。先跳过建索引语句执行查询，随后建索引并重复查询。
 
 ```sql
+CREATE TABLE a(x INTEGER);
+CREATE TABLE b(y INTEGER,z INTEGER);
+INSERT INTO a VALUES(1),(2);
+INSERT INTO b VALUES(1,7),(1,7),(1,8),(3,4);
 CREATE INDEX ix2 ON b(y ASC,z DESC);
+SELECT a.x,b.z FROM a LEFT JOIN b ON a.x=b.y ORDER BY a.x,b.z;
 ```
 
-对等值条件 a.x=b.y 而言，首列 y 相等的条目是有界连续区间，z 可以具有不同排序方向，不影响按 y 的前缀匹配。本章实际测试过同 y 下多个 z，其中包含完全相同的投影值；加入索引前后计数一致。但这并不意味着任意复合条件都被转化为多列 seek，本实现只提取首列访问路径。
+对等值条件 a.x=b.y 而言，首列 y 相等的条目是有界连续区间，z 可以具有不同排序方向，不影响按 y 的前缀匹配。建索引前后都得到 `1|7`、`1|7`、`1|8`、`2|NULL` 四行。但这并不意味着任意复合条件都被转化为多列 seek，本实现只提取首列访问路径。
 
 ---
 
@@ -1001,7 +1023,7 @@ Sort (keys=1)
 
 ### 18.8.2 另一种方向为何有机会优化
 
-交换亲和性方向，让 a.x 为 TEXT，b.y 为 INTEGER：
+以下三个实验分别用新的 `:memory:` 库，避免重复建表。先让 a.x 为 TEXT，b.y 为 INTEGER。
 
 ```sql
 CREATE TABLE a(x TEXT);
@@ -1076,7 +1098,7 @@ ORDER BY a.x,b.rowid;
 9007199254740993|NULL
 ```
 
-查找键经过亲和性转换可能引入更宽泛的候选，但完整 ON 必须继续比较原始表达式中的值。旧实现若先把所有数字强转 f64，再判断候选是否匹配，就会把第二条左行错误连接到 rowid 1。
+这里的 `comparison_key` 保留两个不同的整数键，完整 ON 再比较原始表达式中的值。旧实现若先把所有数字强转 f64，再判断候选是否匹配，就会把第二条左行错误连接到 rowid 1。
 
 这也说明“命中索引”不等于“查询条件成立”。将物理键排序器用于候选选择，将三值表达式求值器用于真实匹配，职责才不会互相覆盖。
 
@@ -1109,7 +1131,7 @@ N 次索引定位
 
 ## 18.10 动手验收：同时检查 SQL 结果、访问路径与持久化
 
-完成所有源码阅读后，我们将本章的实验整理成一个可重复的小型对照矩阵。它不修改项目中的测试文件，也不使用用户原有数据库；可直接在本书仓库根目录运行。
+完成所有源码阅读后，我们将本章的实验整理成一个可重复的小型对照矩阵。它不修改项目中的测试文件，也不使用用户原有数据库；在 `ch24` 仓库根目录运行，先按 18.1.1 构建 CLI。
 
 下面是 Python 3 驱动脚本。依赖系统 sqlite3 和之前已经构建的 mini-sqlite CLI。脚本中每条查询都有足够的 ORDER BY，使本次输出顺序有可比性；两条完全相同的投影行即使交换位置也不改变比较结果。更复杂的数据（含文本中的竖线或换行）应采用类型明确的 API 级结果比较，不能把 CLI 字符串分隔协议当成通用序列化格式。
 
@@ -1195,17 +1217,18 @@ with tempfile.TemporaryDirectory() as d:
             # Mini-SQLite CLI 输出表头，而 sqlite3 默认无表头。
             body = run_mini(q).splitlines()[1:]
             expected = run_ref(q).splitlines()
-            assert body == expected, (q, body, expected)
+            if body != expected:
+                raise AssertionError((q, body, expected))
             n += 1
         print("indexed =", has_index, "passed =", len(queries))
     print("total:", n)
-    # 每次 CLI 调用返回时会 prepare_for_sqlite3 并关闭数据库，
+    # 每次 CLI 成功返回前都会调用 close_for_handoff，
     # 所以官方 sqlite3 可在离线交接边界执行文件完整性检查。
     print(run(["sqlite3", "-batch", "-bail", "-init", "/dev/null",
                a, "PRAGMA integrity_check;"]).strip())
 ```
 
-本章对照矩阵的预期输出（在配套修订实现中进行了 14+14 条相同查询的对照验证）：
+本机以 SQLite 3.55.0 为参照，建索引前后各运行同一组 14 条查询，实测输出如下。
 
 ```text
 indexed = False passed = 14
@@ -1226,7 +1249,7 @@ cargo test --offline --locked --test new_review mixed_join
 cargo test --offline --locked --test vdbe_execution
 ```
 
-这里每个测试目标均是当前修订源码实际存在的测试目标，不是臆造的章节别名。historical tag 的测试文件集合可能不同，请在当前配套修订源码运行这些命令。
+这组整库回归测试在 `ch24` 运行。
 
 `tests/differential.rs` 对无序 JOIN 查询使用了保留重复计数的多重集合比较，核心方法：
 
@@ -1307,14 +1330,15 @@ Parser: JoinClause(kind, right, on)
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch18`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch18`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch18
 cargo test --offline --locked --test chapter_18
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_18.rs`：
+下面是 `ch18` 中的 `tests/chapter_18.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -1347,4 +1371,9 @@ fn left_join_unmatched() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

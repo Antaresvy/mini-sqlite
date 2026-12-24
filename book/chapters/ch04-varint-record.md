@@ -1,5 +1,7 @@
 # 第 4 章：SQLite 1–9 字节大端 Varint 与 Record 编解码
 
+> **运行版本**　章末独立实验使用 `ch4`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 第 2 章定义了文件头，第 3 章让我们可以访问每个物理页。现在试着将一条 SQL 记录保存进去。我们先不讨论 B-Tree 的路由、分裂和回收，只讨论一个基础问题：给定一组 Rust Value，如何形成真正的 SQLite 能够识别的字节？
 
 这有两个层次。首先，我们要编码记录长度、rowid、列描述符、Header 长度等整数。其次，需要组织一组类型和长度不固定的字段，其中某些字段甚至不占用 Body 的任何字节。SQLite 采用 Varint 和 Record serial type 解决这两个问题。本章仅实现 Record payload 的编解码；实际页面 Cell 中还包含 payload 长度、rowid 或子页指针，Overflow Page 将很长的 payload 分为多块。Record 解析器必须取得拼接完整的 payload，不能把 Cell 的本地部分当成整个记录。
@@ -884,16 +886,29 @@ cargo run --offline --locked -- "$d/record.db" \
 
 下一章要解决“怎样将变长记录放入固定 4096 字节的 PageBuf，且能够有序查找、插入、删除及回收页内碎片”。现在我们无需重新发明记录格式，每个 Cell 可以携带已经编码好的 payload；只要 Cell 层保证正确切分和重组，Record 解码器便有了清晰、可独立验证的职责。这种先构建最小正确组件再逐层组装的节奏，正是 Tokio 实战式教程所倡导的学习方式。
 
+<!-- measured:4 -->
+
+**本机实测**　Page 2 第一个 Cell 的页内偏移和完整字节，最后两行来自 Rust 查询。
+
+```text
+0x0fec  12 01 07 00 08 09 03 19 10 f8 5e e0 e4 bd a0 e5 a5 bd ca fe
+a|b|c|d|e
+NULL|0|1|-500000|你好
+```
+
+<!-- end:4 -->
+
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch4`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch4`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch4
 cargo test --offline --locked --test chapter_04
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_04.rs`：
+下面是 `ch4` 中的 `tests/chapter_04.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -919,4 +934,9 @@ fn record_roundtrip() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

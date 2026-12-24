@@ -1,25 +1,35 @@
 # 第 1 章：十六进制透视与交互式 REPL
 
-写数据库引擎的第一步，往往不是立刻埋头实现 B-Tree 或 SQL 解析器，而是先造一把**能直接看清磁盘字节的显微镜**。
+要找到刚插入的 `hello-rust`，你可以先问数据库，也可以只读磁盘字节。后一种方法能帮我们检查自己写的引擎。比如页号少减了 1，读到的仍可能是合法的表页，只是那张表里的记录全都对不上。
 
-想象一下你在黑暗的机房里修一台精密服务器：如果没有手电筒，你只能凭猜测去拧螺丝。同样，在实现 SQLite 兼容引擎的整个旅程中，最常见的 Bug 既不是算法复杂度太高，也不是高并发死锁，而是**某一个字节写偏了 1 位**——比如把 4096 的大端字节 `0x10 0x00` 写成了小端 `0x00 0x10`，或者把 Page 1 上的 B-Tree 页头错写在了偏移 `0` 而不是偏移 `100`。
-
-本章我们将严格遵循十步渐进式节奏：先用官方 `sqlite3` 3.55 生成一个真实的 `.db` 文件，用十六进制视角逐字节解剖它的第一页；接着深入探讨 SQLite 为何把 **4096 字节定长页** 作为整个世界的最小原子单位；然后用 Rust 亲手打造 `mini-sqlite` 的 CLI 入口、交互式 REPL 与 `.hex` 十六进制转储工具；最后专门拆解初学者最常栽跟头的**字节序陷阱**，并用单元测试和官方 `sqlite3` 完成第一次双向验证。
+本章先用 SQLite 3.55.0 建库，沿着文件头、页头和 Cell 指针走到字符串，再用 Rust 实现十六进制转储和交互式命令行。最后把 Rust 写出的库交给 SQLite 检查。
 
 ## 真实场景：用显微镜看一个 SQLite 3.55 文件
 
-让我们先打开终端，用本机官方 `sqlite3` 创建一个只包含一张表、一行数据的最简数据库 `/tmp/ch01.db`：
+**建库实验（`ch1`、`ch24` 均可）**。在仓库根目录下打开 Bash，确认 `sqlite3 -version` 的首项是 `3.55.0`。建库用独立临时目录，避免重复运行时混入上一次的表。后面的实验在同一个终端里沿用 `$lab` 和 `$db`。`-init /dev/null` 跳过个人启动设置，显式选用 4096 字节页，以便逐字节对照。请保留建表语句中的空格，因为表定义本身也要占用页尾空间。
 
 ```bash
-rm -f /tmp/ch01.db
-sqlite3 /tmp/ch01.db <<'SQL'
+lab=$(mktemp -d)
+db="$lab/ch01.db"
+sqlite3 -init /dev/null "$db" <<'SQL'
+PRAGMA page_size = 4096;
 CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT);
 INSERT INTO items VALUES (1, 'hello-rust');
 SQL
-ls -l /tmp/ch01.db
+wc -c < "$db"
 ```
 
-你会看到 `/tmp/ch01.db` 的大小恰好是 **`8192` 字节**——整整两个 4096 字节的页（Page 1 和 Page 2）。现在我们用系统自带的 `hexdump -C`（或本章马上要实现的 `mini-sqlite /tmp/ch01.db ".hex 1 128"`）查看 Page 1 最前面的 128 个字节：
+```text
+8192
+```
+
+文件恰好占两页。下面四段带 ASCII 栏的转储都用 `ch24` 的完整工具生成。先用学到第 1 章时的代码动手也可以，章末有单独的 `ch1` 命令。
+
+**读文件头与 Page 1 页头（`ch24`）**。我们要跨过 100 字节的文件头，看到后面紧接着的页头和第一个指针，所以先取 128 字节。
+
+```bash
+cargo run --offline --locked -q -- "$db" ".hex 1 128"
+```
 
 ```text
 00000000  53 51 4c 69 74 65 20 66  6f 72 6d 61 74 20 33 00  |SQLite format 3.|
@@ -28,65 +38,88 @@ ls -l /tmp/ch01.db
 00000030  00 00 00 00 00 00 00 00  00 00 00 01 00 00 00 00  |................|
 00000040  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
 00000050  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 02  |................|
-00000060  00 2e 9e 08 0d 00 00 00  01 0f a6 00 0f a6 00 00  |................|
+00000060  00 2e 9d 98 0d 00 00 00  01 0f b1 00 0f b1 00 00  |................|
 00000070  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
 ```
 
-别被这 8 行十六进制数字吓到——只要学会“按偏移切块”，它简直比 JSON 还直观！让我们把上面这 128 个字节拆成肉眼可读的真相：
+为了分清文件头和页头，下面所有区间都含起点、不含终点。先从地址栏读出行首偏移，再加上行内从零开始的列号。
 
-- **`0x0000..0x0010`（16 字节）**：ASCII 字符串 `SQLite format 3\0`（末尾带 NUL 字节 `0x00`）。这是所有 SQLite 3 文件雷打不动的魔数（Magic String）。
-- **`0x0010..0x0012`（2 字节）**：`10 00`。按**大端序（Big-Endian）**拼成 16 位无符号整数：`0x1000 = 4096`，这就是数据库页大小。
-- **`0x0012..0x0018`（6 字节）**：`01 01 00 40 20 20`。依次代表写格式版本 `1`（Rollback Journal）、读格式版本 `1`、每页末尾保留空间 `0`、以及三个历史遗留但规范强制要求的固定载荷分数 `64 (0x40)`、`32 (0x20)`、`32 (0x20)`。
-- **`0x0018..0x0020`（8 字节）**：前 4 字节 `00 00 00 02` 是文件修改计数器（`change_counter = 2`，因为执行了一次 `CREATE TABLE` 和一次 `INSERT`）；后 4 字节 `00 00 00 02` 是数据库总页数（`db_size_pages = 2`）。
-- **`0x0028..0x0030`（8 字节）**：`00 00 00 01` 是 `schema_cookie = 1`；`00 00 00 04` 是 `schema_format = 4`（现代 SQLite 标准的 Schema Format 4）。
-- **`0x0038..0x003c`（4 字节）**：`00 00 00 01` 表示文本编码为 `1`（UTF-8）。
-- **`0x005c..0x0064`（8 字节）**：`00 00 00 02` 是 `version_valid_for = 2`；`00 2e 9e 08` 转成十进制正是 `3_055_000`（即 SQLite `3.55.0` 版本号：`3 * 1_000_000 + 55 * 1_000 + 0`）。
-- **`0x0064..0x006c`（8 字节，十进制偏移 `100..108`）**：`0d 00 00 00 01 0f a6 00`！注意这里已经跨过了 100 字节文件头，进入了 **`sqlite_schema` 表的 Table B-Tree Leaf 页头**：
-  - `0x0d`：页类型标志，代表 Table B-Tree 叶子页；
-  - `00 00`：第一个 Freeblock 偏移为 0（无空洞）；
-  - `00 01`：当前页包含 **1 条 Cell（记录）**；
-  - `0f a6`：Cell 内容区起始偏移 `0x0fa6 = 4006`；
-  - `00`：碎片空闲字节数为 0。
-- **`0x006c..0x006e`（2 字节）**：`0f a6`。这是 Cell 指针数组的第 0 项，直接指向 Page 1 尾部的偏移 `0x0fa6`！
-
-现在顺着这个指针 `0x0fa6`，跳到 Page 1 的最末尾看看那 90 个字节里藏着什么：
-
-```text
-00000fa0  00 00 00 00 00 00 58 01  06 17 15 15 01 79 74 61  |......X......yta|
-00000fb0  62 6c 65 69 74 65 6d 73  69 74 65 6d 73 02 43 52  |bleitemsitems.CR|
-00000fc0  45 41 54 45 20 54 41 42  4c 45 20 69 74 65 6d 73  |EATE TABLE items|
-00000fd0  20 28 69 64 20 49 4e 54  45 47 45 52 20 50 52 49  | (id INTEGER PRI|
-00000fe0  4d 41 52 59 20 4b 45 59  2c 20 74 69 74 6c 65 20  |MARY KEY, title |
-00000ff0  54 45 58 54 29 00 00 00  00 00 00 00 00 00 00 00  |TEXT)...........|
-```
-
-看右侧的 ASCII 列：`tableitemsitems.CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)`，中间夹着的那个字节 `02` 正是 `rootpage = 2`！
-
-现在再顺着 `rootpage = 2` 跳到文件偏移 `0x1000`（十进制 `4096`），看看 Page 2 的页头和页尾究竟长什么样：
-
-```text
-# Page 2 头部（偏移 0x1000..0x1020，没有 100 字节文件头！）
-00001000  0d 00 00 00 01 0f f0 00  0f f0 00 00 00 00 00 00  |................|
-00001010  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
-
-# Page 2 尾部（偏移 0x1ff0..0x2000，仅 16 字节就装下了整行数据！）
-00001ff0  0e 01 03 00 21 68 65 6c  6c 6f 2d 72 75 73 74 00  |....!hello-rust.|
-```
-
-把 Page 2 尾部的这 15 个有效字节（`0x1ff0..0x1fff`）逐一解码，你会惊讶于 SQLite 编码的极致紧凑：
-
-| 字节偏移（页内） | 原始十六进制 | 含义解码（提前剧透第 4–5 章） |
+| 文件偏移 | 字节 | 含义 |
 | :--- | :--- | :--- |
-| `0x0ff0` | `0e` | 载荷总长度 Varint = `14` 字节 |
-| `0x0ff1` | `01` | 行主键 `rowid` Varint = `1`（即 `id = 1`） |
-| `0x0ff2` | `03` | Record Header 总长度 = `3` 字节（包含自身） |
-| `0x0ff3` | `00` | 第 0 列（`id`）的 Serial Type = `0`（`NULL`！因为 `INTEGER PRIMARY KEY` 已作为 `rowid` 存放在 Cell 头中，记录体不再重复存！） |
-| `0x0ff4` | `21` | 第 1 列（`title`）的 Serial Type = `0x21 = 33`（奇数 ≥ 13 代表 UTF-8 TEXT，长度 `(33 - 13) / 2 = 10` 字节） |
-| `0x0ff5..0x0ffe` | `68 65 6c 6c 6f 2d 72 75 73 74` | 10 字节 UTF-8 文本 `"hello-rust"` |
+| `0x0000..0x0010` | `SQLite format 3\0` | 16 字节魔数，含结尾的 NUL |
+| `0x0010..0x0012` | `10 00` | 页大小按大端序读出 `0x1000 = 4096` |
+| `0x0012..0x0018` | `01 01 00 40 20 20` | 读写版本均为 1，每页保留 0 字节，三个载荷分数为 64、32、32 |
+| `0x0018..0x0020` | `00 00 00 02 00 00 00 02` | 建表、插入分别提交，`change_counter = 2`，`db_size_pages = 2` |
+| `0x0028..0x0030` | `00 00 00 01 00 00 00 04` | `schema_cookie = 1`，`schema_format = 4` |
+| `0x0038..0x003c` | `00 00 00 01` | UTF-8 编码 |
+| `0x005c..0x0060` | `00 00 00 02` | `version_valid_for = 2`，与修改计数器相等 |
+| `0x0060..0x0064` | `00 2e 9d 98` | `0x002e9d98 = 3_055_000`，即 SQLite 3.55.0 |
+| `0x0064..0x006c` | `0d 00 00 00 01 0f b1 00` | 表叶页，首个空闲块偏移为 0，1 条 Cell，内容区从 `0x0fb1` 开始，碎片为 0 字节 |
+| `0x006c..0x006e` | `0f b1` | 第一个 Cell 指针指向页内 `0x0fb1 = 4017` |
 
-把 Page 1 和 Page 2 并排对比，SQLite 最核心的一条布局差异就刻进脑海里了：
+**读 Page 1 页尾（`ch24`）**。这页只有一条记录，内容区起点与第一个指针恰好相等。记录占 `4096 - 4017 = 79` 字节，因此取最后五行，一共 80 字节。第一行开头的 `00` 仍在记录外。
 
-| 对比项 | Page 1（`PageId::ROOT`） | Page 2..N（普通页） |
+```bash
+cargo run --offline --locked -q -- "$db" ".hex 1 4096" | tail -n 5
+```
+
+```text
+00000fb0  00 4d 01 06 17 17 17 01  7b 74 61 62 6c 65 69 74  |.M......{tableit|
+00000fc0  65 6d 73 69 74 65 6d 73  02 43 52 45 41 54 45 20  |emsitems.CREATE |
+00000fd0  54 41 42 4c 45 20 69 74  65 6d 73 20 28 69 64 20  |TABLE items (id |
+00000fe0  49 4e 54 45 47 45 52 20  50 52 49 4d 41 52 59 20  |INTEGER PRIMARY |
+00000ff0  4b 45 59 2c 20 74 69 74  6c 65 20 54 45 58 54 29  |KEY, title TEXT)|
+```
+
+从 `0x0fb1` 往后读，`4d 01` 给出 77 字节载荷和 `rowid = 1`。这两个 Varint 都只占一个字节，因为最高位是 0。紧随其后的 `06` 说明记录头共 6 字节，包含这个长度字节本身。其余五个字节 `17 17 17 01 7b` 是 `sqlite_schema` 五列的 Serial Type。
+
+| 文件偏移 | Serial Type | 列值与长度 |
+| :--- | :--- | :--- |
+| `0x0fb9..0x0fbe` | `17` | `type` 为 `table`，5 字节 |
+| `0x0fbe..0x0fc3` | `17` | `name` 为 `items`，5 字节 |
+| `0x0fc3..0x0fc8` | `17` | `tbl_name` 也为 `items`，5 字节 |
+| `0x0fc8` | `01` | `02` 是 1 字节整数，给出 `rootpage = 2` |
+| `0x0fc9..0x1000` | `7b` | `sql` 是 55 字节的建表语句，末尾没有分号 |
+
+这里的文本类型码是十六进制。`0x17 = 23` 对应 `(23 - 13) / 2 = 5` 字节，`0x7b = 123` 对应 `(123 - 13) / 2 = 55` 字节。把记录头也算上，`6 + 5 + 5 + 5 + 1 + 55 = 77`，正好与载荷长度相符。
+
+**读 Page 2 页头（`ch24`）**。`rootpage = 2` 把我们带到文件偏移 `0x1000`。这里直接从表叶页标志 `0d` 开始。
+
+```bash
+cargo run --offline --locked -q -- "$db" ".hex 2 32"
+```
+
+```text
+00001000  0d 00 00 00 01 0f f1 00  0f f1 00 00 00 00 00 00  |................|
+00001010  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+```
+
+**读 Page 2 页尾（`ch24`）**。页内偏移 `8..10` 处的 `0f f1` 指向页内 `0x0ff1 = 4081`。加上本页的文件起点，得到 `0x1000 + 0x0ff1 = 0x1ff1`。
+
+```bash
+cargo run --offline --locked -q -- "$db" ".hex 2 4096" | tail -n 1
+```
+
+```text
+00001ff0  00 0d 01 03 00 21 68 65  6c 6c 6f 2d 72 75 73 74  |.....!hello-rust|
+```
+
+文件偏移 `0x1ff0` 的 `00` 在记录外。真正的 Cell 占 `0x1ff1..0x2000`，恰好 15 字节。
+
+| 页内偏移 | 原始字节 | 含义 |
+| :--- | :--- | :--- |
+| `0x0ff1` | `0d` | 载荷长度 Varint 为 13 字节 |
+| `0x0ff2` | `01` | `rowid = 1`，也就是 `id = 1` |
+| `0x0ff3` | `03` | 记录头长 3 字节，含自身 |
+| `0x0ff4` | `00` | `id` 的 Serial Type 为 0，`INTEGER PRIMARY KEY` 已存入 `rowid`，记录体无需重复存储 |
+| `0x0ff5` | `21` | `title` 的 Serial Type 为 `0x21 = 33`，文本长度为 `(33 - 13) / 2 = 10` 字节 |
+| `0x0ff6..0x1000` | `68 65 6c 6c 6f 2d 72 75 73 74` | UTF-8 文本 `hello-rust`，没有 NUL 终止符 |
+
+再算一次长度。记录头与正文合计 `3 + 10 = 13` 字节，加上长度和行号两个单字节 Varint，共 `1 + 1 + 13 = 15` 字节。最后一个字符 `t` 正好落在本页的最后一个字节。
+
+把这两张 B-Tree 页放在一起，就能看清文件头对页内布局的影响。
+
+| 对比项 | Page 1（`PageId::ROOT`） | 其他 B-Tree 页 |
 | :--- | :--- | :--- |
 | **文件起始字节偏移** | `0`（`0x00000000`） | `(page_id - 1) * 4096`（Page 2 为 `0x00001000`） |
 | **前 100 字节用途** | 100 字节 SQLite 数据库文件头 | 无文件头，直接用于 B-Tree 页头与数据 |
@@ -160,7 +193,7 @@ fn naive_hex_dump(path: &str, page_no: u32) {
 
 当今市面上几乎所有个人电脑和主流服务器 CPU（x86_64、ARM64）在内存中都是**小端序（Little-Endian）**——最低有效字节放在低地址。而 SQLite 3 的磁盘文件格式（文件头、B-Tree 页头、Cell 指针、Varint、定长整数载荷、WAL 帧头）**几乎全盘采用大端序（Big-Endian，即网络字节序）**！
 
-来看看如果不慎把 `from_be_bytes` 写成了 `from_ne_bytes`（或 `from_le_bytes`），解析上面 `/tmp/ch01.db` 文件头偏移 `16..18` 的字节 `[0x10, 0x00]` 会发生什么：
+来看看如果不慎把 `from_be_bytes` 写成了 `from_ne_bytes`（或 `from_le_bytes`），解析上面 `$db` 文件头偏移 `16..18` 的字节 `[0x10, 0x00]` 会发生什么：
 
 ```rust
 // [反例 / 演进草稿] 字节序用错导致的灾难性误判
@@ -175,20 +208,26 @@ let right_be = u16::from_be_bytes(raw_bytes);
 assert_eq!(right_be, 4096);
 ```
 
-更隐蔽的灾难发生在写入端。假如你在小端机器上写出了 `4096u16.to_ne_bytes()`（落盘为 `00 10`），又在自己的读取端同样写错了 `u16::from_ne_bytes()`——**你自己的单元测试竟然会全部通过！** 直到某一天你把生成的 `.db` 交给官方 `sqlite3` 打开，才会收到冷冰冰的报错：
+写入端也可能出错。小端机器上，`4096u16.to_ne_bytes()` 得到 `00 10`。读回时如果又用了 `from_ne_bytes`，自己的往返测试仍会通过。让另一个实现读这份数据，才能暴露读写双方共有的错误。
 
-```text
-Error: file is not a database
+**字节序反例（`ch1`、`ch24` 均可）**。只在副本上把文件偏移 16 起的两个字节改成 `00 10`。`conv=notrunc` 保留其余数据，以便把失败归因于页大小。下面记录了 SQLite 3.55.0 的标准错误，退出码应为 1。
+
+```bash
+cp "$db" "$lab/broken.db"
+printf '\000\020' | dd of="$lab/broken.db" bs=1 seek=16 conv=notrunc 2>/dev/null
+sqlite3 -init /dev/null "$lab/broken.db" "SELECT * FROM items;"
 ```
 
-这也是序言中强调“必须以官方 `sqlite3` 为唯一裁判”的根本原因：自测很容易让读写两端的对称 Bug 互相掩护，而跨引擎互测会瞬间把字节序错误暴露无遗。
+```text
+Parse error in 4th command line argument: file is not a database (26)
+```
 
 > **💡 SQLite 内核揭秘：为什么 SQLite 宁愿在 x86 上多做一次字节翻转，也要坚持大端序？**
 > 一方面，大端序让任何十六进制转储工具（如 `hexdump` 或 `.hex`）里的数字从左到右直接符合人类阅读习惯——看到 `00 00 00 02` 一眼就知道是 `2`，看到 `10 00` 一眼就知道是 `4096`，无需在大脑里倒序重排字节；另一方面，更重要的是**跨平台文件可移植性**——你在 ARM64 手机上生成的 SQLite `.db` 文件，拷贝到大端序的 PowerPC/s390x 服务器或 x86_64 笔记本上，无需任何转换就能直接打开。此外，在现代 CPU 上，大端转换仅对应一条单周期指令（x86 的 `bswap` / ARM 的 `rev`），开销几乎为零。
 
 ## 生产级实现一：`format_hex_dump` 纯函数
 
-现在来看 `mini-sqlite` 中真正用于 `.hex` 命令的格式化函数，它位于 `src/format/header.rs` 的末尾。注意它如何优雅地处理**任意非 16 字节对齐的尾行**、**第 8 字节后的视觉分组空格**以及**可打印 ASCII 过滤**：
+**完整实现（`ch24`）**。现在来看 `mini-sqlite` 中真正用于 `.hex` 命令的格式化函数，它位于 `src/format/header.rs` 的末尾。注意它如何优雅地处理**任意非 16 字节对齐的尾行**、**第 8 字节后的视觉分组空格**以及**可打印 ASCII 过滤**：
 
 ```rust
 // src/format/header.rs
@@ -235,11 +274,11 @@ pub fn format_hex_dump(bytes: &[u8], base_offset: usize) -> String {
 
 ## 生产级实现二：`clap` CLI 入口 (`src/main.rs`)
 
-接下来我们构建命令行入口 `src/main.rs`。为了同时支持两种高频工作流——**交互式探索（REPL）**和**脚本化单条命令批处理（适合和官方 `sqlite3` 做自动化对比测试）**——我们设计了两个可选位置参数：`[db]` 与 `[cmd]`：
+**完整实现（`ch24`）**。接下来我们构建命令行入口 `src/main.rs`。为了同时支持两种高频工作流——**交互式探索（REPL）**和**脚本化单条命令批处理（适合和官方 `sqlite3` 做自动化对比测试）**——我们设计了两个可选位置参数：`[db]` 与 `[cmd]`：
 
 - `mini-sqlite`：不传参数，直接打开纯内存库 `:memory:` 并进入交互式 REPL。
-- `mini-sqlite /tmp/demo.db`：打开或创建指定文件库并进入交互式 REPL。
-- `mini-sqlite /tmp/demo.db ".hex 1 128"` 或 `mini-sqlite /tmp/demo.db "SELECT * FROM users;"`：执行单条元命令或 SQL，在成功执行后由 `main` 调用可返回错误的 `close_for_handoff()`，确认交接屏障再退出。
+- `mini-sqlite "$db"`：打开或创建指定文件库并进入交互式 REPL。
+- `mini-sqlite "$db" ".hex 1 128"` 或 `mini-sqlite "$db" "SELECT * FROM items;"`：执行单条元命令或 SQL，在成功执行后由 `main` 调用可返回错误的 `close_for_handoff()`，确认交接屏障再退出。
 
 来看 `src/main.rs` 的完整真实源码：
 
@@ -299,7 +338,7 @@ fn main() -> anyhow::Result<()> {
 
 ## 生产级实现三：交互式 REPL 与元命令分发 (`src/repl.rs`)
 
-现在来看 `src/repl.rs` 的完整实现。它把以点号 `.` 开头的诊断元命令（`.help`、`.dbinfo`、`.tables`、`.schema`、`.hex`、`.checkpoint`、`.quit`）和普通 SQL 语句统一纳入 `execute_repl_command` 调度：
+**完整实现（`ch24`）**。现在来看 `src/repl.rs` 的完整实现。它把以点号 `.` 开头的诊断元命令（`.help`、`.dbinfo`、`.tables`、`.schema`、`.hex`、`.checkpoint`、`.quit`）和普通 SQL 语句统一纳入 `execute_repl_command` 调度：
 
 ```rust
 // src/repl.rs
@@ -436,7 +475,7 @@ pub fn execute_repl_command(
 4. **REPL 循环的错误隔离**：在 `run_repl` 中，单条命令失败只通过 `eprintln!("Error: {err}");` 打印错误并继续等待下一条输入，绝不因为用户敲错一条 SQL 就把整个交互会话踢出去。
 
 > **🦀 Rust 惯用法与避坑：为什么 `print!("mini-sqlite> ")` 后面必须 `stdout.flush()?`？**
-> 在 Unix/Linux 与 macOS 上，标准输出 `stdout` 默认采用**行缓冲（Line-Buffered）**模式：只有遇到换行符 `\n` 时内核才会把缓冲区刷新到终端。`print!("mini-sqlite> ")` 没有换行符，如果不紧跟 `stdout.flush()?`，提示符会卡在缓冲区里，直到用户盲打完命令按下回车才会突然弹出来。另外，通过 `stdin.lock().lines()` 只加锁一次标准输入并在迭代结束（EOF / Ctrl-D）时自然退出循环，也是 Rust CLI 编程的标准写法。
+> `print!` 打印的提示符没有换行符，显式刷新能及时送出已写入的内容。还要留意迭代顺序。当前 `run_repl` 的 `for` 循环先读取一行，才进入循环体打印提示符。因此刚启动时需要先输入命令，`.quit` 那一行也会留下提示符。要在输入前看到提示符，应先打印并刷新，再调用 `read_line`。
 
 ## 设计权衡与工程取舍
 
@@ -451,7 +490,7 @@ pub fn execute_repl_command(
 
 ## 单元测试：锁死 `format_hex_dump` 与边界行为
 
-虽然 `format_hex_dump` 只有不到 30 行，但写出覆盖典型场景（16 字节对齐、非对齐尾行、非零基址、不可打印控制字符）的单元测试，能确保这把显微镜永远精准：
+**单元测试示例（`ch24`）**。虽然 `format_hex_dump` 只有不到 30 行，但写出覆盖典型场景（16 字节对齐、非对齐尾行、非零基址、不可打印控制字符）的单元测试，能确保这把显微镜永远精准：
 
 ```rust
 // [单元测试示例] 可放在 src/format/header.rs 的 mod tests 中验证
@@ -478,44 +517,81 @@ fn format_hex_dump_alignment_and_ascii_sanitization() {
 }
 ```
 
-请仔细观察第二个断言中 `0d 00 41 fe` 后面那一长串精确的空格：前 8 字节空了 4 个位置（`4 * 3 = 12` 空格），加上第 7 与第 8 字节之间的分组空格（`1` 空格），加上后 8 字节的 8 个空位（`8 * 3 = 24` 空格），再加上 ` |` 前的 `1` 空格，总计 38 个空格，正好让 `|..A.|` 的左竖线与第一行的 `|SQLite format 3.|` 完美上下对齐！
+第二个断言里，`fe` 与左竖线之间有 39 个空格。`fe` 自带 1 个尾随空格，12 个空位各补 3 个空格，再加上分组和 ASCII 栏前的两个空格。这样即使末行只有 4 字节，右边的 ASCII 栏仍能对齐。
 
 ## 动手实验：与官方 `sqlite3` 进行第一次物理互测
 
-现在打开终端，亲手用你刚刚读懂的 `mini-sqlite` 去解剖官方 `sqlite3` 生成的真实数据库文件，并反过来用官方 `sqlite3` 验证 `mini-sqlite` 创建的新库！
+沿用开头的 `$db`。下面的标签指命令所需的源码版本，切换时请使用干净的学习副本。可以在两个副本间切换工作目录，保留同一终端里的临时路径。
 
-> **🔬 动手与 sqlite3 互测：双向透视 Page 1 与 Page 2**
-> 1. **用官方 `sqlite3` 建库，再用 `mini-sqlite` 的 `.hex` 和 `.dbinfo` 透视它**：
-> ```bash
-> rm -f /tmp/lab1.db
-> sqlite3 /tmp/lab1.db <<'SQL'
-> CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
-> INSERT INTO notes VALUES (1, 'first-page-check');
-> SQL
->
-> cd /home/krvy/Projects/mini-sqlite
-> cargo run -- /tmp/lab1.db ".dbinfo"
-> cargo run -- /tmp/lab1.db ".hex 1 128"
-> cargo run -- /tmp/lab1.db ".hex 2 64"
-> ```
-> 观察输出：
-> - `.dbinfo` 中的 `database page count` 应为 `2`，`database page size` 为 `4096`。
-> - `.hex 1 128` 偏移 `00000000` 处清晰打印出 `|SQLite format 3.|`，偏移 `00000064`（十进制 100）处首个字节为 `0d`（Table Leaf）。
-> - `.hex 2 64` 偏移 `00001000`（十进制 4096）处首个字节同样为 `0d`——因为 Page 2 不需要 100 字节文件头，B-Tree 页头直接从偏移 `0` 开始！
->
-> 2. **用 `mini-sqlite` 建库写数据，再用官方 `sqlite3` 校验**：
-> ```bash
-> rm -f /tmp/lab1_rust.db
-> cargo run -- /tmp/lab1_rust.db "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT); INSERT INTO books VALUES (1, 'Mini-SQLite in Rust');"
-> sqlite3 /tmp/lab1_rust.db "PRAGMA integrity_check;"
-> sqlite3 /tmp/lab1_rust.db "SELECT * FROM books;"
-> ```
-> 预期官方 `sqlite3` 输出：
-> ```text
-> ok
-> 1|Mini-SQLite in Rust
-> ```
-> 如果你想亲眼看看 `.hex 0` 的防御效果，还可以试着运行 `cargo run -- /tmp/lab1.db ".hex 0"`，验证它是否安全报错而非崩溃。
+### 读取第二页（`ch1`）
+
+`ch1` 打开已有文件，`.hex` 需要同时给出页号和字节数。试着把三行输入送入 REPL。
+
+```bash
+printf '%s\n' .help '.hex 2 16' .quit | cargo run --offline --locked -q -- "$db"
+```
+
+```text
+.hex PAGE BYTES | .quit
+00000000: 0d 00 00 00 01 0f f1 00 0f f1 00 00 00 00 00 00
+```
+
+这一版的 `00000000` 是本次读取的起点。对照前面 `ch24` 的 `00001000`，两边的首行字节完全相同。`ch1` 还没有 ASCII 栏、`.dbinfo` 或 SQL 执行器。
+
+### 拒绝零页号（`ch1`）
+
+单条命令模式下，下面的命令应返回退出码 1。先检查页号能避免在计算 `page - 1` 时发生下溢。
+
+```bash
+cargo run --offline --locked -q -- "$db" ".hex 0 16"
+```
+
+```text
+Error: 1-based page and at most 4096 bytes
+```
+
+### 从文件头读到查询结果（`ch24`）
+
+把完整 REPL 的输出和开头的手算结果对照。文件页数来自头部，表名来自第一页，查询走到第二页。末尾保留了处理 `.quit` 时打印的提示符，省略行尾空格。
+
+```bash
+printf '%s\n' .dbinfo .tables 'SELECT * FROM items;' .quit | cargo run --offline --locked -q -- "$db"
+```
+
+```text
+mini-sqlite v0.1.0 (enter .help for usage, .quit to exit)
+mini-sqlite> database page size:  4096
+write format:        1
+read format:         1
+reserved bytes:      0
+file change counter: 2
+database page count: 2
+freelist page count: 0
+schema cookie:       1
+schema format:       4
+text encoding:       1 (utf8)
+sqlite version:      3055000
+mini-sqlite> items
+mini-sqlite> id|title
+1|hello-rust
+mini-sqlite>
+```
+
+### 由 Rust 写库，用 SQLite 复查（`ch24`）
+
+换一个新文件。先确认 Rust 命令成功退出，再用 SQLite 检查结构并读出行值。这样既检查了页面布局，也能发现把文本长度或列序写错的问题。
+
+```bash
+cargo run --offline --locked -q -- "$lab/books.db" "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT); INSERT INTO books VALUES (1, 'Mini-SQLite in Rust');"
+sqlite3 -init /dev/null -list "$lab/books.db" "PRAGMA integrity_check; SELECT * FROM books;"
+```
+
+```text
+ok
+1|Mini-SQLite in Rust
+```
+
+在带有 `ch1` 标签的 `main` 仓库根目录运行 `python3 book/verify_samples.py`，可以用 SQLite 3.55.0、已缓存依赖的 Cargo 和 Python 3 重放上述实验及附录 A 的文件头示例。维护书稿时可加 `--write` 更新命令下方的输出，校验器会保留手写解释。
 
 ## 常见排错清单
 
@@ -523,10 +599,10 @@ fn format_hex_dump_alignment_and_ascii_sanitization() {
 
 | 现象 | 常见原因 | 排查与解决方法 |
 | :--- | :--- | :--- |
-| `.hex 1` 看到的全是 `00` | 文件刚被 `touch` 创建为空文件（0 字节），或尚未执行任何建表语句 | 官方 `sqlite3` 在空库执行第一条 DDL 前不会写入 Page 1；先执行一条 `CREATE TABLE` |
-| 打开官方建好的库报 `ExternalJournalPresent` | 官方 `sqlite3` 在 WAL 模式下仍开着连接，或者异常退出留下了 `-wal`/`-shm` 文件 | 先用 `sqlite3 /tmp/x.db "PRAGMA wal_checkpoint(TRUNCATE);"` 并正常退出 |
-| `.dbinfo` 显示 `page size` 报错 `UnsupportedFeature` | 目标库由特殊工具或 `PRAGMA page_size = 1024/8192` 创建 | 这是 Level 2 契约的正常保护行为；用 `PRAGMA page_size = 4096; VACUUM;` 重建即可 |
-| REPL 中看不到 `mini-sqlite>` 提示符 | 管道非交互输入时 `stdout` 缓冲或未调用 `stdout.flush()` | 确认 `run_repl` 中紧跟 `print!` 后调用了 `stdout.flush()?` |
+| `ch1` 的 `.hex 1 128` 没有输出 | 文件刚被 `touch` 创建为空文件（0 字节），或尚未执行任何建表语句 | 官方 `sqlite3` 在空库执行第一条 DDL 前不会写入 Page 1；先执行一条 `CREATE TABLE` |
+| `ch24` 打开官方建好的库报 `ExternalJournalPresent` | 官方 `sqlite3` 在 WAL 模式下仍开着连接，或者异常退出留下了 `-wal`/`-shm` 文件 | 先用 `sqlite3 "$db" "PRAGMA wal_checkpoint(TRUNCATE);"` 并正常退出 |
+| `ch24` 的 `.dbinfo` 显示 `page size` 报错 `UnsupportedFeature` | 目标库由特殊工具或 `PRAGMA page_size = 1024/8192` 创建 | 这是 Level 2 契约的正常保护行为；用 `PRAGMA page_size = 4096; VACUUM;` 重建即可 |
+| REPL 中看不到 `mini-sqlite>` 提示符 | `ch1` 不打印提示符，`ch24` 先读行再打印 | 输入 `.help` 并回车，观察帮助和提示符的顺序 |
 
 ## 本章总结与延伸思考题
 
@@ -547,14 +623,15 @@ fn format_hex_dump_alignment_and_ascii_sanitization() {
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch1`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch1`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch1
 cargo test --offline --locked --test chapter_01
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_01.rs`：
+下面是 `ch1` 中的 `tests/chapter_01.rs` 全文。
 
 ```rust
 use mini_sqlite::hex::{dump, read_page_prefix};
@@ -569,4 +646,9 @@ fn read_second_page_and_reject_zero() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

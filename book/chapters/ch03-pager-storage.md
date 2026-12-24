@@ -1,5 +1,7 @@
 # 第 3 章：Storage 抽象、干净页缓存与事务读写边界
 
+> **运行版本**　章末独立实验使用 `ch3`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 第 2 章从字节解析出 DatabaseHeader。我们现在能够知道一个页面应从哪个位置开始、文件的根页在哪里，以及一些编码和格式限制。接下来的目标是把这些信息变成一个稳定的 I/O 边界。B-Tree 不应该到处散落 File::seek、File::read 和错误处理；SQL 执行器更不应该知道系统调用怎样组成磁盘操作。
 
 本章的核心不是缓存命中率，而是建立正确的职责边界。我们从一个没有日志的教学型存储接口开始，演化为一个可以测试的 Pager、不可变页缓存与事务私有写集。此时已有回滚未提交内存状态的能力，但还没有**跨多个页的持久化提交原子性**。后者要到第 21 章的 Rollback Journal 和第 22 章的 WAL 才真正讨论和实现。
@@ -57,6 +59,17 @@ pub trait Storage: Send + Sync {
     fn len(&self) -> Result<u64>;
     fn set_len(&self, len: u64) -> Result<()>;
 
+    /// Identity of this backing store while held in an Arc. Wrappers sharing
+    /// a device must forward the underlying identity to exclude other owners.
+    fn storage_id(&self) -> usize {
+        std::ptr::from_ref(self).cast::<()>() as usize
+    }
+
+    /// Confirm that recovery and handoff still operate on the named device.
+    fn verify_identity(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
     }
@@ -74,81 +87,72 @@ is_empty 只是 len 的派生方法。对某些对象存储或稀疏文件，这
 
 ## 3.3 FileStorage：打开文件不等于获得 SQLite 互操作能力
 
-实现 FileStorage 的第一步是保留文件描述符，而不是每次操作都重新打开文件。以下代码节选给出打开主文件、内部 sidecar 和检测外部日志的完整路径：
+在 `ch3` 中，实现 FileStorage 的第一步是保留文件描述符，而不是每次操作都重新打开文件。以下代码节选给出打开主文件、内部 sidecar 和检测外部日志的完整路径：
 
 以下代码取自 `src/storage/io.rs`（当前配套源码节选）：
 
 ```rust
-/// Thread-safe `pread`/`pwrite` file storage with optional `flock` exclusive advisory lock.
+/// Random-access storage with an exclusive nonblocking flock.
 pub struct FileStorage {
     file: File,
     path: PathBuf,
-    holds_flock: bool,
 }
 
 impl FileStorage {
-    /// Open or create a main SQLite `.db` file:
-    /// 1. Rejects opening if external official SQLite `-wal`, `-shm`, or `-journal` files exist.
-    /// 2. Acquires an OS-level non-blocking exclusive advisory lock (`flock`).
     pub fn open_main_db(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        Self::reject_external_sqlite_sidecars(&path)?;
-
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o644)
-            .open(&path)?;
-
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` is a valid open file descriptor owned by `file`.
-        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                return Err(Error::DatabaseLocked);
-            }
-            return Err(Error::Io(err));
-        }
-
-        // flock identifies the inode, while log names use paths. Resolve
-        // symlinks and verify that the name still refers to the locked file.
-        let path = path.canonicalize()?;
-        let locked = file.metadata()?;
-        let named = path.metadata()?;
-        if (locked.dev(), locked.ino()) != (named.dev(), named.ino()) {
+        let path = path.as_ref();
+        Self::reject_external_sqlite_sidecars(path)?;
+        // Resolve an existing main-file alias, but never create the target of
+        // a dangling link. Only the canonical name owns recovery logs.
+        let canonical = match path.symlink_metadata() {
+            Ok(_) => path.canonicalize()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
+            Err(e) => return Err(e.into()),
+        };
+        Self::reject_external_sqlite_sidecars(&canonical)?;
+        let storage = Self::open_locked(&canonical, true)?;
+        let requested = path.metadata()?;
+        let locked = storage.file.metadata()?;
+        if (requested.dev(), requested.ino()) != (locked.dev(), locked.ino()) {
             return Err(Error::DatabaseLocked);
         }
-        if locked.nlink() != 1 {
-            return Err(Error::UnsupportedFeature(
-                "multiple hard links would permit independent recovery logs".into(),
-            ));
-        }
-        Self::reject_external_sqlite_sidecars(&path)?;
-        Ok(Self {
-            file,
-            path,
-            holds_flock: true,
-        })
+        Ok(storage)
     }
 
-    /// Open or create a `mini-sqlite` internal sidecar file (`-mini-journal` or `-mini-wal`).
     pub fn open_sidecar(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_locked(path.as_ref(), true)
+    }
+
+    fn open_locked(path: &Path, create: bool) -> Result<Self> {
+        // Never follow a substituted final component. O_NONBLOCK prevents
+        // a special file from stalling open before we can inspect the fd.
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .mode(0o644)
-            .open(&path)?;
-        Ok(Self {
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::UnsupportedFeature(
+                "storage requires a regular file".into(),
+            ));
+        }
+        // SAFETY: file owns this descriptor throughout the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(Error::DatabaseLocked);
+            }
+            return Err(err.into());
+        }
+        let storage = Self {
             file,
-            path,
-            holds_flock: false,
-        })
+            path: path.canonicalize()?,
+        };
+        storage.verify_identity()?;
+        Ok(storage)
     }
 
     pub fn path(&self) -> &Path {
@@ -187,17 +191,28 @@ impl FileStorage {
 ```rust
 impl Drop for FileStorage {
     fn drop(&mut self) {
-        if self.holds_flock {
-            let fd = self.file.as_raw_fd();
-            // SAFETY: `fd` remains valid until `self.file` drops right after `Drop::drop`.
-            unsafe {
-                let _ = libc::flock(fd, libc::LOCK_UN);
-            }
-        }
+        // A concurrent fork may briefly keep this descriptor alive before
+        // exec. Explicit release allows immediate reopen after handoff.
+        // SAFETY: self.file still owns the locked descriptor.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
 impl Storage for FileStorage {
+    fn verify_identity(&self) -> Result<()> {
+        let locked = self.file.metadata()?;
+        let named = self.path.symlink_metadata()?;
+        if !named.is_file() || (locked.dev(), locked.ino()) != (named.dev(), named.ino()) {
+            return Err(Error::DatabaseLocked);
+        }
+        if locked.nlink() != 1 {
+            return Err(Error::UnsupportedFeature(
+                "multiple hard links would permit independent recovery logs".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         self.file.read_exact_at(buf, offset)?;
         Ok(())
@@ -260,6 +275,10 @@ cargo run --offline --locked -- "$d/m.db" ".dbinfo"
 第二次命令应失败，报告存在外部 SQLite journal/WAL。该实验只说明 guard 的存在，不证明同时用两个程序访问数据库是安全的。临时样本可在关闭程序后丢弃。
 
 ### 一个文件为什么不能有两套日志
+
+如果 `db-mini-wal` 指向主库，清空日志也会把主库截成零字节。因此私有日志使用 `O_NOFOLLOW`，并逐个确认文件类型、硬链接数和文件身份。主库允许使用能解析到真实文件的符号链接。三份文件都必须取得排他锁，否则将活动 WAL 当成另一个主库的第二次打开就能破坏第一份数据库。
+
+`ch3` 的 `opened_log_rejects_a_second_owner` 用两个文件描述符复现这个冲突。`ch24` 再把这些保护组合起来。它先检查并锁住已存在的私有日志，再打开主库并补齐缺少的文件。`StorageLease` 还会检查传入的共享设备，防止同一个内存后端或同一文件描述符被重复分配角色。快照也持有租约，所以销毁数据库句柄后仍不能抢走正在读取的日志。
 
 假定 `alias.db` 是指向 `real.db` 的符号链接。排他锁作用在同一个文件上，而直接给两条路径各自追加 `-mini-wal` 会产生两套日志。即使两个进程从不同时运行，后来的进程也可能读到旧值。
 
@@ -1159,16 +1178,28 @@ sqlite3 "$d/fresh.db" 'PRAGMA integrity_check; PRAGMA page_count;'
 
 本章对应教学标签 `ch3`，配套源码中的接口在后续章节逐步扩展。我们现在有了可靠的页面读取边界、可替换的存储设备以及不会把未提交数据混入干净缓存的写集。下一章我们进入页面里真正的数据内容：用 SQLite 的特殊 Varint 编码表示小整数，用 Record header 与 serial type 将一行变化多端的 SQLite Value 变成跨语言可读的字节。
 
+<!-- measured:3 -->
+
+**本机实测**　Rust 初始化空库后，用 SQLite 依次检查完整性和总页数。
+
+```text
+ok
+1
+```
+
+<!-- end:3 -->
+
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch3`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch3`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch3
 cargo test --offline --locked --test chapter_03
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_03.rs`：
+下面是 `ch3` 中的 `tests/chapter_03.rs` 全文。
 
 ```rust
 use mini_sqlite::storage::{MemoryStorage, PageReader, Pager};
@@ -1180,6 +1211,22 @@ fn root_and_bounds() {
     assert_eq!(p.read_page(PageId::ROOT).unwrap()[100], 13);
     assert!(p.read_page(PageId::new(2).unwrap()).is_err());
 }
+
+#[test]
+fn opened_log_rejects_a_second_owner() {
+    use mini_sqlite::storage::FileStorage;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lab-mini-wal");
+    let log = FileStorage::open_sidecar(&path).unwrap();
+    assert!(FileStorage::open_main_db(&path).is_err());
+    drop(log);
+    FileStorage::open_main_db(&path).unwrap();
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

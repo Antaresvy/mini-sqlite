@@ -1,5 +1,7 @@
 # 第 14 章：VDBE 寄存器字节码虚拟机与指令集设计
 
+> **运行版本**　章末独立实验使用 `ch14`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 > **对应代码模块**：`src/vdbe/opcode.rs`、`src/vdbe/registers.rs`、`src/vdbe/compiler.rs`、`src/vdbe/vm.rs`、`tests/vdbe_execution.rs`  
 > **对应教学标签**：`ch14`
 
@@ -760,7 +762,22 @@ fn vdbe_vm_step_executes_real_bytecode_and_matches_explain() {
 >   EXPLAIN SELECT u.name, o.amount FROM users u LEFT JOIN orders o ON u.id = o.user_id ORDER BY u.id, o.id;
 > "
 > ```
-> 再运行 `cargo test --test vdbe_execution -- --nocapture`，对比两者的指令骨架：你会发现虽然官方 SQLite 把 `EvalExpr` 进一步拆细成了 `Column`/`Eq`/`Ge` 等更底层的微指令，但核心控制流（`Init -> OpenRead -> Rewind -> SeekGE/IdxSeek -> IdxRowid -> DeferredSeek/SeekRowid -> NullRow -> SorterInsert -> SorterSort -> ResultRow -> Halt`）在结构上高度同构！
+>
+> 在 `ch24` 的学习副本或 main 中运行对应的真实 `EXPLAIN`，而不是期待 Rust 测试自己打印指令：
+>
+> ```bash
+> lab=$(mktemp -d)
+> db="$lab/join.db"
+> cargo run --offline --locked -q -- "$db" "
+>   CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
+>   CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER, amount INTEGER);
+>   CREATE INDEX idx_orders_uid ON orders(user_id);
+>   EXPLAIN SELECT u.name, o.amount FROM users u LEFT JOIN orders o ON u.id = o.user_id ORDER BY u.id, o.id;
+> "
+> cargo test --offline --locked --test vdbe_execution -- --nocapture
+> ```
+>
+> 本机实际计划为 IndexNestedLoopJoin (Left) right=orders using index=idx_orders_uid。Rust 代码的指令含 Init、Rewind、IdxSeek、SeekRowid、NullRow、SorterInsert、SorterSort、ResultRow 和 Halt。SQLite 的 opcode 粒度和优化路径不同；两者不应逐条对应。测试独立验证真实 VM 轨迹与 JOIN 结果，而 `EXPLAIN` 命令用于直接观察编译结果。
 
 ---
 
@@ -783,16 +800,38 @@ fn vdbe_vm_step_executes_real_bytecode_and_matches_explain() {
 3. **思考题（寄存器生命周期复用）**：目前 `Compiler::alloc_reg()` 只增不减（类似 SSA 虚拟寄存器分配）。如果一个复杂查询包含 20 层嵌套 `Filter`，会分配 20 个 `pred_reg`。请思考：在什么情况下可以安全复用同一个临时寄存器？为什么 `matched_reg`（JOIN 匹配标志）和 `counter_reg`（LIMIT 计数器）在循环内绝对不能被其他表达式覆盖？
 4. **思考题（错误中断与资源清理）**：如果 `Vm::step()` 在执行到第 50 行时，因为某条记录底层磁盘页损坏而返回 `Err(Error::Corrupt(...))`，此时 `Vm` 中已经打开的 `cursors` 和 `sorters` 会发生资源泄漏吗？请结合 Rust 的所有权与 `Drop` 机制给出分析。
 
+### 模式字符与实际数据
+
+在 `ch14` 中，`sql_like_match` 先判断模式中的 `%`。即使数据恰好也以百分号开头，这一步也要留下可回溯的位置，否则 `'%abc' LIKE '%'` 会错误返回假。把这个表达式放进带 NOT 的 DELETE 就会误删记录。
+
+`sql_text_bytes` 会直接使用 BLOB 字节。把 `X'4142'` 与 `'c'` 拼接时先得到字节 `41 42 63`，再把它们解释成 UTF-8。CLI 显示的引号和十六进制前缀不会进入列值。拼接结果或 LIKE 需要的字节前缀不能解码为 UTF-8 时，本子集会明确拒绝。
+
+<!-- measured:14 -->
+
+**本机实测**　两台引擎各自建库，核对最后一条查询。这里保留 Rust 的列标题。
+
+```sql
+SELECT '%abc' LIKE '%' AS matched, X'4142'||'c' AS value;
+```
+
+```text
+matched|value
+1|ABc
+```
+
+<!-- end:14 -->
+
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch14`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch14`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch14
 cargo test --offline --locked --test chapter_14
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_14.rs`：
+下面是 `ch14` 中的 `tests/chapter_14.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -846,6 +885,23 @@ fn arithmetic_extremes_match_sqlite() {
         matches!(eval(BinaryOp::Mod,Value::Real(5.5),Value::Integer(2)),Value::Real(x) if x==1.0)
     );
 }
+
+#[test]
+fn wildcard_is_still_a_wildcard_when_data_starts_with_percent() {
+    use mini_sqlite::sql::{ast::BinaryOp, binder::BoundExpr};
+    use mini_sqlite::vdbe::expr_eval::eval_expr;
+    let expression = BoundExpr::Binary {
+        left: Box::new(BoundExpr::Literal(Value::Text("%abc".into()))),
+        op: BinaryOp::Like,
+        right: Box::new(BoundExpr::Literal(Value::Text("%".into()))),
+    };
+    assert_eq!(eval_expr(&expression, &vec![]).unwrap(), Value::Integer(1));
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

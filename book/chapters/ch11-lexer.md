@@ -1,5 +1,7 @@
 # 第 11 章：手写零正则 SQL 词法分析器
 
+> **运行版本**　章末独立实验使用 `ch11`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 经过前两篇的深潜，我们的存储引擎已经能够像真正的 SQLite 3 一样读写 4096 字节页、编解码变长记录、维护 3 层以上的 B+Tree 并回收 Freelist 空闲页。但到目前为止，驱动这一切的还是 Rust 函数调用（`table_btree_insert`、`scan_table_all`）。
 
 从本章起，我们正式进入**第三篇：SQL 前端与三值逻辑语义（M3 SQL Frontend）**。用户输入给数据库的是一段原始 UTF-8 字符串，例如：
@@ -36,6 +38,8 @@ SELECT typeof(9223372036854775807), typeof(9223372036854775808);
 SELECT (1 != 2), (1 <> 2), ('mini' || '-' || 'sqlite');
 SQL
 ```
+
+
 
 运行输出清晰地揭示了 SQLite 词法规范的五大要点：
 
@@ -769,11 +773,22 @@ fn lexer_handles_sqlite_literals_quotes_comments_and_spans() {
 > **🔬 动手与 sqlite3 互测：验证转义字符串与 Hex Blob 的端到端一致性**
 > 在终端分别用 `mini-sqlite` 和官方 `sqlite3` 执行同一组包含单引号转义、中文 UTF-8 与 `X'...'` Blob 的 SQL，比对输出结果：
 > ```bash
-> rm -f /tmp/lex_test.db
-> cargo run --quiet -- /tmp/lex_test.db "CREATE TABLE s(id INTEGER PRIMARY KEY, txt TEXT, raw BLOB);"
-> cargo run --quiet -- /tmp/lex_test.db "INSERT INTO s VALUES (1, 'It''s 你好', X'DEADBEEF');"
-> sqlite3 /tmp/lex_test.db "SELECT id, txt, hex(raw) FROM s;"
+> lab=$(mktemp -d)
+> db="$lab/lex_test.db"
+> cargo run --quiet -- "$db" "CREATE TABLE s(id INTEGER PRIMARY KEY, txt TEXT, raw BLOB);"
+> cargo run --quiet -- "$db" "INSERT INTO s VALUES (1, 'It''s 你好', X'DEADBEEF');"
+> sqlite3 "$db" "SELECT id, txt, hex(raw) FROM s;"
 > ```
+
+<!-- measured:11 -->
+
+**本机实测**　Rust 完成写入后，SQLite 读出的 id、文本和 BLOB 十六进制值。
+
+```text
+1|It's 你好|DEADBEEF
+```
+
+<!-- end:11 -->
 > 预期官方 `sqlite3` 输出：
 > ```text
 > 1|It's 你好|DEADBEEF
@@ -809,14 +824,15 @@ cargo test --offline --locked --test identifier_regression quoted_keywords_and_e
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch11`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch11`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch11
 cargo test --offline --locked --test chapter_11
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_11.rs`：
+下面是 `ch11` 中的 `tests/chapter_11.rs` 全文。
 
 ```rust
 use mini_sqlite::sql::{Token, tokenize};
@@ -843,4 +859,9 @@ fn lexer_distinguishes_quoted_identifiers_from_reserved_words() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

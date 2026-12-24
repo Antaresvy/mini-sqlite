@@ -10,9 +10,9 @@
 
 第二个极端是**玩具格式派**——为了“教学简化”，作者随手发明一套定长结构体或 JSON 行格式，把数据序列化到 `.mydb` 文件里。前几章看起来跑通了 CRUD，可一旦遇到真实世界里变长记录、页内碎片整理、跨页大字段溢出、B+Tree 分裂再平衡、以及断电时操作系统页缓存与物理介质不一致的残酷现实，那些玩具设计立刻就会分崩离析。更糟糕的是，因为格式是作者自己拍脑袋定的，**没有任何第三方工业工具能充当裁判**——你以为自己写对了，可能只是编解码器的两个 Bug 恰好互相抵消了而已。
 
-`mini-sqlite` 选择了第三条路：**以真实的 SQLite 3.55 二进制规范作为唯一裁判**。
+`mini-sqlite` 选择了第三条路：**以 SQLite 3 文件格式规范及本机 SQLite 3.55.0 实测作为兼容性裁判**。
 
-你在第 2 章解析出的 100 字节文件头、第 4 章编码出的 1–9 字节大端 Varint 与 Record 载荷、第 6 章串联起来的 Overflow 溢出页链表、第 9 章写出的 `1800/3000/1800` 三叶平衡分裂、第 16 章维护的 Index B-Tree 内部节点，以及第 22 章在 WAL 模式下经历崩溃恢复后 Checkpoint 回写的主库文件，**全部可以直接用本机官方 `sqlite3` 命令行工具打开、用 `dbstat` 虚拟表透视物理页布局、用 `PRAGMA integrity_check;` 验证字节级完整性**。
+你在第 2 章解析出的 100 字节文件头、第 4 章编码出的 1–9 字节大端 Varint 与 Record 载荷、第 6 章串联起来的 Overflow 溢出页链表、第 9 章写出的 `1800/3000/1800` 三叶平衡分裂、第 16 章维护的 Index B-Tree 内部节点，以及第 22 章在 WAL 模式下经历崩溃恢复后 Checkpoint 回写的主库文件，**在受支持的文件格式子集内，可在完整同步并成功交接后用本机官方 `sqlite3` 打开，通过 `dbstat` 和 `PRAGMA integrity_check;` 检查本次实验的磁盘布局与完整性**。
 
 当官方 `sqlite3` 对着你自己用 Rust 写出来的 `.db` 文件吐出那两个朴素的字母 `ok` 时，你会获得任何玩具项目都无法提供的工程确信感。
 
@@ -46,7 +46,7 @@
 
 [[DIAGRAM:arch_overview]]
 
-你可以在仓库 `/home/krvy/Projects/mini-sqlite/src/` 目录中看到与架构图一一对应的代码组织。整个库对外只暴露极简的顶层入口：
+你可以在仓库 `src/` 目录中看到与架构图一一对应的代码组织。整个库对外只暴露极简的顶层入口：
 
 ```rust
 // src/lib.rs
@@ -78,7 +78,7 @@ pub use error::{Error, Result};
 | **3. 存储与页缓存层** | `storage/{io,cache,pager}` | `Storage` trait、`FileStorage` (`pread`/`pwrite`/`flock`)、`MemoryStorage`、`FaultInjectionStorage`、`MainDbCache`、`WalFrameCache`、`Pager`、`InMemoryWriteTx` | 第 3 章 |
 | **4. 页内结构与 B-Tree 层** | `storage/{slotted,overflow,freelist,btree/}` | Slotted Page 槽位与碎片整理、Overflow 溢出页链表、Freelist 空闲页链表、Table B+Tree (`0x0D`/`0x05`)、Index B-Tree (`0x0A`/`0x02`)、节点分裂与再平衡 | 第 5–10、16 章 |
 | **5. 系统目录与 SQL 前端** | `catalog/`, `sql/` | `sqlite_schema` 目录加载、手写词法分析器、Pratt 优先级解析器、Binder 名称解析、三值逻辑（3VL）、类型亲和性（Affinity）与排序规则（Collation） | 第 8、11–13 章 |
-| **6. 查询规划与 VDBE 引擎** | `planner/`, `vdbe/` | 逻辑/物理计划、索引选择优化器、`EXPLAIN` / `EXPLAIN QUERY PLAN`、寄存器式字节码虚拟机、Nested Loop Join、外部排序与哈希聚合 | 第 14–15、17–19 章 |
+| **6. 查询规划与 VDBE 引擎** | `planner/`, `vdbe/` | 逻辑/物理计划、索引选择优化器、`EXPLAIN` / `EXPLAIN QUERY PLAN`、寄存器式字节码虚拟机、Nested Loop Join、内存排序与分组聚合 | 第 14–15、17–19 章 |
 | **7. 事务、恢复与并发层** | `transaction/`, `database.rs`, `connection.rs`, `integrity/` | RAII `StatementGuard` Savepoint、Rollback Journal、WAL 帧格式与 CRC32 校验、MVCC Snapshot Registry、`PRAGMA integrity_check` | 第 20–24 章 |
 
 为了让你直观感受这七层是如何协同工作的，不妨先追踪一条看似简单的 SQL 语句在 `mini-sqlite` 内部的完整生命周期：
@@ -93,8 +93,8 @@ INSERT INTO users(id, name) VALUES (42, 'Alice');
 4. **B-Tree 与页内布局层（`storage/btree/balance.rs` → `storage/slotted.rs`）**：通过 `PageWriter` 在 Table B+Tree 中按 `rowid = 42` 向下寻址到目标叶子页（`0x0D`）；如果载荷超出本地阈值，先分配 Overflow 页串联溢出链；如果目标叶子页剩余空间不足，先尝试页内碎片整理（Defragment），仍放不下则触发 B+Tree 分裂与父节点再平衡。
 5. **事务私有写集（`transaction/statement.rs`）**：上述所有对页缓冲区的修改，**全部暂存在当前事务私有的 `dirty_pages: BTreeMap<PageId, Arc<PageBuf>>` 中**。如果在写入二级索引时触发唯一约束违例（`Error::Constraint`），`StatementGuard` 的 RAII 回滚机制会瞬间撤销本条语句造成的全部页修改，而不会污染任何已提交数据或共享缓存。
 6. **持久化提交层（`transaction/journal.rs` 或 `transaction/wal/`）**：
-   - 在 Rollback Journal 模式下，先把被修改页的**旧镜像**写入 `-mini-journal` 并 `fsync`，再将新页写入主 `.db` 并 `fsync`，最后截断或删除日志。
-   - 在 WAL 模式下，只需把新页连同帧头和累积校验和追加写到 `-mini-wal` 并 `fsync`，再原子推进 `SnapshotRegistry` 的最新提交帧号，读线程立刻可以无锁读取新旧两个不同快照。
+   - 在 Rollback Journal 模式下，先把被修改页的**旧镜像**写入 `-mini-journal` 并同步，再写入并同步有效日志头；之后才写入并同步主 `.db`，最后使日志失效、截断并同步。
+   - 在 WAL 模式下，把新页连同帧头和累积校验和追加写到 `-mini-wal` 并同步，再在状态写锁保护下推进 `WalState` 的最新提交帧号；`SnapshotRegistry` 记录活跃读者的位置。读者通过锁协调并发读取各自的新旧快照，并非无锁算法。
 7. **离线交接层（`database.rs::close_for_handoff`）**：当 REPL 或单条命令正常退出时，调用可返回错误的 `close_for_handoff()`，在最后所有者状态确认日志屏障成功后才释放句柄。仅凭普通 Rust Drop 无法证明交接成功。
 
 注意这个分层中一条至关重要的依赖铁律：**下层永远不依赖上层**。`format/` 不知道 `Pager` 的存在；`storage/btree/` 只通过 `PageReader` 和 `PageWriter` 两个 trait 读写页面，完全不知道自己背后连的是纯内存测试桩、Rollback Journal 事务还是 WAL MVCC 快照。正是这种解耦，让我们能用同一套 B-Tree 代码从第 7 章一路跑到第 23 章而不推倒重来。
@@ -317,8 +317,8 @@ tempfile = "3.27"
 | **里程碑一：字节与页基石** | **第一篇（第 0–4 章）**<br>序言、十六进制与 REPL、文件头与类型、Pager 与存储、Varint 与 Record | 跑起 `mini-sqlite` REPL；用 `.hex` 与 `.dbinfo` 解剖官方 `sqlite3` 生成的 `.db`；建立 `FaultInjectionStorage` 断电模拟器；实现 100% 字节精确的 Varint 与 Record 编解码 |
 | **里程碑二：只读与可写表引擎** | **第二篇（第 5–10 章）**<br>Slotted Page、Overflow 溢出页、Table B-Tree 只读扫描、`sqlite_schema` 目录、B-Tree 插入与分裂、B-Tree 删除与 Freelist | 直接读取官方 `sqlite3` 建好的多表库与超长文本溢出链；实现 B+Tree 插入、三叶平衡分裂、删除回收与 Freelist 复用；写出的表通过官方 `PRAGMA integrity_check;` |
 | **里程碑三：SQL 前端与字节码执行** | **第三篇（第 11–15 章）**<br>手写词法器、Pratt 语法解析器、Binder 与三值逻辑、VDBE 寄存器虚拟机、CRUD 编译器 | 告别硬编码 API，在 REPL 里直接敲 `CREATE TABLE`、`INSERT`、`SELECT ... WHERE`、`UPDATE`、`DELETE`，完整支持 SQLite 三值 NULL 逻辑与类型亲和性 |
-| **里程碑四：二级索引、优化器与复杂查询** | **第四篇（第 16–19 章）**<br>Index B-Tree、查询优化器与 `EXPLAIN`、多表 JOIN、外部排序与分组聚合 | 支持 `CREATE INDEX` 与索引范围扫描；用 `EXPLAIN QUERY PLAN` 观察走索引还是全表扫描；实现 `INNER/LEFT JOIN`、`ORDER BY`、`GROUP BY`、`HAVING` 与聚合函数 |
-| **里程碑五：崩溃恢复与并发事务** | **第五篇（第 20–23 章）**<br>语句级 Savepoint、Rollback Journal、WAL 日志格式与恢复、MVCC 快照隔离与 Checkpoint | 实现显式 `BEGIN / COMMIT / ROLLBACK`；在 `FaultInjectionStorage` 模拟任意字节撕裂与断电下 100% 零损坏恢复；在 WAL 模式下跑通多线程并发读 + 单写者快照隔离 |
+| **里程碑四：二级索引、优化器与复杂查询** | **第四篇（第 16–19 章）**<br>Index B-Tree、查询优化器与 `EXPLAIN`、多表 JOIN、内存排序与分组聚合 | 支持 `CREATE INDEX` 与索引范围扫描；用 `EXPLAIN QUERY PLAN` 观察走索引还是全表扫描；实现 `INNER/LEFT JOIN`、`ORDER BY`、`GROUP BY`、`HAVING` 与聚合函数 |
+| **里程碑五：崩溃恢复与并发事务** | **第五篇（第 20–23 章）**<br>语句级 Savepoint、Rollback Journal、WAL 日志格式与恢复、MVCC 快照隔离与 Checkpoint | 实现显式 `BEGIN / COMMIT / ROLLBACK`；在 `FaultInjectionStorage` 设定的断电、写入与同步失败、部分字节落盘等故障模型下验证恢复及明确拒绝路径；在 WAL 模式下跑通多线程并发读 + 单写者快照隔离 |
 | **里程碑六：工程闭环与超越** | **第六篇（第 24 章）**<br>一致性校验、模糊测试与迈向生产 | 实现内置 `PRAGMA integrity_check`、随机化差分测试（与官方 `sqlite3` 逐行对拍），并探讨迈向 Level 3 跨进程共享与现代存储引擎演进之路 |
 
 为了方便你在整个学习过程中快速定位任意技术主题对应的章节与源码文件，下面列出完整的 24 章技术索引表：
@@ -326,7 +326,7 @@ tempfile = "3.27"
 | 章节 | 标题主题 | 核心源码文件 | 关键技术与验证焦点 |
 | :--- | :--- | :--- | :--- |
 | 第 0 章 | 序言与架构契约 | `lib.rs`, `error.rs`, `Cargo.toml` | Level 2 契约、7 层架构、`Corrupt` vs `UnsupportedFeature` |
-| 第 1 章 | 十六进制透视与 REPL | `main.rs`, `repl.rs`, `format/header.rs` | 4096B 页哲学、`clap` CLI、`format_hex_dump`、大端字节序 |
+| 第 1 章 | 十六进制透视与 REPL | `main.rs`, `hex.rs` | `ch1` 读页与十六进制转储，`ch24` 对照完整 REPL |
 | 第 2 章 | 文件头与强类型基石 | `types/{page_id,row_id,value}.rs`, `format/header.rs` | `PageId(NonZeroU32)` 生态位优化、100B 文件头、闭包借用修复 |
 | 第 3 章 | 存储抽象与页缓存 | `storage/{io,cache,pager}.rs` | `Storage` trait、`pread`/`pwrite`/`flock`、`FaultInjectionStorage`、干净页 LRU |
 | 第 4 章 | Varint 与 Record 编解码 | `format/{varint,serial_type,record}.rs` | 1–9B 大端 Varint、Serial Type、24/48 位算术右移、127→129 定点循环 |
@@ -357,10 +357,10 @@ tempfile = "3.27"
 > rustc --version
 > cargo --version
 > sqlite3 --version
-> cd /home/krvy/Projects/mini-sqlite
-> cargo test --lib format::
+> # 在学习副本的仓库根目录执行
+> cargo test --offline --locked --lib format::
 > ```
-> 你应该能看到 `rustc` 支持 Edition 2024、`sqlite3` 输出版本号（本书示例基于 3.55.x，任何 3.35+ 版本均可完美互测），且 `format::` 模块下的单元测试全部亮绿通过。
+> 请在 `main` 或 `ch24` 运行这组命令，并预先缓存 Cargo 依赖。Rust 工具链须支持 Edition 2024；本书实测使用 SQLite 3.55.0。其他版本可用于探索支持范围内的文件格式与 SQL，但输出、版本号字节及行为可能不同，不能保证完全互测。
 
 ## 全书的“十步渐进式”写作范式
 
@@ -371,7 +371,7 @@ tempfile = "3.27"
 3. **三层深度拆解**：从**物理格式规范 → 算法与数据结构 → 系统级不变量**三个层次剖析为什么 SQLite 要这样设计，而不是凭感觉随便定。
 4. **反例构造与边界爆破**：主动构造一个让朴素实现彻底翻车的反例（比如 127→129 字节的 Record Header 自指边界、LRU 淘汰脏页破坏原子性、24 位负整数符号扩展缺失），让你牢牢记住“为什么必须这样做”。
 5. **Rust 类型与所有权边界剖析**：展示如何把数据库不变量编码进 Rust 类型系统，并坦诚还原编写真实代码时踩过的借用检查器或生命周期坑。
-6. **生产级完整实现**：贴出与 `/home/krvy/Projects/mini-sqlite/src/` 中 **100% 一致、可直接编译运行**的 Rust 代码，绝不使用省略核心逻辑的伪代码。
+6. **对照可运行源码**。讲解片段聚焦当前问题，完整实现以对应标签为准。章末测试全文会同标签文件逐字核对。
 7. **设计权衡与代价剖析**：诚实讨论我们在时间复杂度、内存占用、代码简洁度与 Level 2 兼容性之间做出的取舍。
 8. **自动化单元测试**：给出覆盖边界条件、异常注入与回归用例的 `#[test]`，用代码锁定不变量。
 9. **与官方 `sqlite3` 双向交叉互测**：提供可复制执行的 Bash / SQL 实验步骤，用官方 `sqlite3` 检验我们的实现。
@@ -387,20 +387,22 @@ tempfile = "3.27"
 
 - 顶部带有真实路径注释（例如 `// src/format/header.rs`）的代码块用于定位对应模块。章节为了分步推导可能节选局部函数或展示尚未重构的接口，并不承诺可以单独复制编译；完整实现以该版 Git 标签中的文件为准。
 - 顶部带有 `// [反例 / 演进草稿]` 或 `// [示例]` 标记的代码块，用于展示错误设计、借用检查器报错场景或调用方示例，刻意与生产代码区分开，避免误复制。
-- 所有十六进制字节转储均采用与 `xxd`、`hexdump -C` 及本书 `.hex` 命令完全一致的 16 字节/行格式（左侧 8 位十六进制绝对偏移，中间两组 8 字节十六进制，右侧可打印 ASCII 字符，不可打印字节以 `.` 占位）。
+- 完整工具（`ch24`）及附录的文件头转储使用每行 16 字节、文件绝对偏移、两组十六进制字节与 ASCII 栏的形式；`ch1` 的早期工具使用相对起点，不提供 ASCII 栏。其他命令如 `xxd`、`od` 也可能采用不同的分组和显示格式。
 - 涉及二进制位运算与字节偏移时，统一使用 `0x` 前缀表示十六进制、使用 `0b` 前缀表示二进制，并严格注明是大端（Big-Endian）还是本机字节序（Native-Endian）。
 
 ## 如何使用本书与配套仓库
 
 为了获得最佳学习体验，建议你采用**双窗口对照法**：左侧阅读本书章节，右侧打开 `mini-sqlite` 仓库与终端。
 
-公开仓库的教学分支是 `chapters`，提供 `ch1` 至 `ch24` 共 24 个真实的章节代码版本；历次修订保留在审查记录与本地历史备份中。每章末尾的“阶段源码实验”对应阶段源码；后文引用的完整 SQL、日志、审核回归等综合实验在最终版本运行。不要把后续阶段的 API 强加到提前的标签。
+本版的教学分支是 `chapters`，提供 `ch1` 至 `ch24` 共 24 个真实的章节代码版本；历次修订保留在审查记录与本地历史备份中。每章末尾的“阶段源码实验”对应阶段源码；后文引用的完整 SQL、日志、审核回归等综合实验在最终版本运行。不要把后续阶段的 API 强加到提前的标签。
 
-建议另建本地学习副本以免切换标签覆盖正在编辑的工程：
+在主仓库根目录执行下面的命令。另建学习副本可以保留手头的工作，也能直接取得本地修订的标签。
+
+书中标记为 `bash` 的命令使用 Bash 语法（包含 `<<'SQL'` 形式的 Here Document）。若默认终端是 Fish，请先运行 `bash`，再粘贴整段命令。实际字节转储还受 SQLite 版本、建库语句的原文及事务次数影响；应使用实验指定的新库，不要复用先前的临时数据库。
 
 ```bash
-git clone /path/to/mini-sqlite mini-sqlite-study
-cd mini-sqlite-study
+git clone -b main . ../mini-sqlite-study
+cd ../mini-sqlite-study
 git switch --detach ch1
 cargo test --offline --locked --test chapter_01
 # 读完第一章再进入第二章
@@ -410,7 +412,9 @@ cargo test --offline --locked --test chapter_02
 git switch --detach ch24
 ```
 
-下面是最终完整引擎的常用命令：
+章节实验用对应的 `chN`。正文的 SQL、完整命令行和综合测试统一用 `ch24`，书稿工具和附录 A 的编码示例用 `main`。切换前先保存个人改动。静态结构图和手算推导用于解释算法，本机实测块可以在主线运行 `python3 book/verify_book.py --run` 重放。
+
+下面是 `ch24` 的常用命令。
 
 ```bash
 # 查看仓库中的所有章节标签与提交历史
@@ -422,11 +426,12 @@ cargo test --lib format::header
 cargo test --lib storage::pager
 cargo test --lib format::record
 
-# 编译并启动交互式 REPL（打开或创建一个文件库）
-cargo run -- /tmp/demo.db
+# 在新建临时目录中启动交互式 REPL（输入 .quit 退出）
+demo_lab=$(mktemp -d)
+cargo run --offline --locked -- "$demo_lab/demo.db"
 
-# 单条命令模式：执行一条 SQL 或元命令后自动 Checkpoint 并退出
-cargo run -- /tmp/demo.db ".dbinfo"
+# 单条命令模式：执行一条 SQL 或元命令后确认交接并退出
+cargo run --offline --locked -- "$demo_lab/demo.db" ".dbinfo"
 ```
 
 如果在阅读过程中你发现某一段代码的行为与直觉不符，不要只靠眼睛“人肉模拟”——请立刻写一个 10 行的小测试跑一遍，或者用官方 `sqlite3` 生成一个对比样本，用第 1 章马上就要写的 `.hex` 命令把字节打印出来。在存储引擎的世界里，**磁盘上的字节从不说谎**。
@@ -439,7 +444,7 @@ cargo run -- /tmp/demo.db ".dbinfo"
 
 | 架构维度 | 官方 C 语言 SQLite 3.55 | Rust `mini-sqlite` | 差异背后的工程理由 |
 | :--- | :--- | :--- | :--- |
-| **磁盘主库格式** | 100 字节文件头 + 4096B 页 + Big-Endian Varint + Slotted Page + Table/Index B-Tree + Overflow + Freelist | **字节级 100% 遵循**（4096B 页、Schema Format 4、UTF-8 子集） | 保证 Level 2 离线双向互操作，官方 `sqlite3` 随时充当裁判 |
+| **磁盘主库格式** | 100 字节文件头 + 4096B 页 + Big-Endian Varint + Slotted Page + Table/Index B-Tree + Overflow + Freelist | **明确兼容子集**（4096B 页、Schema Format 4、UTF-8） | 保证 Level 2 离线双向互操作，官方 `sqlite3` 随时充当裁判 |
 | **页号类型表示** | `typedef u32 Pgno;` 裸整型，靠 `assert(pgno > 0)` 运行期防错 | `pub struct PageId(NonZeroU32);` 编译期消灭 `0` 页号 | 零开销且 `Option<PageId>` 仅占 4 字节，编译期彻底杜绝 `pgno - 1` 下溢 |
 | **页缓存（PCache）** | 全局页缓存同时存放干净页与未提交脏页；内存紧张时可将脏页提前 spill（落盘前写 Journal） | `MainDbCache` 与 `WalFrameCache` **只存已提交干净页**；未提交脏页严格隔离在事务私有 `BTreeMap` | 彻底消除“LRU 淘汰脏页破坏原子性”这一类极隐蔽 Bug，大幅简化并发与恢复模型 |
 | **跨进程文件锁** | 复杂的五态字节范围锁（`UNLOCKED → SHARED → RESERVED → PENDING → EXCLUSIVE`，锚定 1GB 偏移） | 主库打开时单次 `flock(LOCK_EX \| LOCK_NB)` 独占 + 拒绝外部 `-wal/-shm/-journal` | 瞄准 Level 2 契约，避免跨平台 POSIX `fcntl` 锁在同进程关闭任一 fd 即释放全部锁的臭名昭著陷阱 |
@@ -503,7 +508,7 @@ fn open_user_db(path: &str) {
 2. **用 NewType 在边界完成一次校验，内部永远信任类型**：在解析磁盘字节的那一行代码把 `u32` 转换成 `PageId` 或 `Option<PageId>`；一旦进入内核内部，所有函数签名都接收 `PageId`，从此再也不需要在几十个函数里反复写 `if page_no == 0 { return Err(...); }`。
 3. **只读数据共享用 `Arc<PageBuf>`，写入修改走写时复制（Copy-on-Write）**：共享页缓存里的 4096 字节数组永远是不可变的 `Arc<PageBuf>`。任何写事务要修改某页时，先克隆一份私有 `PageBuf` 到自己的 `dirty_pages` 中修改，完全避免在缓存页上加读写锁带来的死锁风险。
 4. **用 RAII `Drop` 守卫绑定资源释放与事务清理**：文件级 `flock` 在 `FileStorage::drop` 中自动解锁；语句级 Savepoint 在 `StatementGuard::drop` 中检查是否已调用 `commit()`，若因 `?` 提前返回则自动回滚脏页；MVCC 读快照在 `WalReadSnapshot::drop` 中自动从 `SnapshotRegistry` 注销 `read_mark`。**让编译器替你记住清理动作，永远比人肉写 `cleanup()` 可靠**。
-5. **临界区只做内存操作，绝不在持有 `Mutex` 期间做磁盘 I/O**：在页缓存和快照注册表中，我们始终遵循“加锁 → 查表/克隆 `Arc` → 立刻释放锁 → 再执行 `pread`/`pwrite`/`fsync`”的短临界区模式，防止单个慢速磁盘 I/O 卡死所有并发读线程。
+5. **尽量缩短缓存与状态锁的临界区**：多数读页路径先加锁获取必要的元数据或 `Arc`，再释放状态锁进行磁盘读写。不过 WAL 写者和 Checkpoint 仍须持有相应协调锁，最终 Truncate 等边界必须同步保护状态。因此不能把短临界区原则误解为所有 I/O 都无锁执行，也不能承诺一个慢 I/O 永不阻塞其他线程。
 
 > **🦀 Rust 惯用法与避坑：为什么 `Value` 故意不实现 `PartialEq` 和 `Ord`？**
 > 在第 2 章定义核心类型 `src/types/value.rs` 时，你会惊讶地发现 `Value` 枚举头上只有 `#[derive(Debug, Clone)]`，而刻意没有派生 `PartialEq` 或 `Ord`。原因在于 SQL 的比较语义与 Rust 的等价关系存在根本冲突：在 SQL 中 `NULL == NULL` 的结果不是 `true` 而是 `UNKNOWN`（三值逻辑），而整数 `1` 和浮点数 `1.0` 在 SQL 比较中相等、且超大 `i64` 转 `f64` 会丢精度！如果我们草率地 `#[derive(PartialEq)]`，迟早有人在 `WHERE` 或 `ORDER BY` 里不小心写下 `a == b`，埋下极难察觉的语义 Bug。把“容易误用的 trait”直接从类型上拿掉，迫使所有 SQL 比较走专门的 `crate::sql::comparison` 模块，正是 Rust“让错误代码无法通过编译”哲学的最佳体现。
@@ -512,11 +517,13 @@ fn open_user_db(path: &str) {
 
 在合上序言进入第 1 章之前，让我们立刻动手在 `/tmp` 下用官方 `sqlite3` 造一个极简的测试库，看看官方工具本身自带了哪些强大的“透视镜”。这些命令会在全书 24 章的互测环节中被反复使用。
 
-打开终端，执行以下命令：
+在 Bash 中执行以下命令。后续两段命令在同一个终端内使用新的临时目录：
 
 ```bash
-rm -f /tmp/hello.db
-sqlite3 /tmp/hello.db <<'SQL'
+hello_lab=$(mktemp -d)
+hello_db="$hello_lab/hello.db"
+sqlite3 -init /dev/null "$hello_db" <<'SQL'
+PRAGMA page_size=4096;
 CREATE TABLE users (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
@@ -527,35 +534,35 @@ INSERT INTO users VALUES (2, 'Bob', 87.0);
 SQL
 ```
 
-现在用官方 `sqlite3` 的内置诊断工具给 `/tmp/hello.db` 做一次“全身 CT”：
+现在用官方 `sqlite3` 的内置诊断工具给 `$hello_db` 做一次“全身 CT”：
 
 ```bash
 # 1. 查看文件物理大小（字节）
-ls -l /tmp/hello.db
+ls -l "$hello_db"
 
 # 2. 导出 100 字节文件头解析摘要
-sqlite3 /tmp/hello.db ".dbinfo"
+sqlite3 -init /dev/null "$hello_db" ".dbinfo"
 
 # 3. 校验整个数据库 B-Tree 与页内结构完整性
-sqlite3 /tmp/hello.db "PRAGMA integrity_check;"
+sqlite3 -init /dev/null "$hello_db" "PRAGMA integrity_check;"
 
 # 4. 查看隐藏的系统目录表 sqlite_schema
-sqlite3 /tmp/hello.db "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema;"
+sqlite3 -init /dev/null "$hello_db" "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema;"
 ```
 
 在标准 SQLite 3.55.x 环境下，你会观察到几个极其关键的物理事实：
 
 1. **文件大小精确等于 `8192` 字节（2 个 4096 字节页）**：Page 1 存放 100 字节文件头 + `sqlite_schema` 系统表的根节点；Page 2 存放用户表 `users` 的 B+Tree 根节点（`rootpage = 2`）。哪怕表里只插了两行数据，SQLite 也会按整页（4096 字节）向操作系统申请空间。
-2. **`.dbinfo` 输出的所有字段都来自前 100 字节**：`database page size: 4096`、`write format: 1`、`read format: 1`、`schema format: 4`、`text encoding: 1 (utf8)`、`database page count: 2`。第 2 章我们将亲手用 Rust 解析并复现与 `.dbinfo` 完全一致的输出。
+2. **`.dbinfo` 的文件头字段来自前 100 字节**：`database page size: 4096`、`write format: 1`、`read format: 1`、`schema format: 4`、`text encoding: 1 (utf8)`、`database page count: 2`。第 2 章我们将亲手用 Rust 解析并核对这些关键字段。
 3. **`sqlite_schema` 本身就是一张普通表**：它没有任何特殊的存储格式，只是根页号硬编码为 `PageId::ROOT`（即 Page 1）。你在第 7 章写完通用的 Table B+Tree 只读扫描器之后，第 8 章只需要往 Page 1 一指，整个数据库的 Schema 元数据就自动浮现出来了。
 
-再看一个更有意思的检查——如果你把 `PRAGMA page_size = 8192;` 写进另一个测试库 `/tmp/hello8k.db`，然后尝试用 `mini-sqlite` 打开它：
+再看一个更有意思的检查：在同一个临时目录中另建 8192 字节页的测试库，然后尝试用 `ch24`（或 `main`）的完整 `mini-sqlite` 打开它：
 
 ```bash
-rm -f /tmp/hello8k.db
-sqlite3 /tmp/hello8k.db "PRAGMA page_size = 8192; CREATE TABLE t(x INT);"
-cd /home/krvy/Projects/mini-sqlite
-cargo run -- /tmp/hello8k.db ".dbinfo"
+large_db="$hello_lab/hello8k.db"
+sqlite3 -init /dev/null "$large_db" "PRAGMA page_size = 8192; CREATE TABLE t(x INT);"
+# 在学习副本的仓库根目录执行
+cargo run --offline --locked --quiet -- "$large_db" ".dbinfo"
 ```
 
 你会看到 `mini-sqlite` 优雅地报错并退出：
@@ -564,7 +571,7 @@ cargo run -- /tmp/hello8k.db ".dbinfo"
 Error: unsupported SQLite feature: page size 8192 is not supported (mini-sqlite requires 4096-byte pages)
 ```
 
-它既没有崩溃，也没有误报 `corrupt database file`，更没有对 `/tmp/hello8k.db` 写入哪怕一个字节——这就是我们在序言中定下的 Level 2 契约与错误边界在真实运行时的样子。
+它既没有崩溃，也没有误报 `corrupt database file`，而且本次实验的主库 `$large_db` 字节保持不变——这就是我们在序言中定下的 Level 2 契约与错误边界在真实运行时的样子。
 
 ## 全书测试分层与质量防线
 
@@ -573,14 +580,14 @@ Error: unsupported SQLite feature: page size 8192 is not supported (mini-sqlite 
 | 测试层级 | 运行命令示例 | 测试目标与验证手段 |
 | :--- | :--- | :--- |
 | **1. 模块内单元测试** | `cargo test --lib format::varint` | 锁定底层编解码、边界值（0、127、128、`i64::MIN`、24/48 位负数、截断输入）与不变量 |
-| **2. 故障注入测试** | `cargo test --lib storage::pager` | 基于 `FaultInjectionStorage` 模拟第 N 次写入失败、第 N 次 `fsync` 失败与任意字节撕裂（Torn Write） |
+| **2. 故障注入测试** | `cargo test --lib storage::pager` | 基于 `FaultInjectionStorage` 模拟第 N 次写入失败、第 N 次 `fsync` 失败与指定字节范围撕裂（Torn Write） |
 | **3. 并发与快照隔离测试** | `cargo test --test concurrency` | 多线程并发开启 `WalReadSnapshot` 与写入事务，断言旧快照不可见新提交且升级触发 `BusySnapshot` |
 | **4. 官方 `sqlite3` 双向互测** | `cargo test --tests` | 启动本机真实 `sqlite3` 进程交叉读写，运行 `PRAGMA integrity_check;` 并逐行比对查询输出 |
 
 > **🔬 动手与 sqlite3 互测：用一条命令跑通全套互测基线**
 > 如果你想在阅读正文之前先确认仓库当前的完整健康状态，可以运行完整测试套件（包含单元测试与与官方 `sqlite3` 的集成测试）：
 > ```bash
-> cd /home/krvy/Projects/mini-sqlite
+> # 在学习副本的仓库根目录执行
 > cargo test
 > ```
 > 记住这个命令——每当你学完一章、或者自己动手做完章末扩展练习后，跑一遍 `cargo test` 就是最可靠的回归保险。

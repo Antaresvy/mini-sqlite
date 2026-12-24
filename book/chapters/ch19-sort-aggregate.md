@@ -1,5 +1,7 @@
 # 第 19 章：临时排序器（Sorter）、排序分组 `GROUP BY` 与聚合器
 
+> **运行版本**　章末独立实验使用 `ch19`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 > **本章目标**：在上一章打通多表 `JOIN` 之后，我们的查询引擎已经能够把任意关系表拼装成宽行流。然而，分析型查询最核心的“临门一脚”——`ORDER BY`、`GROUP BY`、`HAVING`、五大聚合函数（`COUNT` / `SUM` / `AVG` / `MIN` / `MAX`）、`DISTINCT` 以及 `LIMIT / OFFSET`——尚未落地。本章将采用渐进式推导的方式，从“为什么流式分组会崩溃”出发，一步步构建 `EphemeralSorter`、`Accumulator`、排序分组归约器与完整的 VDBE 字节码管线，并复盘一个在 `ORDER BY COUNT(*) DESC` 场景下真实爆发的 **P1-2 级缺陷**。
 
 ---
@@ -180,7 +182,7 @@ SQL 聚合函数看似简单，但边界语义极多。如果漏掉哪怕一条�
 | `AVG` 非空输入 | 无论输入是整数还是浮点，结果永远是 **`REAL`**（`f64`） | 用整数除法截断小数部分 |
 | `MIN` / `MAX` 混合类型 | 按 SQLite 全序 `INTEGER/REAL < TEXT < BLOB` 比较，跳过 `NULL` | 遇到不同类型直接报错 |
 
-来看 `src/vdbe/aggregate.rs` 中 `Accumulator` 枚举的真实实现，它是如何用 Rust 的代数数据类型（ADT）把上述 7 条规则严丝合缝地编码进去的：
+下面是 `ch19` 中 `src/vdbe/aggregate.rs` 的实现。每个累加器只保存自己的状态，但分组过程还需要保存输入行。`step_extremum` 会返回是否需要更换代表行，防止普通列和最大值取自两条不同记录。
 
 ```rust
 use std::cmp::Ordering;
@@ -325,35 +327,32 @@ impl Accumulator {
                 }
             }
             Self::Sum(state) | Self::Avg(state) => state.step(value),
-            Self::Min { current } => {
-                if value.is_null() {
-                    return;
-                }
-                match current {
-                    None => *current = Some(value.clone()),
-                    Some(cur) => {
-                        if compare_storage_values(value, cur, Collation::Binary) == Ordering::Less {
-                            *current = Some(value.clone());
-                        }
-                    }
-                }
-            }
-            Self::Max { current } => {
-                if value.is_null() {
-                    return;
-                }
-                match current {
-                    None => *current = Some(value.clone()),
-                    Some(cur) => {
-                        if compare_storage_values(value, cur, Collation::Binary)
-                            == Ordering::Greater
-                        {
-                            *current = Some(value.clone());
-                        }
-                    }
-                }
+            Self::Min { .. } | Self::Max { .. } => {
+                self.step_extremum(value);
             }
         }
+    }
+
+    /// Return whether this row supplies the bare columns. Equal non-NULL
+    /// values keep the first winner. Until any non-NULL value appears,
+    /// SQLite replaces the candidate on every row, including NULLs.
+    pub(crate) fn step_extremum(&mut self, value: &Value) -> bool {
+        let (current, better) = match self {
+            Self::Min { current } => (current, Ordering::Less),
+            Self::Max { current } => (current, Ordering::Greater),
+            _ => unreachable!("only MIN/MAX select a representative row"),
+        };
+        if value.is_null() {
+            return current.is_none();
+        }
+        if current
+            .as_ref()
+            .is_some_and(|cur| compare_storage_values(value, cur, Collation::Binary) != better)
+        {
+            return false;
+        }
+        *current = Some(value.clone());
+        true
     }
 
     pub fn finalize(&self) -> Result<Value> {
@@ -363,134 +362,6 @@ impl Accumulator {
             Self::Avg(state) => Ok(state.avg()),
             Self::Min { current } | Self::Max { current } => {
                 Ok(current.clone().unwrap_or(Value::Null))
-            }
-        }
-    }
-}
-```
-
-核心状态转移发生在 `step(&mut self, value: &Value)` 与 `finalize(&self) -> Value` 中：
-
-```rust
-// src/vdbe/aggregate.rs (续)
-impl Accumulator {
-    pub fn step(&mut self, value: &Value) {
-        match self {
-            Self::Count { count, wildcard } => {
-                if *wildcard || !value.is_null() {
-                    *count += 1;
-                }
-            }
-            Self::Sum {
-                has_value,
-                int_sum,
-                real_sum,
-                use_real,
-            } => {
-                if value.is_null() {
-                    return;
-                }
-                *has_value = true;
-                match value {
-                    Value::Integer(i) => {
-                        if *use_real {
-                            *real_sum += *i as f64;
-                        } else if let Some(s) = int_sum.checked_add(*i) {
-                            *int_sum = s;
-                        } else {
-                            *use_real = true;
-                            *real_sum = (*int_sum as f64) + (*i as f64);
-                        }
-                    }
-                    Value::Real(f) => {
-                        if !*use_real {
-                            *use_real = true;
-                            *real_sum = *int_sum as f64;
-                        }
-                        *real_sum += *f;
-                    }
-                    Value::Text(s) => {
-                        let num = crate::sql::affinity::coerce_for_arithmetic(&Value::Text(
-                            s.clone(),
-                        ));
-                        self.step(&num);
-                    }
-                    _ => {}
-                }
-            }
-            Self::Avg { count, sum } => {
-                if value.is_null() {
-                    return;
-                }
-                let f = match value {
-                    Value::Integer(i) => *i as f64,
-                    Value::Real(f) => *f,
-                    other => match crate::sql::affinity::coerce_for_arithmetic(other) {
-                        Value::Integer(i) => i as f64,
-                        Value::Real(f) => f,
-                        _ => 0.0,
-                    },
-                };
-                *count += 1;
-                *sum += f;
-            }
-            Self::Min { current } => {
-                if value.is_null() {
-                    return;
-                }
-                match current {
-                    None => *current = Some(value.clone()),
-                    Some(cur) => {
-                        if compare_storage_values(value, cur, Collation::Binary) == Ordering::Less {
-                            *current = Some(value.clone());
-                        }
-                    }
-                }
-            }
-            Self::Max { current } => {
-                if value.is_null() {
-                    return;
-                }
-                match current {
-                    None => *current = Some(value.clone()),
-                    Some(cur) => {
-                        if compare_storage_values(value, cur, Collation::Binary)
-                            == Ordering::Greater
-                        {
-                            *current = Some(value.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn finalize(&self) -> Value {
-        match self {
-            Self::Count { count, .. } => Value::Integer(*count),
-            Self::Sum {
-                has_value,
-                int_sum,
-                real_sum,
-                use_real,
-            } => {
-                if !*has_value {
-                    Value::Null
-                } else if *use_real {
-                    Value::from_f64(*real_sum)
-                } else {
-                    Value::Integer(*int_sum)
-                }
-            }
-            Self::Avg { count, sum } => {
-                if *count == 0 {
-                    Value::Null
-                } else {
-                    Value::from_f64(*sum / (*count as f64))
-                }
-            }
-            Self::Min { current } | Self::Max { current } => {
-                current.clone().unwrap_or(Value::Null)
             }
         }
     }
@@ -539,10 +410,13 @@ cargo test --offline --locked --test numeric_v3 aggregate_text_blob_and_compensa
 
 ## 19.5 Sort-Based Grouping 与组内表达式求值
 
-有了 `EphemeralSorter` 和 `Accumulator`，接下来看 `src/vdbe/vm.rs` 如何把原始行集合 `scope_rows: &[ScopeRows]` 归约成分组结果。
+`AggBufPush` 先把所有输入行保存在内存中。`AggBufEval` 对分组键排序，再按相邻的等价键生成分组。设输入行数为 N，平均保留宽度为 W。仅输入缓冲就占 O(NW) 空间，另有排序键、当前组的副本和输出缓冲。比较成本固定时，排序需要 O(N log N) 时间。即使只查询 `COUNT(*)`，当前执行路径也先收集输入。
+
+当结果中有一个不同的 `MIN` 或 `MAX` 调用时，`Group::new` 会在过滤分组前选出代表行，再让 `HAVING`、投影和排序复用这次计算。输入为 `('a',2)` 和 `('b',5)` 时，`SELECT x,MAX(y)` 应该给出 `b` 和 `5`。如果只保留第一行，就会把 `a` 和 `5` 拼到一起。
+
+并列非空极值保留本次遍历最早遇到的记录。整组都是 NULL 时选最后一行。多个不同极值并存时，本实现采用组首行，应用不应依赖这个选择。想稳定选行，可以在应用中增加确定性的排序条件并限制行数。
 
 ```rust
-// src/vdbe/vm.rs
 fn eval_sort_group_aggregate_with_order(
     scope_rows: &[ScopeRows],
     group_by: &[BoundExpr],
@@ -550,13 +424,32 @@ fn eval_sort_group_aggregate_with_order(
     projection: &[BoundExpr],
     order_exprs: &[BoundExpr],
 ) -> Result<Vec<(Vec<Value>, Vec<Value>)>> {
-    if group_by.is_empty() {
-        let proj = eval_one_group(scope_rows, projection)?;
-        let mut keys = Vec::with_capacity(order_exprs.len());
-        for oe in order_exprs {
-            keys.push(eval_expr_in_group(oe, scope_rows)?);
+    let mut extremum = None;
+    // Aliases and result positions can clone the same aggregate into other
+    // clauses. Multiple distinct extrema leave the bare row unspecified.
+    if !projection
+        .iter()
+        .chain(having)
+        .chain(order_exprs)
+        .all(|e| record_single_extremum(e, &mut extremum))
+    {
+        extremum = None;
+    }
+    let mut out = Vec::new();
+    let mut emit_group = |rows: &[ScopeRows]| -> Result<()> {
+        let group = Group::new(rows, extremum)?;
+        if let Some(h) = having
+            && !to_truth(&group.eval(h)?).is_true()
+        {
+            return Ok(());
         }
-        return Ok(vec![(keys, proj)]);
+        let proj = group.eval_all(projection)?;
+        out.push((group.eval_all(order_exprs)?, proj));
+        Ok(())
+    };
+    if group_by.is_empty() {
+        emit_group(scope_rows)?;
+        return Ok(out);
     }
     if scope_rows.is_empty() {
         return Ok(Vec::new());
@@ -572,7 +465,6 @@ fn eval_sort_group_aggregate_with_order(
     }
     keyed.sort_by(|(ka, _), (kb, _)| cmp_row_slices(ka, kb));
 
-    let mut out = Vec::new();
     let mut start = 0usize;
     while start < keyed.len() {
         let mut end = start + 1;
@@ -585,85 +477,123 @@ fn eval_sort_group_aggregate_with_order(
             .map(|(_, idx)| scope_rows[*idx].clone())
             .collect();
 
-        if let Some(h_expr) = having {
-            let h_val = eval_expr_in_group(h_expr, &group_slice)?;
-            if !to_truth(&h_val).is_true() {
-                start = end;
-                continue;
-            }
-        }
-        let proj = eval_one_group(&group_slice, projection)?;
-        let mut keys = Vec::with_capacity(order_exprs.len());
-        for oe in order_exprs {
-            keys.push(eval_expr_in_group(oe, &group_slice)?);
-        }
-        out.push((keys, proj));
+        emit_group(&group_slice)?;
         start = end;
     }
 
     Ok(out)
 }
-```
 
-请逐行对照我们在第 19.4 节列出的边界表：
-1. **空表标量聚合（`group_by.is_empty()`）**：即使 `scope_rows` 为空切片 `&[]`，函数依然进入第一个 `if` 分支并调用 `eval_one_group(&[], projection)`，最终精准返回 **1 行**（`COUNT(*)` 为 `0`，其余聚合为 `NULL`）。
-2. **空表分组聚合（`!group_by.is_empty() && scope_rows.is_empty()`）**：紧接着的第二个 `if` 立即返回 `Ok(Vec::new())`——**0 行**！
-3. **两层排序解耦**：先按 `group_by` 键排序切分出连续切片 `keyed[start..end]`；再在每组内部求值 `HAVING`（不满足则直接跳过整组）；最后同时求值 `projection` 与 `order_exprs`。
-
-而组内求值函数 `eval_expr_in_group` 还能递归处理复合聚合表达式，例如 `SUM(price) * 2 + 1`、`COUNT(*) > 1` 或 `SUM(x) IS NOT NULL`：
-
-```rust
-// src/vdbe/vm.rs
-fn eval_expr_in_group(expr: &BoundExpr, group_rows: &[ScopeRows]) -> Result<Value> {
+fn record_single_extremum<'a>(expr: &'a BoundExpr, found: &mut Option<&'a BoundExpr>) -> bool {
     match expr {
         BoundExpr::AggCall {
-            func,
-            wildcard,
-            arg,
-        } => {
-            let mut acc = Accumulator::new(*func, *wildcard);
-            for sr in group_rows {
-                let v = match arg {
-                    Some(a) => eval_expr(a, sr)?,
-                    None => Value::Integer(1),
-                };
-                acc.step(&v);
+            func: AggFuncKind::Min | AggFuncKind::Max,
+            ..
+        } => *found.get_or_insert(expr) == expr,
+        BoundExpr::Unary { expr, .. } | BoundExpr::IsNull { expr, .. } => {
+            record_single_extremum(expr, found)
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            record_single_extremum(left, found) && record_single_extremum(right, found)
+        }
+        _ => true,
+    }
+}
+
+struct Group<'a> {
+    rows: &'a [ScopeRows],
+    representative: Option<&'a ScopeRows>,
+    extremum: Option<(&'a BoundExpr, Value)>,
+}
+
+impl<'a> Group<'a> {
+    fn new(rows: &'a [ScopeRows], extremum: Option<&'a BoundExpr>) -> Result<Self> {
+        let mut group = Self {
+            rows,
+            representative: rows.first(),
+            extremum: None,
+        };
+        let Some(
+            call @ BoundExpr::AggCall {
+                func,
+                arg: Some(arg),
+                ..
+            },
+        ) = extremum
+        else {
+            return Ok(group);
+        };
+        // Accumulate once before HAVING, so all clauses share the winning
+        // row and references to the same MIN/MAX reuse its result.
+        let mut acc = Accumulator::new(*func, false);
+        for row in rows {
+            if acc.step_extremum(&eval_expr(arg, row)?) {
+                group.representative = Some(row);
             }
-            acc.finalize()
         }
-        BoundExpr::Unary { op, expr } => {
-            let v = eval_expr_in_group(expr, group_rows)?;
-            let wrapped = BoundExpr::Unary {
-                op: *op,
-                expr: Box::new(BoundExpr::Literal(v)),
-            };
-            eval_expr(&wrapped, &Vec::new())
+        group.extremum = Some((call, acc.finalize()?));
+        Ok(group)
+    }
+
+    fn eval_all(&self, exprs: &[BoundExpr]) -> Result<Vec<Value>> {
+        exprs.iter().map(|e| self.eval(e)).collect()
+    }
+
+    fn eval(&self, expr: &BoundExpr) -> Result<Value> {
+        match expr {
+            BoundExpr::AggCall {
+                func,
+                wildcard,
+                arg,
+            } => {
+                if let Some((call, value)) = &self.extremum
+                    && *call == expr
+                {
+                    return Ok(value.clone());
+                }
+                let mut acc = Accumulator::new(*func, *wildcard);
+                for sr in self.rows {
+                    let v = match arg {
+                        Some(a) => eval_expr(a, sr)?,
+                        None => Value::Integer(1),
+                    };
+                    acc.step(&v);
+                }
+                acc.finalize()
+            }
+            BoundExpr::Unary { op, expr } => {
+                let v = self.eval(expr)?;
+                let wrapped = BoundExpr::Unary {
+                    op: *op,
+                    expr: Box::new(BoundExpr::Literal(v)),
+                };
+                eval_expr(&wrapped, &Vec::new())
+            }
+            BoundExpr::Binary { left, op, right } => {
+                let l = self.eval(left)?;
+                let r = self.eval(right)?;
+                eval_binary_values(*op, l, left.affinity(), r, right.affinity())
+            }
+            BoundExpr::IsNull { expr, negated } => {
+                let v = self.eval(expr)?;
+                Ok(Value::Integer(
+                    if (*negated && !v.is_null()) || (!*negated && v.is_null()) {
+                        1
+                    } else {
+                        0
+                    },
+                ))
+            }
+            other => match self.representative {
+                Some(sr) => eval_expr(other, sr),
+                None => eval_expr(other, &Vec::new()),
+            },
         }
-        BoundExpr::Binary { left, op, right } => {
-            let l = eval_expr_in_group(left, group_rows)?;
-            let r = eval_expr_in_group(right, group_rows)?;
-            eval_binary_values(*op, l, left.affinity(), r, right.affinity())
-        }
-        BoundExpr::IsNull { expr, negated } => {
-            let v = eval_expr_in_group(expr, group_rows)?;
-            Ok(Value::Integer(
-                if (*negated && !v.is_null()) || (!*negated && v.is_null()) {
-                    1
-                } else {
-                    0
-                },
-            ))
-        }
-        other => match group_rows.first() {
-            Some(sr) => eval_expr(other, sr),
-            None => eval_expr(other, &Vec::new()),
-        },
     }
 }
 ```
 
-当 `eval_expr_in_group` 遇到普通列（如 `SELECT dept, COUNT(*) ... GROUP BY dept` 中的 `dept`）时，落入 `other` 分支，取组内第一行 `group_rows.first()` 求值——这是普通分组键等值时的代表行取值策略。对于不参与分组的裸列，SQLite 有特殊的 MIN/MAX 选行规则及其他未指定情况，本书不保证完全兼容。组内二元表达式调用同一个 eval_binary_values，并传入原绑定树携带的亲和性，而不再将两端错误地转换成无亲和性的字面量。
-
+没有 `GROUP BY` 时，空输入也构成一个组。它没有代表行，普通列求值为 NULL，`COUNT(*)` 得到 0。有分组键而没有输入时，分组循环不会执行，因此没有输出。
 
 ### V3 回归：GROUP BY 的数字是输出列序号
 
@@ -859,19 +789,56 @@ fn sort_by_aggregate() {
 }
 ```
 
-还可以用 `EXPLAIN` 查看编译器生成的真实 VDBE 字节码，亲眼验证 `AggBufOpen -> ... -> AggBufPush -> AggBufEval -> AggBufNext -> ResultRow` 的完整指令流：
+测试只断言查询结果，并不打印执行计划。要查看实际生成的读取字节码，使用完整 CLI（`ch24`），在新建数据库中执行：
 
 ```bash
-cargo test --test acceptance_review sort_by_aggregate -- --nocapture
+aggregate_lab=$(mktemp -d)
+cargo run --offline --locked --quiet -- "$aggregate_lab/agg.db" \
+  "CREATE TABLE t(v INTEGER);INSERT INTO t VALUES(1),(2),(2);EXPLAIN SELECT v,count(*) FROM t GROUP BY v ORDER BY count(*) DESC;"
+cargo run --offline --locked --quiet -- "$aggregate_lab/agg.db" \
+  "SELECT v,count(*) FROM t GROUP BY v ORDER BY count(*) DESC;"
+```
+
+本机实际输出（完整计划与指令）：
+
+```text
+plan
+-- Physical Plan --
+Sort (keys=1)
+  SortGroupAggregate (group_keys=1)
+    TableScan table=t alias=t root=Page(2)
+
+-- VDBE Bytecode --
+addr  opcode
+----  ------------------------------------------------------------
+0000  Init { jump_to: 1 }
+0001  Transaction { write: false }
+0002  AggBufOpen { buf_id: 0 }
+0003  OpenReadTable { cursor: 0, root_page: PageId(2) }
+0004  Rewind { cursor: 0, jump_if_empty: 7 }
+0005  AggBufPush { buf_id: 0, scope_cursors: [Some(0)] }
+0006  Next { cursor: 0, jump_to: 5 }
+0007  Close { cursor: 0 }
+0008  AggBufEval buf=0 groups=1 proj=2 order_keys=1
+0009  AggBufNext { buf_id: 0, out_start: 1, count: 2, jump_if_done: 12 }
+0010  ResultRow { start_reg: 1, count: 2 }
+0011  Goto { target: 9 }
+0012  Halt
+```
+
+```text
+v|COUNT(*)
+2|2
+1|1
 ```
 
 > **🔬 动手与 sqlite3 互测：验证 5 大边界场景**
-> 在你的终端或单元测试中，同时向 `mini-sqlite` 和官方 `sqlite3 :memory:` 执行以下 5 条 SQL，确认输出完全一致：
-> 1. 空表标量聚合：`CREATE TABLE e(x INT); SELECT COUNT(*), SUM(x), AVG(x), MIN(x), MAX(x) FROM e;` → 预期 `0||||`（`COUNT=0`，其余全 `NULL`）。
-> 2. 空表分组聚合：`SELECT x, COUNT(*) FROM e GROUP BY x;` → 预期空输出（0 行）。
-> 3. `COUNT(*)` 与 `COUNT(col)` 区分：`CREATE TABLE n(x INT); INSERT INTO n VALUES(1),(NULL),(2); SELECT COUNT(*), COUNT(x), SUM(x), AVG(x) FROM n;` → 预期 `3|2|3|1.5`。
-> 4. 聚合后隐藏排序：`SELECT v FROM t GROUP BY v ORDER BY COUNT(*) DESC, v ASC;` → 预期 `2\n1`。
-> 5. `DISTINCT` + `ORDER BY` + `LIMIT/OFFSET` 组合：`SELECT DISTINCT v FROM t ORDER BY v DESC LIMIT 1 OFFSET 1;` → 预期 `1`。
+> 两台引擎分别建立相同测试数据库。下列为数据行，不含 mini-sqlite CLI 的列标题；官方 sqlite3 使用 `-nullvalue NULL`，否则 NULL 默认显示为空字符串。第 2 项复用第 1 项的 e 表，第 4、5 项复用前面实验的 t 表（1、2、2）。
+> 1. 空表标量聚合：`CREATE TABLE e(x INT); SELECT COUNT(*), SUM(x), AVG(x), MIN(x), MAX(x) FROM e;` → `0|NULL|NULL|NULL|NULL`。
+> 2. 空表分组聚合：`SELECT x, COUNT(*) FROM e GROUP BY x;` → 0 行（mini-sqlite 仍显示列标题）。
+> 3. `COUNT(*)` 与 `COUNT(col)` 区分：`CREATE TABLE n(x INT); INSERT INTO n VALUES(1),(NULL),(2); SELECT COUNT(*), COUNT(x), SUM(x), AVG(x) FROM n;` → `3|2|3|1.5`。
+> 4. 聚合后隐藏排序：`SELECT v FROM t GROUP BY v ORDER BY COUNT(*) DESC, v ASC;` → 两行，依次为 `2`、`1`。
+> 5. `DISTINCT` + `ORDER BY` + `LIMIT/OFFSET` 组合：`SELECT DISTINCT v FROM t ORDER BY v DESC LIMIT 1 OFFSET 1;` → `1`。
 
 ---
 
@@ -898,16 +865,34 @@ cargo test --test acceptance_review sort_by_aggregate -- --nocapture
 3. **`COUNT(DISTINCT col)` 支持**：目前 `Accumulator` 支持 `COUNT(*)` 和 `COUNT(col)`。请尝试在 AST、Binder 和 `Accumulator::Count` 中增加 `distinct: bool` 标志，使其正确支持 `SELECT dept, COUNT(DISTINCT user_id) FROM orders GROUP BY dept;`（提示：去重集合同样不能用 `HashSet<Value>`，思考为什么？）。
 4. **Top-N 堆排序优化**：当查询为 `SELECT * FROM logs ORDER BY ts DESC LIMIT 10` 时，目前 `EphemeralSorter` 会把全部 $N$ 行排序（$O(N \log N)$），再由 `LimitCheck` 截断前 10 行。如果把 `limit + offset` 传入 `EphemeralSorter`，改用大小为 $K = \text{limit} + \text{offset}$ 的有界二叉堆，空间复杂度和时间复杂度各能降到多少？
 
+<!-- measured:19 -->
+
+**本机实测**　两台引擎各自建库，核对最后一条查询。这里保留 Rust 的列标题。
+
+```sql
+CREATE TABLE t(x TEXT,y INTEGER);
+INSERT INTO t VALUES('a',2),('b',5);
+SELECT x,MAX(y) AS peak FROM t;
+```
+
+```text
+x|peak
+b|5
+```
+
+<!-- end:19 -->
+
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch19`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch19`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch19
 cargo test --offline --locked --test chapter_19
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_19.rs`：
+下面是 `ch19` 中的 `tests/chapter_19.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -966,6 +951,34 @@ fn group_by_ordinal_and_sum_overflow() {
     );
     assert!(query("SELECT sum(v) FROM b").is_err());
 }
+
+#[test]
+fn maximum_and_its_source_row() {
+    let f = NamedTempFile::new().unwrap();
+    assert!(
+        Command::new("sqlite3")
+            .arg(f.path())
+            .arg("CREATE TABLE a(x,y); INSERT INTO a VALUES('a',2),('b',5)")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let reader = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&reader).unwrap();
+    let Statement::Select(q) = parse_one_statement("SELECT x,max(y) FROM a").unwrap() else {
+        panic!()
+    };
+    let bound = bind_select(&cat, &q).unwrap();
+    let plan = build_physical_plan(&cat, &bound);
+    let p = compile_plan_to_bytecode(&plan, bound.tables.len());
+    let mut vm = Vm::new(p, &reader);
+    assert_eq!(vm.run().unwrap().to_sqlite_list(), "b|5");
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

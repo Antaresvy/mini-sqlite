@@ -18,7 +18,7 @@
 - **`INTEGER PRIMARY KEY`**：作为底层 B-Tree `rowid` 的精确别名；在磁盘 Record 载荷中该列位置存储为 `NULL`（Serial Type `0`）以节省空间并与官方 `sqlite3` 一致。插入 `NULL` 时自动分配 `max_rowid + 1`（空表为 `1`）；允许显式插入负数 `rowid`。注意：`INT PRIMARY KEY` 不作为 `rowid` 别名（按普通整数列 + 唯一性处理或明确区分）。
 - **两阶段 `UPDATE` 与 `DELETE`**：统一先扫描收集满足 `WHERE` 的目标 `rowid` 列表（及新行值），再脱离扫描游标执行 B-Tree 更新与二级索引同步维护，彻底避免 `UPDATE users SET id = id + 1` 的游标重复访问（万圣节问题）。
 - **`LEFT OUTER JOIN`**：严格保持 `ON` 连接条件与外层 `WHERE` 过滤条件的两阶段顺序——仅当右表无任何满足 `ON` 的行时生成一行右表全 `NULL` 的补齐行，随后再交由外层 `WHERE` 过滤。
-- **`GROUP BY` 与聚合函数**：先按分组键排序（Sort-Based Grouping），再对相邻等价组执行流式累加器（`COUNT(*)`, `COUNT(expr)`, `SUM`, `AVG`, `MIN`, `MAX`）；无 `GROUP BY` 时空输入表仍返回单行聚合结果（如 `COUNT(*) = 0`, `SUM = NULL`），有 `GROUP BY` 时空输入表返回 0 行。
+- **`GROUP BY` 与聚合函数**：先按分组键排序（Sort-Based Grouping），再对相邻等价组执行聚合累加器（`COUNT(*)`, `COUNT(expr)`, `SUM`, `AVG`, `MIN`, `MAX`）；无 `GROUP BY` 时空输入表仍返回单行聚合结果（如 `COUNT(*) = 0`, `SUM = NULL`），有 `GROUP BY` 时空输入表返回 0 行。执行器目前收集输入行并排序、复制组数据，所需内存随输入规模增长，不是流式或磁盘外部排序。
 - **语句冲突处理（`ABORT`）**：单条语句执行多行修改中途违反唯一性/主键约束时，回滚该语句已产生的所有修改，保持当前显式事务仍处于活跃可继续或可回滚状态。
 
 ## 3. v3 数值、约束及语法边界
@@ -44,3 +44,11 @@
 - 以本机 SQLite 3.55.0 为 REAL 转 TEXT 的差分基准。科学计数法和舍入会改变 TEXT 唯一索引的键。格式化实现参考 [SQLite 浮点转换](https://github.com/sqlite/sqlite/blob/master/src/util.c) 和 [SQLite 格式输出](https://github.com/sqlite/sqlite/blob/master/src/printf.c)。引擎本身无需链接 SQLite。
 - 从低到高依次为 OR、AND、NOT、相等与 LIKE/IS NULL、大小比较、加减、乘除和取模、拼接、一元正负号。
 - `PRAGMA journal_mode=DELETE` 与 `PRAGMA journal_mode(WAL)` 均可执行。`wal_checkpoint` 支持 PASSIVE 与 TRUNCATE，省略参数采用 PASSIVE，其他模式显式报错。
+
+## v6 类型、表作用域与表达式语义
+
+- RowId 别名需要真实、完整的 INTEGER 声明，不能去掉被引用类型内部的空白来猜测类型；需要未实现的隐式索引时拒绝建表及加载。未引用类型按 SQL 原始跨度（含中间注释/空白及参数）推导亲和性，不能把 Lexer 的词元重新拼成新类型。单个非空引用类型保留解码后的实际内容；复杂或空白引用类型暂不支持，拒绝比错误写入更安全。
+- 显式表别名隐藏原表名；同名限定符必须按列判定唯一性，不能只绑定第一个表。重复限定符的通配展开若包含歧义绑定则拒绝。
+- `LIKE` 优先解释模式中的 `%` 通配符；输入文本包含 `%` 也不能改变模式语义。当前实现按 SQLite 对有效 UTF-8 文本和首个 NUL 边界处理。
+- 单个不同的 MIN/MAX 聚合根据极值对应输入行供普通列求值；同一 RowId 的别名与隐式 rowid 在表达式比较时归一化。多个不同极值、全 NULL 或极值并列时不得依赖 SQLite 未保证的普通列选值。
+- 拼接 BLOB 时合并实际字节，不使用 CLI 格式化的十六进制表示。不能表示成合法 UTF-8 的中间结果明确拒绝；这属于与完整 SQLite 的兼容范围差异。

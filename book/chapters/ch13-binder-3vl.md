@@ -1,5 +1,7 @@
 # 第 13 章：语义绑定器、三值逻辑与无损类型亲和性
 
+> **运行版本**　章末独立实验使用 `ch13`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 经过第 11、12 章，任何一段合法 SQL 都已经被解析成了结构化的 AST（`Statement` 与 `Expr`）。但 AST 只是一棵**“盲树”**：
 - 它不知道 `SELECT id, name FROM users` 里的 `users` 表到底存不存在、`id` 是第几列、是不是 `rowid` 别名、它的列亲和性（`TypeAffinity`）是 `INTEGER` 还是 `TEXT`；
 - 它更不知道在运行时执行 `WHERE a = b` 时，为什么在 Rust 里看起来天经地义的 `lhs == rhs` 会把 SQL 语义改得面目全非！
@@ -18,7 +20,7 @@
 在写任何比较和绑定代码之前，先把下面这 6 条查询丢给官方 `sqlite3`，亲眼看看它的输出：
 
 ```bash
-sqlite3 :memory: <<'SQL'
+sqlite3 -nullvalue NULL :memory: <<'SQL'
 -- 1. NULL 不等于任何东西，甚至不等于它自己！
 SELECT NULL = NULL, NULL != NULL, NOT (NULL = NULL);
 -- 2. Kleene 三值逻辑的短路吸收律：FALSE AND NULL = 0, TRUE OR NULL = 1
@@ -32,11 +34,13 @@ SELECT (9007199254740993 = 9007199254740992.0);
 -- 5. i64::MAX 与其 f64 转换值比较：9223372036854775807 < 9223372036854775808.0！
 SELECT (9223372036854775807 < 9223372036854775808.0);
 -- 6. ORDER BY / GROUP BY / 索引里，NULL 却被视为“相等”且排在最前面！
-SELECT v FROM (SELECT NULL AS v UNION ALL SELECT 1 UNION ALL SELECT 'a' UNION ALL SELECT X'01') ORDER BY v;
+SELECT quote(v) FROM (SELECT NULL AS v UNION ALL SELECT 1 UNION ALL SELECT 'a' UNION ALL SELECT X'01') ORDER BY v;
 SQL
 ```
 
-运行结果（`sqlite3 -nullvalue NULL`）：
+<!-- measured:13 -->
+
+**本机实测**　第 13.1 节的 SQLite 输出，最后四行用 quote 显示不同存储类型。
 
 ```text
 NULL|NULL|NULL
@@ -46,9 +50,12 @@ NULL|NULL|NULL
 1
 NULL
 1
-a
-(blob 0x01)
+'a'
+X'01'
 ```
+
+<!-- end:13 -->
+
 
 这短短 6 条查询，暴露了几乎所有初级数据库实现都会踩中的**四大语义地雷**。接下来我们逐一拆解。
 
@@ -617,11 +624,12 @@ pub fn eval_sql_comparison(
 pub struct BoundTable {
     pub scope_idx: usize,
     pub meta: TableMeta,
+    /// The only visible qualifier. Defaults to the table name when unaliased.
     pub alias: String,
 }
 
 /// Column reference resolved to a concrete `(scope_idx, col_idx)` tuple, carrying its `TypeAffinity`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoundColumnRef {
     pub scope_idx: usize,
     pub col_idx: usize,
@@ -630,14 +638,29 @@ pub struct BoundColumnRef {
     pub display_name: String,
 }
 
-#[derive(Debug, Clone)]
+/// Bound expression tree ready for logical/physical planning and VDBE bytecode compilation.
+#[derive(Debug, Clone, PartialEq)]
 pub enum BoundExpr {
     Literal(Value),
     Column(BoundColumnRef),
-    Unary { op: UnaryOp, expr: Box<BoundExpr> },
-    Binary { left: Box<BoundExpr>, op: BinaryOp, right: Box<BoundExpr> },
-    IsNull { expr: Box<BoundExpr>, negated: bool },
-    AggCall { func: AggFuncKind, wildcard: bool, arg: Option<Box<BoundExpr>> },
+    Unary {
+        op: UnaryOp,
+        expr: Box<BoundExpr>,
+    },
+    Binary {
+        left: Box<BoundExpr>,
+        op: BinaryOp,
+        right: Box<BoundExpr>,
+    },
+    IsNull {
+        expr: Box<BoundExpr>,
+        negated: bool,
+    },
+    AggCall {
+        func: AggFuncKind,
+        wildcard: bool,
+        arg: Option<Box<BoundExpr>>,
+    },
 }
 
 impl BoundExpr {
@@ -729,32 +752,47 @@ fn bind_expr_with_aliases(
         Expr::Literal(v) => Ok(BoundExpr::Literal(v.clone())),
         Expr::Boolean(v) => Ok(BoundExpr::Literal(Value::Integer(i64::from(*v)))),
         Expr::Column { table, name } => {
-            if let Some(tname) = table {
-                let bt = tables
-                    .iter()
-                    .find(|t| {
-                        t.alias.eq_ignore_ascii_case(tname)
-                            || t.meta.name.eq_ignore_ascii_case(tname)
-                    })
-                    .ok_or_else(|| Error::Schema(format!("no such table/alias: {tname}")))?;
-                resolve_column_in_table(bt, name)
-            } else {
-                let mut matches = Vec::new();
-                for bt in tables {
-                    if let Ok(bound) = resolve_column_in_table(bt, name) {
-                        matches.push(bound);
-                    }
-                }
-                match matches.len() {
-                    0 => aliases
-                        .iter()
-                        .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
-                        .map(|(_, expr)| expr.clone())
-                        .ok_or_else(|| Error::Schema(format!("no such column: {name}"))),
-                    1 => Ok(matches.into_iter().next().unwrap()),
-                    _ => Err(Error::Schema(format!("ambiguous column name: {name}"))),
+            let matching_tables = || {
+                tables.iter().filter(|bt| {
+                    table
+                        .as_ref()
+                        .is_none_or(|t| bt.alias.eq_ignore_ascii_case(t))
+                })
+            };
+            // Resolve declared columns across the entire matching scope first.
+            // SQLite only considers an implicit ROWID when no actual column
+            // matches; an early hidden rowid in another table must not make a
+            // later explicit column named rowid ambiguous. Actual duplicate
+            // names (and multiple implicit rowids without any actual match)
+            // remain ambiguous.
+            let mut found = None;
+            for bt in matching_tables() {
+                if let Some((index, _)) = bt.meta.find_column(name)
+                    && found.replace(bind_column_at(bt, index)).is_some()
+                {
+                    return Err(Error::Schema(format!("ambiguous column name: {name}")));
                 }
             }
+            if let Some(column) = found {
+                return Ok(column);
+            }
+            if name.eq_ignore_ascii_case("rowid") {
+                let mut candidates = matching_tables();
+                if let Some(bt) = candidates.next() {
+                    if candidates.next().is_some() {
+                        return Err(Error::Schema(format!("ambiguous column name: {name}")));
+                    }
+                    return Ok(bind_implicit_rowid(bt));
+                }
+            }
+            if let Some(tname) = table {
+                return Err(Error::Schema(format!("no such column: {tname}.{name}")));
+            }
+            aliases
+                .iter()
+                .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+                .map(|(_, expr)| expr.clone())
+                .ok_or_else(|| Error::Schema(format!("no such column: {name}")))
         }
         Expr::Unary { op, expr } => Ok(BoundExpr::Unary {
             op: *op,
@@ -811,38 +849,42 @@ fn bind_expr_with_aliases(
     }
 }
 
-fn resolve_column_in_table(bt: &BoundTable, col_name: &str) -> Result<BoundExpr> {
-    if let Some((ci, col)) = bt.meta.find_column(col_name) {
-        return Ok(BoundExpr::Column(BoundColumnRef {
-            scope_idx: bt.scope_idx,
-            col_idx: ci,
-            is_rowid_alias: col.is_rowid_alias,
-            affinity: col.affinity,
-            display_name: col.name.clone(),
-        }));
+fn bind_column_at(bt: &BoundTable, index: usize) -> BoundExpr {
+    let col = &bt.meta.columns[index];
+    BoundExpr::Column(BoundColumnRef {
+        scope_idx: bt.scope_idx,
+        col_idx: index,
+        is_rowid_alias: col.is_rowid_alias,
+        affinity: col.affinity,
+        display_name: col.name.clone(),
+    })
+}
+
+fn bind_implicit_rowid(bt: &BoundTable) -> BoundExpr {
+    // Use one identity for MAX(id) and MAX(rowid). The declared-column
+    // pass has already established that no real column named rowid matches.
+    if let Some(i) = bt.meta.rowid_alias_col {
+        return bind_column_at(bt, i);
     }
-    if col_name.eq_ignore_ascii_case("rowid") {
-        return Ok(BoundExpr::Column(BoundColumnRef {
-            scope_idx: bt.scope_idx,
-            col_idx: usize::MAX,
-            is_rowid_alias: true,
-            affinity: TypeAffinity::Integer,
-            display_name: "rowid".into(),
-        }));
-    }
-    Err(Error::Schema(format!(
-        "no such column: {}.{}",
-        bt.alias, col_name
-    )))
+    BoundExpr::Column(BoundColumnRef {
+        scope_idx: bt.scope_idx,
+        col_idx: usize::MAX,
+        is_rowid_alias: true,
+        affinity: TypeAffinity::Integer,
+        display_name: "rowid".into(),
+    })
 }
 ```
 
-注意 `resolve_column_in_table` 中对 `rowid` 的精妙处理：
-1. **用户显式列优先**：先调用 `bt.meta.find_column(col_name)`。如果表本身就定义了一个叫 `rowid` 的普通列，优先绑定到该真实列；如果表定义了 `id INTEGER PRIMARY KEY`，它的 `col.is_rowid_alias` 为 `true`，后续执行器看到这个标志就会直接发出 VDBE 的 `Rowid` 指令，而不是去解码 Record 里的占位 `NULL`！
-2. **隐式 `rowid` 兜底**：如果表里没有叫 `rowid` 的列，但用户查询了 `SELECT rowid, name FROM users`，我们绑定到一个特殊的 `BoundColumnRef { col_idx: usize::MAX, is_rowid_alias: true, affinity: TypeAffinity::Integer, .. }`，同样让执行器直接读取 B-Tree 的 `rowid`！
-3. **多表歧义拦截**：在 `FROM users u JOIN orders o ON u.id = o.user_id` 中，如果用户直接写无限定符的 `SELECT id`，`matches.len() == 2` 会立刻抛出 `Error::Schema("ambiguous column name: id")`。
+别名取代原表名。例如 `FROM t a JOIN t ON a.x < t.x` 中，`a.x` 指向第一份表，`t.x` 指向第二份。若同时匹配两列，绑定器返回歧义错误。`a.*` 会按来源顺序展开同名来源的列。如果展开后出现重复的限定列名，也会报歧义错误。
 
----
+若匹配作用域内存在实际声明的 `rowid` 普通列，必须先完成所有来源的声明列解析，不得让另一个表的隐式行号抢占或制造假歧义。声明列匹配两个或更多来源时仍然报歧义；只有没有声明列匹配时才尝试隐式行号，且必须只有一个候选表。若有 `INTEGER PRIMARY KEY`，把隐式 `rowid` 绑定到同一个主键坐标。这样 `SELECT v, MAX(id) FROM t HAVING MAX(rowid)>0` 只需要选择一条极值记录。没有主键别名才使用 `usize::MAX` 表示隐式行号，执行器从表树读取它。
+
+另外，投影通配符 `SELECT *,1` 不允许省略 FROM；没有表时不能静默丢弃 `*`。这与聚合函数的 `COUNT(*)` 不同。阶段实验在 `ch13` 直接测试 Binder，完整引擎与 SQLite 的差分测试在 `ch24` 运行：
+
+```bash
+cargo test --offline --locked --test v6_binder_edges
+```
 
 ## 13.7 自动化单元测试：锁定全部边界用例
 
@@ -911,12 +953,13 @@ mod tests {
 > 运行单元测试并与本机 `sqlite3` 对比：
 > ```bash
 > cargo test --lib sql::comparison::tests::verify_review_cases_sql_comparisons_and_2_pow_53_precision
-> rm -f /tmp/sem_test.db
-> cargo run --quiet -- /tmp/sem_test.db "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1);"
-> cargo run --quiet -- /tmp/sem_test.db "SELECT NULL = NULL, (0 AND NULL), (1 OR NULL), (1 = '1'), (v = '1'), (9007199254740993 = 9007199254740992.0) FROM t;"
-> sqlite3 -nullvalue NULL /tmp/sem_test.db "SELECT NULL = NULL, (0 AND NULL), (1 OR NULL), (1 = '1'), (v = '1'), (9007199254740993 = 9007199254740992.0) FROM t;"
+> lab=$(mktemp -d)
+> db="$lab/sem_test.db"
+> cargo run --quiet -- "$db" "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1);"
+> cargo run --quiet -- "$db" "SELECT NULL = NULL, (0 AND NULL), (1 OR NULL), (1 = '1'), (v = '1'), (9007199254740993 = 9007199254740992.0) FROM t;"
+> sqlite3 -nullvalue NULL "$db" "SELECT NULL = NULL, (0 AND NULL), (1 OR NULL), (1 = '1'), (v = '1'), (9007199254740993 = 9007199254740992.0) FROM t;"
 > ```
-> 两端输出严格一致：`NULL|0|1|0|1|0`！
+> 两端结果行一致：`NULL|0|1|0|1|0`；Rust CLI 还显示六个表达式列名。按结果行而不是整段输出比较。
 
 ---
 
@@ -933,19 +976,20 @@ mod tests {
 ### 延伸练习
 
 1. **支持 `NOCASE` 排序规则**：在 `src/sql/collation.rs` 中为 `Collation` 增加 `NoCase` 变体，按 SQLite 规范实现 ASCII 大小写不敏感比较（注意：SQLite 内置的 `NOCASE` 只折叠 ASCII 字母 `A-Z`，不折叠 Unicode 非 ASCII 字母！），并验证 `compare_storage_values` 和 `compare_index_key_slices` 自动透传该排序规则。
-2. **支持 `SELECT` 别名在 `ORDER BY` 中引用**：目前 `bind_select` 仅在表作用域 `tables` 中解析 `ORDER BY` 表达式。尝试扩展 `bind_select`，使 `SELECT a + b AS total FROM t ORDER BY total DESC;` 也能正确绑定到投影列的表达式。
+2. **研究 `SELECT` 别名已有的 ORDER BY 绑定**：在当前实现中，给 t(a,b) 插入 (1,2)、(3,4) 后，`SELECT a + b AS total FROM t ORDER BY total DESC;` 结果依次是 7、3。结合 `bind_select` 的投影别名收集流程，再构造别名与原表列同名的情况，与官方 SQLite 对比优先规则。
 3. **思考题**：SQLite 中 `SELECT '10' < 2;` 与 `SELECT '10' < '2';` 各自返回什么？为什么当列 `c` 声明为 `TEXT` 且存有 `'10'` 时，`WHERE c < 2` 和 `WHERE '10' < 2` 的结果竟然相反？用本章的比较亲和性转换矩阵推演一遍，再用官方 `sqlite3` 验证你的推演！
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch13`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch13`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch13
 cargo test --offline --locked --test chapter_13
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_13.rs`：
+下面是 `ch13` 中的 `tests/chapter_13.rs` 全文。
 
 ```rust
 use mini_sqlite::sql::{TruthValue, cmp_int_real};
@@ -963,6 +1007,56 @@ fn null_logic_and_exact_comparison() {
         Ordering::Greater
     );
 }
+
+#[test]
+fn binding_uses_declared_rowid_before_implicit_rowid_and_requires_wildcard_source() {
+    use mini_sqlite::catalog::{Catalog, ColumnMeta, TableMeta, TypeAffinity};
+    use mini_sqlite::sql::{
+        Statement,
+        binder::{BoundExpr, bind_select},
+        parse_one_statement,
+    };
+    use mini_sqlite::types::{PageId, RowId};
+    let table = |name: &str, column: &str, page: u32| TableMeta {
+        name: name.to_owned(),
+        root_page: PageId::new(page).unwrap(),
+        sql: String::new(),
+        columns: vec![ColumnMeta {
+            name: column.to_owned(),
+            declared_type: String::new(),
+            affinity: TypeAffinity::Blob,
+            not_null: false,
+            primary_key: false,
+            is_rowid_alias: false,
+            unique: false,
+        }],
+        rowid_alias_col: None,
+        schema_rowid: RowId::new(i64::from(page)),
+    };
+    let catalog = Catalog {
+        raw_entries: vec![],
+        tables: vec![table("t", "x", 2), table("s", "rowid", 3)],
+        indexes: vec![],
+    };
+    let Statement::Select(select) =
+        parse_one_statement("SELECT a.rowid,a.* FROM t a JOIN s a ON 1").unwrap()
+    else {
+        panic!("expected SELECT");
+    };
+    let bound = bind_select(&catalog, &select).unwrap();
+    assert!(
+        matches!(&bound.projection[0].1, BoundExpr::Column(c) if c.scope_idx == 1 && c.col_idx == 0)
+    );
+    let Statement::Select(no_source) = parse_one_statement("SELECT *,1").unwrap() else {
+        panic!("expected SELECT");
+    };
+    assert!(bind_select(&catalog, &no_source).is_err());
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

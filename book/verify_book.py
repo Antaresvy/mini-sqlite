@@ -8,6 +8,7 @@ pretend explanatory Rust fragments are standalone programs.
 import argparse
 import re
 import shlex
+import sys
 import subprocess
 from pathlib import Path
 
@@ -57,6 +58,28 @@ def verify_tests(run: bool):
             subprocess.run(cmd, cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
 
 
+def verify_experiment(text, n):
+    """Check the printed checkout and exact commands, without executing Markdown."""
+    tag = f"ch{n}"
+    stage = text.partition("## 阶段源码实验\n")[2]
+    blocks = re.findall(r"^```bash\n(.*?)^```", stage, re.M | re.S)
+    expected = [
+        f"git switch --detach {tag}\ncargo test --offline --locked --test chapter_{n:02}\n"
+        "cargo test --offline --locked",
+        "git switch main\npython3 book/verify_chapter_versions.py",
+    ]
+    if [block.strip() for block in blocks] != expected:
+        raise ValueError(f"{tag}: wrong checkout, test target or return to main")
+    for command in blocks[1].splitlines():
+        if command.startswith("python3 "):
+            script = shlex.split(command)[1]
+            if not (ROOT / script).is_file():
+                raise ValueError(f"main is missing {script}")
+    for name in ("Cargo.toml", "Cargo.lock", f"tests/chapter_{n:02}.rs"):
+        subprocess.run(["git", "cat-file", "-e", f"refs/tags/{tag}:{name}"],
+                       cwd=ROOT, check=True)
+
+
 def verify_stage_snippets():
     """The full Rust test printed in each chapter must be the actual tagged file."""
     checked = []
@@ -66,6 +89,7 @@ def verify_stage_snippets():
         if not 1 <= n <= 24:
             continue
         text = chapter.read_text()
+        verify_experiment(text, n)
         stage = re.search(r"## 阶段源码实验\s*\n[\s\S]+?git switch --detach (ch[1-9]\d*)\b[\s\S]+?```rust\n([\s\S]+?)\n```", text)
         if not stage:
             raise RuntimeError(f"{chapter.name} lacks a complete stage experiment")
@@ -111,7 +135,10 @@ if __name__ == "__main__":
     args.add_argument("--run", action="store_true", help="execute each matched test selection as well")
     args.add_argument("--skip-pdf", action="store_true")
     opts = args.parse_args()
-    verify_tests(opts.run)
     verify_stage_snippets()
+    verify_tests(opts.run)
+    if opts.run:
+        for lab in ("verify_samples.py", "verify_labs.py", "verify_queries.py"):
+            subprocess.run([sys.executable, str(ROOT / "book" / lab)], cwd=ROOT, check=True)
     if not opts.skip_pdf:
         verify_pdf()

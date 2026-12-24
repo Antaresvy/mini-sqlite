@@ -1,5 +1,7 @@
 # 第 23 章：MVCC 快照隔离、活跃读者注册表与安全 Checkpoint
 
+> **运行版本**　章末独立实验使用 `ch23`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 > **本章目标**：在上一章打通 WAL 顺序追加写与崩溃恢复之后，我们终于来到了全书并发架构的巅峰——**MVCC（多版本并发控制）快照隔离与安全 Checkpoint**。本章将先用一个令人拍案叫绝的 4 步反例，揭露“只记 `read_mark` 却不管活跃读者”的朴素 WAL 实现为何会在并发 Checkpoint 下彻底击穿快照隔离；接着一步步构建原子 `SnapshotRegistry`、RAII `WalReadSnapshot`、安全水位计算 `safe_limit = min(readers)`、三层版本感知缓存与 `BusySnapshot` 写升级冲突检测；最后复盘真实的 **P0-4 级漏洞**，并用零 `thread::sleep` 的 `Barrier` 确定性多线程测试将其一锤定音。
 
 ---
@@ -942,16 +944,34 @@ pub fn begin_read(&self) -> Result<WalReadSnapshot> {
 
 `close_for_handoff()` 消费最后一个所有者。若它返回错误，先用同一真实文件重新打开 mini-sqlite，等恢复与同步完成，再发出新的写入。把“立刻重开”与“断电后重开”都放进测试，才能分别观察缓存中的零长度和介质上残留的旧帧。下方阶段实验在空日志的同步位置注入一次错误，要求第一次打开失败而第二次成功。
 
+<!-- measured:23 -->
+
+**本机实测**　两台引擎各自建库，核对最后一条查询。这里保留 Rust 的列标题。
+
+```sql
+PRAGMA journal_mode=WAL; CREATE TABLE t(v);
+INSERT INTO t VALUES(1); UPDATE t SET v=v+1;
+SELECT v FROM t;
+```
+
+```text
+v
+2
+```
+
+<!-- end:23 -->
+
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch23`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch23`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch23
 cargo test --offline --locked --test chapter_23
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_23.rs`：
+下面是 `ch23` 中的 `tests/chapter_23.rs` 全文。
 
 ```rust
 use mini_sqlite::transaction::wal::SnapshotRegistry;
@@ -1055,6 +1075,42 @@ fn zero_length_is_not_a_durability_barrier() {
     assert!(recover_wal_into_state(&disk, &mut WalState::new(1)).is_err());
     recover_wal_into_state(&disk, &mut WalState::new(1)).unwrap();
 }
+
+#[test]
+fn reopen_requires_a_durable_wal_prefix() {
+    use mini_sqlite::{
+        storage::{
+            FaultInjectionStorage, MainDbCache, MemoryStorage, PageReader, Pager, WalFrameCache,
+        },
+        transaction::WalEngine,
+        types::PageId,
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+    let main = Arc::new(MemoryStorage::new());
+    let wal = Arc::new(FaultInjectionStorage::new());
+    let p = Pager::open(main.clone()).unwrap();
+    let open = || {
+        WalEngine::open(
+            main.clone(),
+            wal.clone(),
+            Arc::new(MainDbCache::new(16)),
+            Arc::new(WalFrameCache::new(16)),
+            1,
+        )
+    };
+    let engine = open().unwrap();
+    let pages = BTreeMap::from([(PageId::ROOT, p.read_page(PageId::ROOT).unwrap())]);
+    engine.commit_pages(None, &pages, 1).unwrap();
+    drop(engine);
+    wal.set_fail_on_sync(Some(1));
+    assert!(open().is_err());
+    open().unwrap();
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

@@ -1,5 +1,7 @@
 # 第 5 章：Slotted Page 双向布局与页内碎片整理
 
+> **运行版本**　章末独立实验使用 `ch5`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 在第 4 章中，我们已经能够将一行逻辑数据（例如 `(1, "alice", 98.5)`）编码成紧凑的 SQLite Record 字节流，也能用 Varint 压缩无符号与有符号整数。然而，Record 本身只是一段孤立的字节切片——数据库最终必须把成百上千条**变长**的 Record 安全地装进一个个固定 4096 字节的磁盘页里，并支持快速的二分查找、有序插入、原地删除以及崩溃后的一致性校验。
 
 本章我们正式踏入 SQLite 存储引擎的核心容器：**Slotted Page（槽页）**。我们将剖析 B-Tree 页头的 8 字节与 12 字节格式、Page 1 的 100 字节偏移陷阱、相向生长的双向布局、SQLite 鲜为人知的“4 字节最小槽位”硬性规定，并亲手在 `src/storage/slotted.rs` 中实现零拷贝只读视图 `SlottedPageRef<'a>`、防死循环的 Freeblock 链表校验器，以及化繁为简的页内压紧重建函数 `build_compacted_page()`。
@@ -507,7 +509,7 @@ pub fn build_compacted_page<S: AsRef<[u8]>>(
 ```
 
 > **🦀 Rust 惯用法与避坑：为什么 `build_compacted_page` 是工程性价比最高的方案？**
-> 1. **成本微乎其微**：一个磁盘页只有 4KB，现代 CPU 的 L1 缓存带宽超过 100 GB/s，完整拷贝 4KB 耗时仅约 **40~80 纳秒**；而随后落盘一次 `pwrite` 或 `fsync` 耗时是数十微秒乃至数毫秒——两者相差 **3 到 5 个数量级**。
+> 1. **复制成本有上界**。当前页大小固定为 4096 字节，重排时要复制的字节数有明确上限。具体耗时取决于缓存、设备和同步方式。
 > 2. **零碎片带来更高空间利用率**：页面永远处于最优紧致状态，绝不会因为碎片过多而触发不必要的提前分裂。
 > 3. **天然契合 COW / 事务脏页缓冲**：在 WAL 和 Rollback Journal 事务中，修改任何页本来就需要把整页 4096 字节写入 `dirty_pages` 映射并刷入日志，原地修改省不下任何磁盘 I/O。
 > 4. **泛型参数 `S: AsRef<[u8]>`**：调用方无论是传入 `&[Vec<u8>]`、`&[Bytes]` 还是 `&[&[u8]]`，都能无缝调用，无需先做一次二次收集拷贝。
@@ -608,11 +610,12 @@ cargo test storage::slotted::tests
 ```
 
 > **🔬 动手与 sqlite3 互测：亲眼观察官方 `sqlite3` 生成的 Freeblock 与页头**
-> 我们可以用官方 `sqlite3` 创建一张表，插入 5 行后删掉中间 2 行，再用 `xxd` 直接窥视 Page 2（字节偏移 `4096 = 0x1000`）的 Slotted Page 页头变化：
+> 我们可以用官方 `sqlite3` 创建一张表，插入 5 行后删掉中间 2 行，再用 `od` 直接窥视 Page 2（字节偏移 `4096 = 0x1000`）的 Slotted Page 页头变化：
 >
 > ```bash
-> rm -f /tmp/slot_demo.db
-> sqlite3 /tmp/slot_demo.db "
+> lab=$(mktemp -d)
+> db="$lab/slot_demo.db"
+> sqlite3 "$db" "
 >   PRAGMA page_size=4096;
 >   CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT);
 >   INSERT INTO t VALUES (1, printf('%0200d', 1));
@@ -622,19 +625,32 @@ cargo test storage::slotted::tests
 >   INSERT INTO t VALUES (5, printf('%0200d', 5));
 > "
 > # 观察删除前的 Page 2 页头（前 32 字节）
-> xxd -s 4096 -l 32 /tmp/slot_demo.db
+> od -An -v -tx1 -j 4096 -N 32 "$db"
 >
 > # 删除 id=2 和 id=4，制造页内空洞（Freeblock）
-> sqlite3 /tmp/slot_demo.db "DELETE FROM t WHERE id IN (2, 4);"
-> xxd -s 4096 -l 32 /tmp/slot_demo.db
+> sqlite3 "$db" "DELETE FROM t WHERE id IN (2, 4);"
+> od -An -v -tx1 -j 4096 -N 32 "$db"
 > ```
 >
-> 对比两次 `xxd` 输出，你会清晰看到：
+> 同一个 Bash 终端中运行两次 od；以下字节为 SQLite 3.55.0 的测量结果。对比它们：
 > 1. 删除前：`0d 00 00 00 05 ...`（`first_freeblock = 0`，`cell_count = 5`）。
-> 2. 删除后：`first_freeblock` 不再是 `00 00`，而是指向 `id=4` 原来所在的偏移；`cell_count` 降为 `00 03`；而 `cell_content_area` 保持不变！如果你把 `xxd` 定位到那个 `first_freeblock` 偏移处，还能亲眼看到 `[next_u16][size_u16]` 两个大端 16 位整数串起 `id=4` 与 `id=2` 留下的两个空闲块。
+> 2. 删除后：`first_freeblock` 不再是 `00 00`，而是指向 `id=4` 原来所在的偏移；`cell_count` 降为 `00 03`；而 `cell_content_area` 保持不变！如果你把 `od` 定位到那个 `first_freeblock` 偏移处，还能亲眼看到 `[next_u16][size_u16]` 两个大端 16 位整数串起 `id=4` 与 `id=2` 留下的两个空闲块。
 > 3. 再用 `mini-sqlite` 的 `SlottedPageRef::parse()` 解析这个包含真实 Freeblock 链表的 Page 2，它会顺利通过 `validate_freeblock_chain()` 校验并准确读出剩余的 3 条记录。
 
 ---
+
+<!-- measured:5 -->
+
+**本机实测**　Page 2 的前 32 字节。先读删除前的两行，再读删除后的两行。
+
+```text
+0d 00 00 00 05 0b f5 00 0f 31 0e 62 0d 93 0c c4
+0b f5 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0d 0c c4 00 03 0b f5 00 0f 31 0d 93 0b f5 0b f5
+0b f5 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+```
+
+<!-- end:5 -->
 
 ## 5.9 工程权衡、边界陷阱与常见误区
 
@@ -684,14 +700,15 @@ cargo test storage::slotted::tests
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch5`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch5`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch5
 cargo test --offline --locked --test chapter_05
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_05.rs`：
+下面是 `ch5` 中的 `tests/chapter_05.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -709,4 +726,9 @@ fn empty_root() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

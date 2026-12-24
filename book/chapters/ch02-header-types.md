@@ -1,5 +1,7 @@
 # 第 2 章：100 字节文件头与类型安全不变量
 
+> **运行版本**　章末独立实验使用 `ch2`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 上一章我们像用放大镜一样观察了一个真正的 SQLite 文件。现在开始编写读文件的真正程序。我们的目标不是把十六进制打印得更漂亮，而是把散落于字节中的事实提炼成可以被编译器检查、可以被测试证明的类型。
 
 这一步看起来很小，却决定了整本书后续的代码风格。没有可靠的页号、行号和文件头，B-Tree 即使写得再聪明，也不能知道应该在哪里寻找一条记录。没有清晰的错误类型，从底层传来的任意故障都会变成一个含糊的 “打开失败”。
@@ -34,7 +36,7 @@ SQLite 第一个物理页既包括整个文件的数据库头，也包括 sqlite
 
 ### 动手：创建一份最小的外部样本
 
-下面是完成章节代码以后，或者在配套工程根目录直接运行的实验。我们使用临时目录，不在已有数据库上实验。
+切换到 `ch24` 后在学习副本的根目录执行本实验。我们使用临时目录，不在已有数据库上实验。
 
 ```bash
 d=$(mktemp -d)
@@ -45,6 +47,29 @@ sqlite3 "$d/header.db" \
 cargo run --offline --locked -- "$d/header.db" ".dbinfo"
 cargo run --offline --locked -- "$d/header.db" ".hex 1 112"
 ```
+
+<!-- measured:2 -->
+
+**本机实测**　上面三个 PRAGMA 的输出，以及 Rust 从文件头解出的字段。
+
+```text
+4096
+2
+UTF-8
+database page size:  4096
+write format:        1
+read format:         1
+reserved bytes:      0
+file change counter: 1
+database page count: 2
+freelist page count: 0
+schema cookie:       1
+schema format:       4
+text encoding:       1 (utf8)
+sqlite version:      3055000
+```
+
+<!-- end:2 -->
 
 官方程序的三个 PRAGMA 输出应是 4096、2 和 UTF-8。文件头中第 16、17 个字节（十六进制偏移 0x10 和 0x11）应该依次是 0x10、0x00。这不是 16，也不是 0x0010，而是 4096 的大端表示。字节 100 即十六进制偏移 0x64，对当前样本通常是 `0d`，代表 Table Leaf B-Tree。版本号、变更计数器和 Schema Cookie 具体值与样本生成方式、SQLite 版本相关，不能把某台机器输出的版本号写成一个永恒的断言。
 
@@ -809,14 +834,15 @@ cargo run --offline --locked -- "$d/large-page.db" ".dbinfo"
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch2`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch2`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch2
 cargo test --offline --locked --test chapter_02
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_02.rs`：
+下面是 `ch2` 中的 `tests/chapter_02.rs` 全文。
 
 ```rust
 use mini_sqlite::{format::DatabaseHeader, types::PageId};
@@ -845,4 +871,9 @@ fn real_text_affinity_boundaries() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

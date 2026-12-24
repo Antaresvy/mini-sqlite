@@ -1,5 +1,7 @@
 # 第 10 章：记录删除、页面重平衡与 Freelist 复用
 
+> **运行版本**　章末独立实验使用 `ch10`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 在第 9 章中，我们让 Table B+Tree 学会了“向外生长”：当叶子页装不下新记录时，按字节权重进行 2-way 甚至 3-way 分裂；当内部节点放不下新分隔键时，向上逐层分裂，最终通过把 `root_page` 改写为 `0x05` 内部页来实现树高增长。
 
 但数据库不是只写不删的日志追加器。一旦用户执行 `DELETE FROM t WHERE ...` 或 `DROP TABLE t;`，树就必须具备**“向内收缩”**与**“物理页回收复用”**的能力。如果删除只做最朴素的“从页内 Cell 指针数组里 `remove()` 掉一项”，那么不出几轮业务删改，数据库文件就会出现大量僵尸空页、悬空溢出链、永远只增不减的文件体积，更致命的是——官方 `sqlite3` 的 `PRAGMA integrity_check;` 会直接判定文件损坏。
@@ -19,8 +21,9 @@
 在写一行 Rust 代码之前，先用本机官方 `sqlite3` 做一个小实验，看看删除数据与删除整张表之后，SQLite 文件头和页分布究竟发生了什么变化。
 
 ```bash
-rm -f /tmp/del_demo.db
-sqlite3 /tmp/del_demo.db <<'SQL'
+lab=$(mktemp -d)
+db="$lab/del_demo.db"
+sqlite3 "$db" <<'SQL'
 CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT);
 WITH RECURSIVE cnt(x) AS (
   SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 30
@@ -35,9 +38,23 @@ PRAGMA integrity_check;
 SQL
 ```
 
+<!-- measured:10 -->
+
+**本机实测**　第 10.1 节的删除实验。依次为删除前后的总页数、空闲页数和最终完整性检查。
+
+```text
+32
+0
+32
+25
+ok
+```
+
+<!-- end:10 -->
+
 观察输出结果，你会立刻发现三个关键事实：
 
-1. **文件不会自动截断**：删除 25 条各 2200 字节的大记录后，`PRAGMA page_count;` 依然维持原样（例如 32 页），但 `PRAGMA freelist_count;` 从 `0` 猛增到了 `25` 左右。这是因为在默认的 `auto_vacuum = NONE` 模式下，SQLite 不会调用 `ftruncate()` 搬移尾部页，而是把不再使用的物理页全部挂到 **Freelist** 上，供后续 `INSERT` 或 `CREATE TABLE` 原地复用。
+1. **文件不会自动截断**：删除 25 条各 2200 字节的大记录后，`PRAGMA page_count;` 依然维持原样（本机 32 页），但 `PRAGMA freelist_count;` 从 `0` 猛增到了 `25`。这是因为在默认的 `auto_vacuum = NONE` 模式下，SQLite 不会调用 `ftruncate()` 搬移尾部页，而是把不再使用的物理页全部挂到 **Freelist** 上，供后续 `INSERT` 或 `CREATE TABLE` 原地复用。
 2. **文件头偏移 32..40 记录 Freelist 入口**：第 2 章解析的 100 字节 Database Header 中，偏移 `32..36` 是 `first_freelist_trunk`（首个 Trunk 页号，无空闲页时为 `0`），偏移 `36..40` 是 `total_freelist_pages`（空闲页总数，含 Trunk 页本身和所有 Leaf 页）。
 3. **不允许孤儿页，也不允许非根 0-cell 内部页**：如果在 `DROP TABLE` 时只删掉了 `sqlite_schema` 里那一行记录，而忘记把表的所有数据页挂进 Freelist，官方 `sqlite3` 执行 `PRAGMA integrity_check;` 时会立刻报错：
 
@@ -690,12 +707,16 @@ fn property_test_table_btree_against_btreemap_height_ge_3_and_root_shrink() {
 > ```
 > 接着用 `mini-sqlite` 创建表、插入带溢出页的大记录再执行 `DROP TABLE`，最后交给官方 `sqlite3` 校验：
 > ```bash
-> rm -f /tmp/drop_check.db
-> cargo run --quiet -- /tmp/drop_check.db "CREATE TABLE t(id INTEGER PRIMARY KEY, big TEXT);"
-> cargo run --quiet -- /tmp/drop_check.db "INSERT INTO t VALUES (1, 'hello');"
-> cargo run --quiet -- /tmp/drop_check.db "DROP TABLE t;"
-> sqlite3 /tmp/drop_check.db "PRAGMA integrity_check; PRAGMA freelist_count;"
+> lab=$(mktemp -d)
+> db="$lab/drop_check.db"
+> cargo run --quiet -- "$db" "CREATE TABLE t(id INTEGER PRIMARY KEY, big TEXT);"
+> body=$(printf '%06000d' 0)
+> cargo run --offline --locked -q -- "$db" "INSERT INTO t VALUES (1, '$body');"
+> sqlite3 -init /dev/null "$db" "SELECT pagetype,payload FROM dbstat WHERE name='t';"
+> cargo run --quiet -- "$db" "DROP TABLE t;"
+> sqlite3 "$db" "PRAGMA integrity_check; PRAGMA freelist_count;"
 > ```
+> 6000 字节文本的 Record 发生真实溢出。上一次 dbstat 查询返回 leaf|1912 与 overflow|4092；删表后官方检查返回 ok 和 2（该样本释放表页及溢出页）。
 > 预期输出：`ok` 以及大于 `0` 的 `freelist_count`（原表根页已完整归还 Freelist，无任何 `Page 2: never used` 报错）。
 
 ---
@@ -730,14 +751,15 @@ cargo test --offline --locked --test index_integrity_v3 multilevel_variable_leng
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch10`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch10`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch10
 cargo test --offline --locked --test chapter_10
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_10.rs`：
+下面是 `ch10` 中的 `tests/chapter_10.rs` 全文。
 
 ```rust
 use mini_sqlite::{
@@ -762,4 +784,9 @@ fn insert_and_remove() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

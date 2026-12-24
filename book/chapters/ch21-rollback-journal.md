@@ -1,5 +1,7 @@
 # 第 21 章：Rollback Journal 11 步持久化协议与断电崩溃恢复
 
+> **运行版本**　章末独立实验使用 `ch21`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 > **本章目标**：上一章我们用 `WriteTransaction` 和 `StatementGuard` 守住了内存中的语句级原子性。但只要进程调用 `write_at` 往磁盘写主 `.db` 文件，真正的魔鬼就登场了——**断电、内核崩溃、磁盘 I/O 报错、以及重放恢复途中的二次断电（Double Crash）**。本章将彻底厘清 OS Page Cache 与 `fsync` 的物理鸿沟，完整拆解 SQLite 经典的 **11 步 Rollback Journal 持久化协议**、二进制 `MSJRN001` 格式与幂等恢复算法，并用 `FaultInjectionStorage` 复盘一个曾导致多表半提交泄漏的真实 **P0-3 级事故**。
 
 ---
@@ -878,16 +880,34 @@ fn rollback_journal_ignores_unsynced_torn_journal_header() {
 
 从回滚日志切到 WAL 之前，需要确认旧回滚日志已经持久失效。反过来同样成立。若 WAL 截断成功但同步报错，立即重开时操作系统可能仍然报告长度为零。这一刻切换到回滚日志并提交，下一次掉电可能让旧 WAL 重现。第 22 章将把空 WAL 的同步也纳入打开协议。
 
+<!-- measured:21 -->
+
+**本机实测**　两台引擎各自建库，核对最后一条查询。这里保留 Rust 的列标题。
+
+```sql
+PRAGMA journal_mode=DELETE;
+CREATE TABLE t(v); BEGIN; INSERT INTO t VALUES(5); COMMIT;
+SELECT v FROM t;
+```
+
+```text
+v
+5
+```
+
+<!-- end:21 -->
+
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch21`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch21`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch21
 cargo test --offline --locked --test chapter_21
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_21.rs`：
+下面是 `ch21` 中的 `tests/chapter_21.rs` 全文。
 
 ```rust
 use mini_sqlite::{storage::MemoryStorage, transaction::recover_hot_journal};
@@ -938,4 +958,9 @@ fn incomplete_hot_journal_is_not_a_cold_journal() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```

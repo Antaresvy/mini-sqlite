@@ -34,6 +34,10 @@ def main():
             if subprocess.run(["git", "show-ref", "--verify", "--quiet", ref],
                               cwd=ROOT).returncode == 0:
                 assert out("git", "rev-list", "-n1", ref) == out("git", "rev-list", "-n1", tags[-1]), ref
+                # A local candidate can be ahead of the last published branch.
+                break
+        else:
+            raise RuntimeError("Missing chapters branch or origin/chapters")
     else:
         tags = sorted(t for t in out("git", "tag", "--list", f"{edition}-ch*").splitlines()
                       if re.fullmatch(rf"{edition}-ch\d\d-.+", t))

@@ -1,5 +1,7 @@
 # 第 24 章：差分测试、损坏文件防御与通往工业级内核之路
 
+> **运行版本**　章末独立实验使用 `ch24`。正文中的完整 CLI、SQL 和整库测试使用 `ch24`。用 `main` 的书稿脚本重放本机实测数据。
+
 ## 24.1 为什么“能跑通几个例子”远远不够？
 
 数据库引擎最可怕的故障模式从来不是直接 `panic`，而是**安静地返回错误的结果，或者在磁盘上留下肉眼看不见的静默损坏**。一条 `DROP TABLE` 忘记回收二级索引页、一次 WAL 重新打开后从帧 1 覆盖写入、或者一个 `LEFT JOIN` 把外层 `WHERE` 误下推到 `ON` 条件中——这些 bug 在简单的冒烟测试里几乎全部“绿灯放行”，却会在真实生产负载下造成不可逆的数据丢失。
@@ -879,7 +881,7 @@ cargo test --offline --locked --test v3_integration
 
 ### 验收记录不是证明
 
-本稿实际运行 Rust 全目标 105 项测试，包括原有 65 项、用户新增 13 项、针对这些问题增加的 27 项。严格格式、Clippy 检查通过。恢复矩阵增加 40 个持久化前缀和 40 个部分页面落盘变体，还有逐帧损坏、短头、逻辑矛盾及 I/O 错误。随机测试固定种子便于复现，每轮都保留断言；增加种子和输入规模仍然有意义。
+第四轮运行 Rust 全目标 105 项测试，包括原有 65 项、用户新增 13 项、针对这些问题增加的 27 项。严格格式、Clippy 检查通过。恢复矩阵增加 40 个持久化前缀和 40 个部分页面落盘变体，还有逐帧损坏、短头、逻辑矛盾及 I/O 错误。随机测试固定种子便于复现，每轮都保留断言；增加种子和输入规模仍然有意义。
 
 结果只说明这些已执行测试场景全部通过，不是对 SQLite 所有语法、每种实际文件系统异常或并发协议的形式化证明。书及引擎仍为待独立复审的教学候选版本，不要直接使用真实业务数据试验故障注入。
 
@@ -925,18 +927,52 @@ cargo test --offline --locked --test v5_boundaries
 
 再运行 `every_acknowledged_write_survives_reopen_schedule`。每轮先在 WAL 模式下提交，再注入截断同步失败，选择立即重开或先模拟断电。重开后改用回滚日志提交新值并再次断电。三轮共有八条路径，逐次以最近确认值为预期。符号链接实验另用子进程直接退出，避免普通析构替程序完成回写。
 
-本版仍标记为修订候选，待下一轮独立复审。
+
+
+### 第七轮实验 · 让错误跨过重开和交接边界
+
+在 `ch24` 运行下面七个测试文件。头两个保留原始审核用例，其余验证修复边界和复审新增问题。
+
+```bash
+cargo test --offline --locked --test v6_recovery
+cargo test --offline --locked --test v6_sql
+cargo test --offline --locked --test v6_storage_edges
+cargo test --offline --locked --test v6_sql_edges
+cargo test --offline --locked --test v6_type_affinity_edges
+cargo test --offline --locked --test v6_binder_edges
+cargo test --offline --locked --test v6_independent_storage
+```
+
+恢复实验同时读取两张表。写入前后的合法组合分别是 `(2,0)` 和 `(1,1)`，单独看一列无法识别 `(2,1)`。文件实验在临时目录中检查交接后的主库长度和真实内容。SQL 实验调用本机 SQLite 比较结果，并在关闭 Rust 句柄后运行完整性检查。上述断电均由故障注入后端模拟。 独立复审进一步覆盖声明类型原文、同名限定符中实际列优先于隐式 rowid、无 FROM 通配符，以及快照跨 Database 所有者生命周期保留全部文件锁。
+
+<!-- measured:24 -->
+
+**本机实测**　两台引擎各自建库，核对最后一条查询。这里保留 Rust 的列标题。
+
+```sql
+CREATE TABLE t(x TEXT); INSERT INTO t VALUES('%abc'),('x');
+DELETE FROM t WHERE NOT x LIKE '%';
+SELECT COUNT(*) AS remaining FROM t;
+```
+
+```text
+remaining
+2
+```
+
+<!-- end:24 -->
 
 ## 阶段源码实验
 
-以下是从**独立教学标签 `ch24`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+在干净的学习副本内切换到 `ch24`。先单独运行本章实验，再运行这个标签已包含的全部测试，检查前面各章的行为是否仍然成立。
 
 ```bash
 git switch --detach ch24
 cargo test --offline --locked --test chapter_24
+cargo test --offline --locked
 ```
 
-文件 `tests/chapter_24.rs`：
+下面是 `ch24` 中的 `tests/chapter_24.rs` 全文。
 
 ```rust
 use mini_sqlite::{Database, JournalMode};
@@ -990,6 +1026,32 @@ fn end_to_end_sqlite_handoff() {
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "ok\n1|9\n2|7\n");
 }
+
+#[test]
+fn handoff_keeps_blob_concatenation_as_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("blob.db");
+    let db = Database::open(&p).unwrap();
+    db.execute("CREATE TABLE t(v TEXT);INSERT INTO t VALUES(X'4142'||'c')")
+        .unwrap();
+    db.close_for_handoff().unwrap();
+    let out = Command::new("sqlite3")
+        .arg(p)
+        .arg("SELECT v FROM t")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        b"ABc
+"
+    );
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py`。
+全书复核脚本只在主线提供。请先回到 `main`。脚本会另建临时副本，逐章检出和测试，不会移动你当前的分支。
+
+```bash
+git switch main
+python3 book/verify_chapter_versions.py
+```
