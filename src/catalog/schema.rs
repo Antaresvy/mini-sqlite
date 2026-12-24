@@ -267,8 +267,7 @@ pub fn parse_create_table_ddl(
     }
     let mut columns = Vec::with_capacity(stmt.columns.len());
     for col in stmt.columns {
-        let is_rowid_alias =
-            col.primary_key && col.declared_type.trim().eq_ignore_ascii_case("INTEGER");
+        let is_rowid_alias = col.primary_key && col.declared_type.eq_ignore_ascii_case("INTEGER");
         if col.unique || (col.primary_key && !is_rowid_alias) {
             return Err(Error::UnsupportedFeature(format!(
                 "implicit autoindex for '{}.{}' is not supported",

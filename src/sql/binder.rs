@@ -8,11 +8,12 @@ use crate::types::Value;
 pub struct BoundTable {
     pub scope_idx: usize,
     pub meta: TableMeta,
+    /// The only visible qualifier. Defaults to the table name when unaliased.
     pub alias: String,
 }
 
 /// Column reference resolved to a concrete `(scope_idx, col_idx)` tuple, carrying its `TypeAffinity`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoundColumnRef {
     pub scope_idx: usize,
     pub col_idx: usize,
@@ -22,7 +23,7 @@ pub struct BoundColumnRef {
 }
 
 /// Bound expression tree ready for logical/physical planning and VDBE bytecode compilation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BoundExpr {
     Literal(Value),
     Column(BoundColumnRef),
@@ -162,10 +163,7 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
             SelectItem::TableWildcard(tname) => {
                 let bt = tables
                     .iter()
-                    .find(|t| {
-                        t.alias.eq_ignore_ascii_case(tname)
-                            || t.meta.name.eq_ignore_ascii_case(tname)
-                    })
+                    .find(|t| t.alias.eq_ignore_ascii_case(tname))
                     .ok_or_else(|| Error::Schema(format!("no such table/alias: {tname}")))?;
                 for (ci, col) in bt.meta.columns.iter().enumerate() {
                     projection.push((
@@ -343,10 +341,7 @@ fn bind_expr_with_aliases(
             if let Some(tname) = table {
                 let bt = tables
                     .iter()
-                    .find(|t| {
-                        t.alias.eq_ignore_ascii_case(tname)
-                            || t.meta.name.eq_ignore_ascii_case(tname)
-                    })
+                    .find(|t| t.alias.eq_ignore_ascii_case(tname))
                     .ok_or_else(|| Error::Schema(format!("no such table/alias: {tname}")))?;
                 resolve_column_in_table(bt, name)
             } else {

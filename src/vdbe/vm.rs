@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use crate::error::{Error, Result};
 use crate::planner::physical::PhysicalPlan;
 use crate::sql::affinity::comparison_key;
-use crate::sql::binder::BoundExpr;
+use crate::sql::binder::{AggFuncKind, BoundExpr};
 use crate::sql::collation::Collation;
 use crate::sql::comparison::compare_storage_values;
 use crate::storage::btree::cursor::TableBtreeCursor;
@@ -625,19 +625,32 @@ fn eval_sort_group_aggregate_with_order(
     projection: &[BoundExpr],
     order_exprs: &[BoundExpr],
 ) -> Result<Vec<(Vec<Value>, Vec<Value>)>> {
+    let mut extremum = None;
+    // Aliases and result positions can clone the same aggregate into other
+    // clauses. Multiple distinct extrema leave the bare row unspecified.
+    if !projection
+        .iter()
+        .chain(having)
+        .chain(order_exprs)
+        .all(|e| record_single_extremum(e, &mut extremum))
+    {
+        extremum = None;
+    }
+    let mut out = Vec::new();
+    let mut emit_group = |rows: &[ScopeRows]| -> Result<()> {
+        let group = Group::new(rows, extremum)?;
+        if let Some(h) = having
+            && !to_truth(&group.eval(h)?).is_true()
+        {
+            return Ok(());
+        }
+        let proj = group.eval_all(projection)?;
+        out.push((group.eval_all(order_exprs)?, proj));
+        Ok(())
+    };
     if group_by.is_empty() {
-        if let Some(h_expr) = having {
-            let h_val = eval_expr_in_group(h_expr, scope_rows)?;
-            if !to_truth(&h_val).is_true() {
-                return Ok(Vec::new());
-            }
-        }
-        let proj = eval_one_group(scope_rows, projection)?;
-        let mut keys = Vec::with_capacity(order_exprs.len());
-        for oe in order_exprs {
-            keys.push(eval_expr_in_group(oe, scope_rows)?);
-        }
-        return Ok(vec![(keys, proj)]);
+        emit_group(scope_rows)?;
+        return Ok(out);
     }
     if scope_rows.is_empty() {
         return Ok(Vec::new());
@@ -653,7 +666,6 @@ fn eval_sort_group_aggregate_with_order(
     }
     keyed.sort_by(|(ka, _), (kb, _)| cmp_row_slices(ka, kb));
 
-    let mut out = Vec::new();
     let mut start = 0usize;
     while start < keyed.len() {
         let mut end = start + 1;
@@ -666,77 +678,118 @@ fn eval_sort_group_aggregate_with_order(
             .map(|(_, idx)| scope_rows[*idx].clone())
             .collect();
 
-        if let Some(h_expr) = having {
-            let h_val = eval_expr_in_group(h_expr, &group_slice)?;
-            if !to_truth(&h_val).is_true() {
-                start = end;
-                continue;
-            }
-        }
-        let proj = eval_one_group(&group_slice, projection)?;
-        let mut keys = Vec::with_capacity(order_exprs.len());
-        for oe in order_exprs {
-            keys.push(eval_expr_in_group(oe, &group_slice)?);
-        }
-        out.push((keys, proj));
+        emit_group(&group_slice)?;
         start = end;
     }
 
     Ok(out)
 }
 
-fn eval_one_group(group_rows: &[ScopeRows], projection: &[BoundExpr]) -> Result<Vec<Value>> {
-    let mut out = Vec::with_capacity(projection.len());
-    for expr in projection {
-        out.push(eval_expr_in_group(expr, group_rows)?);
-    }
-    Ok(out)
-}
-
-fn eval_expr_in_group(expr: &BoundExpr, group_rows: &[ScopeRows]) -> Result<Value> {
+fn record_single_extremum<'a>(expr: &'a BoundExpr, found: &mut Option<&'a BoundExpr>) -> bool {
     match expr {
         BoundExpr::AggCall {
-            func,
-            wildcard,
-            arg,
-        } => {
-            let mut acc = Accumulator::new(*func, *wildcard);
-            for sr in group_rows {
-                let v = match arg {
-                    Some(a) => eval_expr(a, sr)?,
-                    None => Value::Integer(1),
-                };
-                acc.step(&v);
+            func: AggFuncKind::Min | AggFuncKind::Max,
+            ..
+        } => *found.get_or_insert(expr) == expr,
+        BoundExpr::Unary { expr, .. } | BoundExpr::IsNull { expr, .. } => {
+            record_single_extremum(expr, found)
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            record_single_extremum(left, found) && record_single_extremum(right, found)
+        }
+        _ => true,
+    }
+}
+
+struct Group<'a> {
+    rows: &'a [ScopeRows],
+    representative: Option<&'a ScopeRows>,
+    extremum: Option<(&'a BoundExpr, Value)>,
+}
+
+impl<'a> Group<'a> {
+    fn new(rows: &'a [ScopeRows], extremum: Option<&'a BoundExpr>) -> Result<Self> {
+        let mut group = Self {
+            rows,
+            representative: rows.first(),
+            extremum: None,
+        };
+        let Some(
+            call @ BoundExpr::AggCall {
+                func,
+                arg: Some(arg),
+                ..
+            },
+        ) = extremum
+        else {
+            return Ok(group);
+        };
+        // Accumulate once before HAVING, so all clauses share the winning
+        // row and references to the same MIN/MAX reuse its result.
+        let mut acc = Accumulator::new(*func, false);
+        for row in rows {
+            if acc.step_extremum(&eval_expr(arg, row)?) {
+                group.representative = Some(row);
             }
-            acc.finalize()
         }
-        BoundExpr::Unary { op, expr } => {
-            let v = eval_expr_in_group(expr, group_rows)?;
-            let wrapped = BoundExpr::Unary {
-                op: *op,
-                expr: Box::new(BoundExpr::Literal(v)),
-            };
-            eval_expr(&wrapped, &Vec::new())
+        group.extremum = Some((call, acc.finalize()?));
+        Ok(group)
+    }
+
+    fn eval_all(&self, exprs: &[BoundExpr]) -> Result<Vec<Value>> {
+        exprs.iter().map(|e| self.eval(e)).collect()
+    }
+
+    fn eval(&self, expr: &BoundExpr) -> Result<Value> {
+        match expr {
+            BoundExpr::AggCall {
+                func,
+                wildcard,
+                arg,
+            } => {
+                if let Some((call, value)) = &self.extremum
+                    && *call == expr
+                {
+                    return Ok(value.clone());
+                }
+                let mut acc = Accumulator::new(*func, *wildcard);
+                for sr in self.rows {
+                    let v = match arg {
+                        Some(a) => eval_expr(a, sr)?,
+                        None => Value::Integer(1),
+                    };
+                    acc.step(&v);
+                }
+                acc.finalize()
+            }
+            BoundExpr::Unary { op, expr } => {
+                let v = self.eval(expr)?;
+                let wrapped = BoundExpr::Unary {
+                    op: *op,
+                    expr: Box::new(BoundExpr::Literal(v)),
+                };
+                eval_expr(&wrapped, &Vec::new())
+            }
+            BoundExpr::Binary { left, op, right } => {
+                let l = self.eval(left)?;
+                let r = self.eval(right)?;
+                eval_binary_values(*op, l, left.affinity(), r, right.affinity())
+            }
+            BoundExpr::IsNull { expr, negated } => {
+                let v = self.eval(expr)?;
+                Ok(Value::Integer(
+                    if (*negated && !v.is_null()) || (!*negated && v.is_null()) {
+                        1
+                    } else {
+                        0
+                    },
+                ))
+            }
+            other => match self.representative {
+                Some(sr) => eval_expr(other, sr),
+                None => eval_expr(other, &Vec::new()),
+            },
         }
-        BoundExpr::Binary { left, op, right } => {
-            let l = eval_expr_in_group(left, group_rows)?;
-            let r = eval_expr_in_group(right, group_rows)?;
-            eval_binary_values(*op, l, left.affinity(), r, right.affinity())
-        }
-        BoundExpr::IsNull { expr, negated } => {
-            let v = eval_expr_in_group(expr, group_rows)?;
-            Ok(Value::Integer(
-                if (*negated && !v.is_null()) || (!*negated && v.is_null()) {
-                    1
-                } else {
-                    0
-                },
-            ))
-        }
-        other => match group_rows.first() {
-            Some(sr) => eval_expr(other, sr),
-            None => eval_expr(other, &Vec::new()),
-        },
     }
 }
 

@@ -115,20 +115,24 @@ pub(crate) fn eval_binary_values(
             if lv.is_null() || rv.is_null() {
                 Ok(Value::Null)
             } else {
-                let s = lv.format_sqlite_text();
-                let p = rv.format_sqlite_text();
-                Ok(Value::Integer(if sql_like_match(&s, &p) { 1 } else { 0 }))
+                let s = sql_text_bytes(&lv);
+                let p = sql_text_bytes(&rv);
+                Ok(Value::Integer(i64::from(sql_like_match(
+                    like_text(&s)?,
+                    like_text(&p)?,
+                ))))
             }
         }
         BinaryOp::Concat => {
             if lv.is_null() || rv.is_null() {
                 Ok(Value::Null)
             } else {
-                Ok(Value::Text(format!(
-                    "{}{}",
-                    lv.format_sqlite_text(),
-                    rv.format_sqlite_text()
-                )))
+                // A UTF-8 sequence may straddle the operand boundary.
+                let mut bytes = sql_text_bytes(&lv).into_owned();
+                bytes.extend_from_slice(&sql_text_bytes(&rv));
+                String::from_utf8(bytes).map(Value::Text).map_err(|_| {
+                    Error::UnsupportedFeature("non-UTF-8 TEXT from concatenation".into())
+                })
             }
         }
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
@@ -230,6 +234,23 @@ fn eval_arithmetic(op: BinaryOp, lhs: &Value, rhs: &Value) -> Result<Value> {
     }
 }
 
+/// SQL text operators consume raw BLOB bytes. The CLI's X'...' spelling
+/// is only for displaying a value, never for evaluating it.
+fn sql_text_bytes(value: &Value) -> std::borrow::Cow<'_, [u8]> {
+    match value {
+        Value::Blob(bytes) => bytes.as_ref().into(),
+        Value::Text(s) => s.as_bytes().into(),
+        _ => value.format_sqlite_text().into_bytes().into(),
+    }
+}
+
+fn like_text(bytes: &[u8]) -> Result<&str> {
+    // SQLite's LIKE matcher stops at the first NUL on either side.
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end])
+        .map_err(|_| Error::UnsupportedFeature("non-UTF-8 LIKE operand".into()))
+}
+
 /// Case-insensitive ASCII `LIKE` pattern matcher supporting `%` and `_`.
 fn sql_like_match(text: &str, pattern: &str) -> bool {
     let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
@@ -239,12 +260,12 @@ fn sql_like_match(text: &str, pattern: &str) -> bool {
     let mut match_idx = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
+        if pi < p.len() && p[pi] == '%' {
             star_idx = Some(pi);
             match_idx = ti;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti += 1;
             pi += 1;
         } else if let Some(si) = star_idx {
             pi = si + 1;

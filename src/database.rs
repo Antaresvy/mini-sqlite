@@ -19,7 +19,9 @@ use crate::storage::btree::balance::{
 use crate::storage::btree::index::{free_index_btree, index_btree_insert, init_empty_index_root};
 use crate::storage::btree::table::{allocate_table_rowid, scan_table_all};
 use crate::storage::cache::{MainDbCache, WalFrameCache};
-use crate::storage::io::{FileStorage, MemoryStorage, PAGE_SIZE, Storage, sync_parent_dir};
+use crate::storage::io::{
+    FileStorage, MemoryStorage, PAGE_SIZE, Storage, StorageLease, sync_parent_dir,
+};
 use crate::storage::pager::{PageReader, PageWriter, Pager};
 use crate::transaction::journal::{
     RollbackCommitFailure, commit_with_rollback_journal_staged, recover_hot_journal,
@@ -105,6 +107,9 @@ impl DbInner {
         if *writer_busy || self.wal.active_reader_count() > 0 {
             return Err(Error::DatabaseLocked);
         }
+        self.main_db.verify_identity()?;
+        self.journal_storage.verify_identity()?;
+        self.wal_storage.verify_identity()?;
         // An observed zero-length rollback journal alone does not prove the
         // truncation reached durable media. Never hand off if a hot journal
         // remains, and sync the empty log before any competing log protocol.
@@ -145,23 +150,45 @@ impl Database {
     /// and recovering any leftover `-mini-journal` or `-mini-wal`).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let requested = path.as_ref();
+        // Inspect and lock both existing logs before creating missing files.
+        // A rejected alias or a busy log must not initialize a new database.
+        let resolved = match requested.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => {
+                // Earlier releases could have written logs beside the alias.
+                for suffix in ["-mini-journal", "-mini-wal"] {
+                    let alias = sidecar_path(requested, suffix);
+                    if let Some(log) = FileStorage::existing_sidecar(&alias)?
+                        && !log.is_empty()?
+                    {
+                        return Err(Error::ExternalJournalPresent(alias.display().to_string()));
+                    }
+                }
+                requested.canonicalize()?
+            }
+            Ok(_) => requested.to_owned(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => requested.to_owned(),
+            Err(e) => return Err(e.into()),
+        };
+        let j_path = sidecar_path(&resolved, "-mini-journal");
+        let w_path = sidecar_path(&resolved, "-mini-wal");
+        let journal = FileStorage::existing_sidecar(&j_path)?;
+        let wal = FileStorage::existing_sidecar(&w_path)?;
         let file = FileStorage::open_main_db(requested)?;
         let db_path = file.path().to_owned();
-        // Older versions may have written logs beside the symlink instead.
-        // Never silently ignore such a log or guess which history is newer.
-        if requested.symlink_metadata()?.is_symlink() {
-            for suffix in ["-mini-journal", "-mini-wal"] {
-                let alias = sidecar_path(requested, suffix);
-                if alias.try_exists()? && alias.metadata()?.len() != 0 {
-                    return Err(Error::ExternalJournalPresent(alias.display().to_string()));
-                }
-            }
+        if resolved.canonicalize()? != db_path {
+            return Err(Error::DatabaseLocked);
         }
+        let open_log = |log: Option<FileStorage>, suffix: &str| -> Result<Arc<dyn Storage>> {
+            let path = sidecar_path(&db_path, suffix);
+            match log {
+                Some(log) if log.path() == path => Ok(Arc::new(log)),
+                Some(_) => Err(Error::DatabaseLocked),
+                None => Ok(Arc::new(FileStorage::open_sidecar(path)?)),
+            }
+        };
         let main_db: Arc<dyn Storage> = Arc::new(file);
-        let j_path = sidecar_path(&db_path, "-mini-journal");
-        let w_path = sidecar_path(&db_path, "-mini-wal");
-        let journal_storage: Arc<dyn Storage> = Arc::new(FileStorage::open_sidecar(&j_path)?);
-        let wal_storage: Arc<dyn Storage> = Arc::new(FileStorage::open_sidecar(&w_path)?);
+        let journal_storage = open_log(journal, "-mini-journal")?;
+        let wal_storage = open_log(wal, "-mini-wal")?;
 
         // Establish the directory entries for the main file and both private
         // logs before acknowledging any write to them.
@@ -203,6 +230,7 @@ impl Database {
         wal_storage: Arc<dyn Storage>,
         mode: JournalMode,
     ) -> Result<Self> {
+        let lease = StorageLease::acquire(&[&main_db, &journal_storage, &wal_storage])?;
         // 1. Recover any leftover Hot Rollback Journal BEFORE reading Page 1!
         // A legal mode transition clears and syncs the old log before the
         // new persistence protocol can write. Simultaneous nonempty logs
@@ -224,12 +252,13 @@ impl Database {
             .map_err(|_| Error::Corrupt("main page count exceeds u32".into()))?;
         let main_cache = Arc::new(MainDbCache::new(512));
         let wal_cache = Arc::new(WalFrameCache::new(512));
-        let wal = Arc::new(WalEngine::open(
+        let wal = Arc::new(WalEngine::open_leased(
             Arc::clone(&main_db),
             Arc::clone(&wal_storage),
             Arc::clone(&main_cache),
             Arc::clone(&wal_cache),
             physical_pages,
+            lease,
         )?);
 
         // 3. With a committed WAL, validate the merged view rather than the
@@ -807,9 +836,8 @@ fn exec_create_table(tx: &mut WriteTransaction, stmt: &CreateTableStmt) -> Resul
                 col.name
             )));
         }
-        let is_rowid_alias = col.primary_key
-            && pk_count == 1
-            && col.declared_type.trim().eq_ignore_ascii_case("INTEGER");
+        let is_rowid_alias =
+            col.primary_key && pk_count == 1 && col.declared_type.eq_ignore_ascii_case("INTEGER");
         if col.unique || (col.primary_key && !is_rowid_alias) {
             return Err(Error::UnsupportedFeature(format!(
                 "implicit autoindex for UNIQUE or non-rowid PRIMARY KEY on '{}.{}' is not supported (use INTEGER PRIMARY KEY or CREATE UNIQUE INDEX)",

@@ -140,35 +140,32 @@ impl Accumulator {
                 }
             }
             Self::Sum(state) | Self::Avg(state) => state.step(value),
-            Self::Min { current } => {
-                if value.is_null() {
-                    return;
-                }
-                match current {
-                    None => *current = Some(value.clone()),
-                    Some(cur) => {
-                        if compare_storage_values(value, cur, Collation::Binary) == Ordering::Less {
-                            *current = Some(value.clone());
-                        }
-                    }
-                }
-            }
-            Self::Max { current } => {
-                if value.is_null() {
-                    return;
-                }
-                match current {
-                    None => *current = Some(value.clone()),
-                    Some(cur) => {
-                        if compare_storage_values(value, cur, Collation::Binary)
-                            == Ordering::Greater
-                        {
-                            *current = Some(value.clone());
-                        }
-                    }
-                }
+            Self::Min { .. } | Self::Max { .. } => {
+                self.step_extremum(value);
             }
         }
+    }
+
+    /// Return whether this row supplies the bare columns. Equal non-NULL
+    /// values keep the first winner. Until any non-NULL value appears,
+    /// SQLite replaces the candidate on every row, including NULLs.
+    pub(crate) fn step_extremum(&mut self, value: &Value) -> bool {
+        let (current, better) = match self {
+            Self::Min { current } => (current, Ordering::Less),
+            Self::Max { current } => (current, Ordering::Greater),
+            _ => unreachable!("only MIN/MAX select a representative row"),
+        };
+        if value.is_null() {
+            return current.is_none();
+        }
+        if current
+            .as_ref()
+            .is_some_and(|cur| compare_storage_values(value, cur, Collation::Binary) != better)
+        {
+            return false;
+        }
+        *current = Some(value.clone());
+        true
     }
 
     pub fn finalize(&self) -> Result<Value> {

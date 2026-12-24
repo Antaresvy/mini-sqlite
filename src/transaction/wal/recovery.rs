@@ -12,6 +12,15 @@ use crate::types::PageId;
 /// *complete* frame (or full invalid header) is ambiguous: it may belong to a
 /// previously confirmed commit. Fail closed and preserve the original log.
 pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -> Result<()> {
+    // A failed read or barrier must leave the caller's index untouched so
+    // that retrying recovery cannot publish or duplicate unconfirmed frames.
+    let mut recovered = WalState::new(state.db_pages_at_commit);
+    scan_wal(wal_storage, &mut recovered)?;
+    *state = recovered;
+    Ok(())
+}
+
+fn scan_wal(wal_storage: &dyn Storage, state: &mut WalState) -> Result<()> {
     let wal_len = wal_storage.len()?;
     if wal_len == 0 {
         // A previous TRUNCATE may have succeeded only in the OS cache. Before
@@ -113,7 +122,9 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
     };
     if wal_len > valid_len {
         wal_storage.set_len(valid_len)?;
-        wal_storage.sync()?;
     }
-    Ok(())
+    // Even a complete, checksum-valid commit can exist only in the OS
+    // cache after a failed sync. Make the whole prefix durable before
+    // publishing it: a torn checkpoint must be recoverable from this WAL.
+    wal_storage.sync()
 }

@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use parking_lot::{Mutex, RwLock};
 
@@ -21,81 +22,139 @@ pub trait Storage: Send + Sync {
     fn len(&self) -> Result<u64>;
     fn set_len(&self, len: u64) -> Result<()>;
 
+    /// Identity of this backing store while held in an Arc. Wrappers sharing
+    /// a device must forward the underlying identity to exclude other owners.
+    fn storage_id(&self) -> usize {
+        std::ptr::from_ref(self).cast::<()>() as usize
+    }
+
+    /// Confirm that recovery and handoff still operate on the named device.
+    fn verify_identity(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
     }
 }
 
-/// Thread-safe `pread`/`pwrite` file storage with optional `flock` exclusive advisory lock.
+// flock excludes independent file opens. An Arc clone shares the same
+// descriptor, so also exclude reuse through open_with_storages.
+static ACTIVE_STORES: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
+
+pub(crate) struct StorageLease {
+    ids: Vec<usize>,
+    // Keep identities alive until the last snapshot releases its lease.
+    stores: Vec<Arc<dyn Storage>>,
+}
+
+impl StorageLease {
+    pub(crate) fn verify(&self) -> Result<()> {
+        self.stores
+            .iter()
+            .try_for_each(|store| store.verify_identity())
+    }
+
+    pub(crate) fn acquire(stores: &[&Arc<dyn Storage>]) -> Result<Arc<Self>> {
+        let mut ids = Vec::with_capacity(stores.len());
+        for store in stores {
+            store.verify_identity()?;
+            let id = store.storage_id();
+            if ids.contains(&id) {
+                return Err(Error::DatabaseLocked);
+            }
+            ids.push(id);
+        }
+        let mut active = ACTIVE_STORES.lock();
+        if ids.iter().any(|id| active.contains(id)) {
+            return Err(Error::DatabaseLocked);
+        }
+        active.extend(&ids);
+        Ok(Arc::new(Self {
+            ids,
+            stores: stores.iter().map(|s| Arc::clone(s)).collect(),
+        }))
+    }
+}
+
+impl Drop for StorageLease {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_STORES.lock();
+        for id in &self.ids {
+            active.remove(id);
+        }
+    }
+}
+
+/// Random-access storage with an exclusive nonblocking flock.
 pub struct FileStorage {
     file: File,
     path: PathBuf,
-    holds_flock: bool,
 }
 
 impl FileStorage {
-    /// Open or create a main SQLite `.db` file:
-    /// 1. Rejects opening if external official SQLite `-wal`, `-shm`, or `-journal` files exist.
-    /// 2. Acquires an OS-level non-blocking exclusive advisory lock (`flock`).
     pub fn open_main_db(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        Self::reject_external_sqlite_sidecars(&path)?;
-
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o644)
-            .open(&path)?;
-
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` is a valid open file descriptor owned by `file`.
-        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                return Err(Error::DatabaseLocked);
-            }
-            return Err(Error::Io(err));
-        }
-
-        // flock identifies the inode, while log names use paths. Resolve
-        // symlinks and verify that the name still refers to the locked file.
-        let path = path.canonicalize()?;
-        let locked = file.metadata()?;
-        let named = path.metadata()?;
-        if (locked.dev(), locked.ino()) != (named.dev(), named.ino()) {
+        let path = path.as_ref();
+        Self::reject_external_sqlite_sidecars(path)?;
+        // Resolve an existing main-file alias, but never create the target of
+        // a dangling link. Only the canonical name owns recovery logs.
+        let canonical = match path.symlink_metadata() {
+            Ok(_) => path.canonicalize()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
+            Err(e) => return Err(e.into()),
+        };
+        Self::reject_external_sqlite_sidecars(&canonical)?;
+        let storage = Self::open_locked(&canonical, true)?;
+        let requested = path.metadata()?;
+        let locked = storage.file.metadata()?;
+        if (requested.dev(), requested.ino()) != (locked.dev(), locked.ino()) {
             return Err(Error::DatabaseLocked);
         }
-        if locked.nlink() != 1 {
-            return Err(Error::UnsupportedFeature(
-                "multiple hard links would permit independent recovery logs".into(),
-            ));
-        }
-        Self::reject_external_sqlite_sidecars(&path)?;
-        Ok(Self {
-            file,
-            path,
-            holds_flock: true,
-        })
+        Ok(storage)
     }
 
-    /// Open or create a `mini-sqlite` internal sidecar file (`-mini-journal` or `-mini-wal`).
     pub fn open_sidecar(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_locked(path.as_ref(), true)
+    }
+
+    pub(crate) fn existing_sidecar(path: &Path) -> Result<Option<Self>> {
+        match Self::open_locked(path, false) {
+            Ok(storage) => Ok(Some(storage)),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn open_locked(path: &Path, create: bool) -> Result<Self> {
+        // Never follow a substituted final component. O_NONBLOCK prevents
+        // a special file from stalling open before we can inspect the fd.
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .mode(0o644)
-            .open(&path)?;
-        Ok(Self {
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::UnsupportedFeature(
+                "storage requires a regular file".into(),
+            ));
+        }
+        // SAFETY: file owns this descriptor throughout the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(Error::DatabaseLocked);
+            }
+            return Err(err.into());
+        }
+        let storage = Self {
             file,
-            path,
-            holds_flock: false,
-        })
+            path: path.canonicalize()?,
+        };
+        storage.verify_identity()?;
+        Ok(storage)
     }
 
     pub fn path(&self) -> &Path {
@@ -118,17 +177,28 @@ impl FileStorage {
 
 impl Drop for FileStorage {
     fn drop(&mut self) {
-        if self.holds_flock {
-            let fd = self.file.as_raw_fd();
-            // SAFETY: `fd` remains valid until `self.file` drops right after `Drop::drop`.
-            unsafe {
-                let _ = libc::flock(fd, libc::LOCK_UN);
-            }
-        }
+        // A concurrent fork may briefly keep this descriptor alive before
+        // exec. Explicit release allows immediate reopen after handoff.
+        // SAFETY: self.file still owns the locked descriptor.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
 impl Storage for FileStorage {
+    fn verify_identity(&self) -> Result<()> {
+        let locked = self.file.metadata()?;
+        let named = self.path.symlink_metadata()?;
+        if !named.is_file() || (locked.dev(), locked.ino()) != (named.dev(), named.ino()) {
+            return Err(Error::DatabaseLocked);
+        }
+        if locked.nlink() != 1 {
+            return Err(Error::UnsupportedFeature(
+                "multiple hard links would permit independent recovery logs".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         self.file.read_exact_at(buf, offset)?;
         Ok(())
@@ -351,6 +421,10 @@ impl FaultInjectionStorage {
 }
 
 impl Storage for FaultInjectionStorage {
+    fn storage_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         let mut g = self.inner.lock();
         g.read_count += 1;

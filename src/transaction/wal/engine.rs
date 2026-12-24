@@ -6,7 +6,7 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 use crate::error::{Error, Result};
 use crate::format::header::{DatabaseHeader, HEADER_SIZE};
 use crate::storage::cache::{MainDbCache, WalFrameCache};
-use crate::storage::io::{PAGE_SIZE, PageBuf, Storage};
+use crate::storage::io::{PAGE_SIZE, PageBuf, Storage, StorageLease};
 use crate::storage::pager::PageReader;
 use crate::transaction::wal::format::{
     WAL_FRAME_HEADER_SIZE, WAL_FRAME_SIZE, WAL_HEADER_SIZE, WalFrameHeader, WalHeader, frame_offset,
@@ -27,6 +27,7 @@ pub struct WalEngine {
     wal_cache: Arc<WalFrameCache>,
     state: Arc<RwLock<WalState>>,
     write_lock: Mutex<()>,
+    lease: Arc<StorageLease>,
 }
 
 impl WalEngine {
@@ -40,6 +41,25 @@ impl WalEngine {
         main_cache: Arc<MainDbCache>,
         wal_cache: Arc<WalFrameCache>,
         main_db_pages: u32,
+    ) -> Result<Self> {
+        let lease = StorageLease::acquire(&[&main_db, &wal_storage])?;
+        Self::open_leased(
+            main_db,
+            wal_storage,
+            main_cache,
+            wal_cache,
+            main_db_pages,
+            lease,
+        )
+    }
+
+    pub(crate) fn open_leased(
+        main_db: Arc<dyn Storage>,
+        wal_storage: Arc<dyn Storage>,
+        main_cache: Arc<MainDbCache>,
+        wal_cache: Arc<WalFrameCache>,
+        main_db_pages: u32,
+        lease: Arc<StorageLease>,
     ) -> Result<Self> {
         let mut state = WalState::new(main_db_pages);
         // Single source of truth for WAL crash recovery (`src/transaction/wal/recovery.rs`).
@@ -55,6 +75,7 @@ impl WalEngine {
             wal_cache,
             state: Arc::new(RwLock::new(state)),
             write_lock: Mutex::new(()),
+            lease,
         })
     }
 
@@ -112,6 +133,7 @@ impl WalEngine {
         };
         Ok(WalReadSnapshot {
             snapshot_id,
+            _lease: Arc::clone(&self.lease),
             read_mark,
             db_pages,
             header,
@@ -131,6 +153,7 @@ impl WalEngine {
     /// and cache are fully published (or recovery finishes).
     pub(crate) fn lock_main_db_for_commit(&self) -> Result<MutexGuard<'_, ()>> {
         let guard = self.write_lock.lock();
+        self.lease.verify()?;
         if self.state.read().readers.len() > 1 {
             return Err(Error::DatabaseLocked);
         }
@@ -156,6 +179,7 @@ impl WalEngine {
         new_db_pages: u32,
     ) -> Result<FrameNo> {
         let _wg = self.write_lock.lock();
+        self.lease.verify()?;
         if dirty_pages.is_empty() {
             return Ok(self.state.read().committed_frame);
         }
@@ -270,6 +294,7 @@ impl WalEngine {
     pub fn checkpoint(&self, mode: CheckpointMode) -> Result<CheckpointResult> {
         let _wg = self.write_lock.lock();
 
+        self.lease.verify()?;
         let (committed, already_cp, safe_limit, to_flush, no_readers, db_pages) = {
             let st = self.state.read();
             let safe_limit = st.checkpoint_safe_limit();
@@ -539,6 +564,7 @@ fn read_verified_cached_frame(
 
 /// RAII MVCC read snapshot that automatically unregisters from `WalState::readers` on `Drop`.
 pub struct WalReadSnapshot {
+    _lease: Arc<StorageLease>,
     snapshot_id: SnapshotId,
     pub read_mark: FrameNo,
     db_pages: u32,
