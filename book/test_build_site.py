@@ -53,6 +53,13 @@ class MdBookTests(unittest.TestCase):
         self.assertTrue(list(self.out.glob("book-*.js")))
         self.assertTrue(list(self.out.glob("searchindex-*.js")))
 
+    def test_home_page_has_no_nested_section(self):
+        home = self.pages["index.html"]
+        main = home.split("<main>", 1)[1].split("</main>", 1)[0]
+        self.assertNotRegex(main, r"<h[2-6]\b")
+        self.assertNotIn("如何阅读", main)
+        self.assertIn("从左侧目录按顺序进入各章", main)
+
     def test_all_chapters_and_pdf(self):
         names = {p.stem + ".html" for p in (ROOT / "book/chapters").glob("*.md")}
         self.assertEqual(len(names), 27)
