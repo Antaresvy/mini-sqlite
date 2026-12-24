@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | **主 `.db` 文件在 `COMMIT` 时** | 必须被原地随机覆写 | **纹丝不动！**（稍后由 Checkpoint 异步批量回写） |
 | **写日志的内容** | 写**修改前**的原始页（Undo Log） | 写**修改后**的新脏页（Redo Log） |
-| **写盘 I/O 模式** | 日志顺序写 + 主库大量**随机写** | **100% 顺序追加写（Append-Only）**到 `-mini-wal` 末尾 |
+| **写盘 I/O 模式** | 日志顺序写 + 主库大量**随机写** | **帧顺序追加写（Append-Only）**到 `-mini-wal` 末尾 |
 | **单次提交 `fsync` 次数** | 3 次（日志体、日志头、主库，清日志还需 1 次） | **仅 1 次 `wal.sync()`！** |
 | **并发读写模型** | 写主库时所有读事务必须阻塞 | **读不阻塞写、写不阻塞读**（为第 23 章 MVCC 奠基） |
 
@@ -177,6 +177,9 @@ pub fn commit_pages(
     if dirty_pages.is_empty() {
         return Ok(self.state.read().committed_frame);
     }
+    if new_db_pages == 0 || dirty_pages.keys().any(|pid| pid.get() > new_db_pages) {
+        return Err(Error::Corrupt("invalid WAL write set page count".into()));
+    }
 
     let (generation, salt1, salt2, mut prev_crc, mut next_fno) = {
         let st = self.state.read();
@@ -291,21 +294,24 @@ pub fn commit_pages(
 // src/transaction/wal/recovery.rs
 pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -> Result<()> {
     let wal_len = wal_storage.len()?;
-    if wal_len < WAL_HEADER_SIZE as u64 {
-        if wal_len > 0 {
-            wal_storage.set_len(0)?;
-            wal_storage.sync()?;
-        }
+    if wal_len == 0 {
         return Ok(());
+    }
+    if wal_len < WAL_HEADER_SIZE as u64 {
+        // A short header might be an interrupted first append, but it might
+        // equally be external truncation of previously committed history.
+        // The current format has no durable generation marker outside WAL
+        // to distinguish them, so preserve these ambiguous bytes.
+        return Err(Error::Corrupt(
+            "truncated nonempty WAL header; preserving log for diagnosis".into(),
+        ));
     }
 
     let mut hbuf = [0u8; WAL_HEADER_SIZE];
     wal_storage.read_at(0, &mut hbuf)?;
-    let Some(wh) = WalHeader::decode(&hbuf) else {
-        wal_storage.set_len(0)?;
-        wal_storage.sync()?;
-        return Ok(());
-    };
+    let wh = WalHeader::decode(&hbuf).ok_or_else(|| {
+        Error::Corrupt("invalid full WAL header; preserving log for diagnosis".into())
+    })?;
 
     state.generation = wh.generation;
     state.salt1 = wh.salt1;
@@ -323,11 +329,18 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
         wal_storage.read_at(off, &mut fbuf)?;
         let fhdr_arr: [u8; WAL_FRAME_HEADER_SIZE] =
             fbuf[..WAL_FRAME_HEADER_SIZE].try_into().unwrap();
-        let Ok(fhdr) = WalFrameHeader::decode(&fhdr_arr) else {
-            break;
+        let corrupt = |reason: &str| {
+            Error::Corrupt(format!(
+                "WAL frame {fno}: {reason}; preserving log for diagnosis"
+            ))
         };
+        let fhdr =
+            WalFrameHeader::decode(&fhdr_arr).map_err(|_| corrupt("invalid frame header"))?;
         if fhdr.salt1 != wh.salt1 || fhdr.salt2 != wh.salt2 {
-            break;
+            return Err(corrupt("generation salt mismatch"));
+        }
+        if fhdr_arr[20..24] != [0; 4] {
+            return Err(corrupt("nonzero reserved bytes"));
         }
         let page_slice = &fbuf[WAL_FRAME_HEADER_SIZE..];
         let expected_crc = WalFrameHeader::compute_cumulative_crc(
@@ -339,7 +352,7 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
             page_slice,
         );
         if fhdr.cumulative_crc != expected_crc {
-            break;
+            return Err(corrupt("cumulative CRC mismatch"));
         }
         prev_crc = expected_crc;
         pending.push((
@@ -353,6 +366,9 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
 
         if fhdr.db_pages_on_commit > 0 {
             let new_pages = fhdr.db_pages_on_commit;
+            if pending.iter().any(|(pid, _, _)| pid.get() > new_pages) {
+                return Err(corrupt("frame references page beyond commit page count"));
+            }
             for (pid, entry, _) in pending.drain(..) {
                 state.index.push(pid, entry);
             }
@@ -377,13 +393,15 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
 
 | 磁盘上的 WAL 尾部异常形态 | 扫描器判定逻辑 | 恢复后文件与索引结果 |
 | :--- | :--- | :--- |
-| 文件长度 `< 32B`（头撕裂） | `wal_len < WAL_HEADER_SIZE` | 清零截断为 `0B`，无 WAL 帧 |
-| 32B 文件头魔数或 CRC 损坏 | `WalHeader::decode(&hbuf) == None` | 清零截断为 `0B`，无 WAL 帧 |
-| 未提交尾帧（`db_pages_on_commit == 0`） | 留在 `pending` 中永不 `drain` | 截断回上一个提交边界 `valid_tail_frames` |
-| 半截撕裂尾帧（如 `+2060B`） | `max_frames` 整除自动跳过残骸 | `wal_len > valid_len` 将残骸一并截断 |
-| 前朝旧帧残骸（`salt` 不匹配） | `fhdr.salt1 != wh.salt1 \|\| fhdr.salt2 != wh.salt2` → `break` | 截断旧代残骸，只保留本代有效提交 |
-| 乱序/损坏帧（CRC 链断裂） | `fhdr.cumulative_crc != expected_crc` → `break` | 截断该帧及之后全部帧 |
-| **瞬时 `read_at` 报 `Error::Io`** | **`wal_storage.read_at(off, &mut fbuf)?;` 直接向上报错！** | **绝不截断！磁盘字节 100% 完好留待重试（P0-2）** |
+| 文件长度为 `0B` | 无日志 | 正常采用主库 |
+| 非空且不足 32B 的头 | 无法区分首次追加撕裂与历史日志被截短 | `Error::Corrupt`，保留原字节 |
+| 完整 32B 文件头魔数或 CRC 损坏 | `WalHeader::decode(&hbuf) == None` | `Error::Corrupt`，保留原字节 |
+| 链上合法未提交尾帧（`db_pages_on_commit == 0`） | 留在 `pending` 中，末尾没有后续有效提交边界 | 截断回上一个提交边界 |
+| 合法前缀之后不足一整帧的尾部（如 `+2060B`） | `max_frames` 整除，不可能组成完整提交帧 | 截断已确认不完整的尾部 |
+| 完整帧 header、salt 或保留字节异常 | 完整帧的语义校验失败 | **报错且保留日志**，不能证明它属于未提交尾部 |
+| 完整帧 CRC 链断裂（即使最后一帧） | `fhdr.cumulative_crc != expected_crc` | **报错且保留日志**；不可假设最后一帧一定是未提交的撕裂写 |
+| 瞬时 `read_at` / `len` 报 `Error::Io` | 传播原错误 | 保留全部字节，以便重试 |
+
 
 ---
 
@@ -432,7 +450,7 @@ fn reopened_wal_must_not_overwrite_next_commit() {
 
 ### 根治方案：打开时自动保留 WAL 模式
 
-让我们看看 `src/database.rs` 中完整的 5 步冷启动恢复序列（`init_with_storages`），感受 Rollback Journal 恢复、Pager 校验、WAL 恢复、Schema 校验与 P0-1 模式保持如何环环相扣：
+让我们看看 `src/database.rs` 中完整的 5 步冷启动恢复序列（`init_with_storages`），感受 Rollback Journal 恢复、先扫 WAL、按合并视图或独立 Pager 校验、Schema 校验与 P0-1 模式保持如何环环相扣：
 
 ```rust
 // src/database.rs
@@ -448,21 +466,31 @@ fn init_with_storages(
         let _ = recover_hot_journal(main_db.as_ref(), journal_storage.as_ref())?;
     }
 
-    // 2. Ensure Page 1 is initialized & validated via Pager.
-    let pager = Pager::open(Arc::clone(&main_db))?;
-    let main_db_pages = pager.page_count();
+    // 2. Recover WAL first, using only the count of complete main pages.
+    // The physical main file may contain Page 1 from a newer checkpoint
+    // without the file extension referenced by that header.
+    let physical_pages = u32::try_from(main_db.len()? / PAGE_SIZE as u64)
+        .map_err(|_| Error::Corrupt("main page count exceeds u32".into()))?;
     let main_cache = Arc::new(MainDbCache::new(512));
     let wal_cache = Arc::new(WalFrameCache::new(512));
-    main_cache.put_clean(PageId::ROOT, pager.read_page(PageId::ROOT)?);
-
-    // 3. Open/recover WAL engine (replays committed frames, truncates torn tail).
     let wal = Arc::new(WalEngine::open(
         Arc::clone(&main_db),
         Arc::clone(&wal_storage),
         Arc::clone(&main_cache),
         Arc::clone(&wal_cache),
-        main_db_pages,
+        physical_pages,
     )?);
+
+    // 3. With a committed WAL, validate the merged view rather than the
+    // (possibly torn/incomplete) standalone file. Otherwise retain the
+    // strict Pager path, including initialization of an empty database.
+    if wal.committed_frame() > 0 {
+        wal.validate_recovered_overlay()?;
+    } else {
+        let pager = Pager::open(Arc::clone(&main_db))?;
+        main_cache.put_clean(PageId::ROOT, pager.read_page(PageId::ROOT)?);
+        wal.sync_main_db_pages(pager.page_count());
+    }
 
     // 4. Fail-safe: validate sqlite_schema compatibility right on open.
     {
@@ -477,7 +505,23 @@ fn init_with_storages(
     } else {
         mode
     };
-    // ... 构造 DbInner 并返回 Database
+
+    Ok(Self {
+        inner: Arc::new(DbInner {
+            db_path,
+            main_db,
+            journal_storage,
+            wal_storage,
+            main_cache,
+            wal,
+            mode: Mutex::new(effective_mode),
+            db_state: Mutex::new(DatabaseState::Ready),
+            writer_busy: Arc::new(Mutex::new(false)),
+            committed_version: AtomicU64::new(0),
+            active_tx: Mutex::new(None),
+        }),
+    })
+}
 ```
 
 只要磁盘上的 `-mini-wal` 恢复出了任何已提交帧（`wal.committed_frame() > 0`），数据库打开后**必须自动保持在 `JournalMode::Wal`**，强制后续所有新提交继续顺序追加到 WAL 末尾（`v=2` 追加在 `v=1` 之后），绝不允许绕开 WAL 偷写主库！
@@ -542,7 +586,7 @@ if wal_storage.read_at(off, &mut fbuf).is_err() {
 }
 ```
 
-当磁盘或网络存储（NFS/EBS）发生一次**瞬时读错误**（`EIO`、`EINTR` 或短暂抖动，磁盘上的字节其实 100% 完好！）时：
+当磁盘或网络存储（NFS/EBS）发生一次**瞬时读错误**（`EIO`、`EINTR` 或短暂抖动，此时不能断言磁盘字节已损坏）时：
 1. 读取 Frame 1（偏移 `32`）返回 `Err(Error::Io)`；
 2. 旧代码执行 `break;`，此时 `valid_tail_frames == 0`；
 3. 跳出循环后紧接着执行：
@@ -555,7 +599,7 @@ if wal_storage.read_at(off, &mut fbuf).is_err() {
    ```
 4. 更可怕的是，`Database::open` 竟然还返回了 `Ok(db)`，悄悄把用户全部已提交数据清零了！
 
-### 根治方案：严格区分“数据格式尾（CRC/Salt 不匹配）”与“I/O 读取错误”
+### 根治方案：区分已证实的未提交尾部、日志损坏与 I/O 失败
 
 在 `src/transaction/wal/engine.rs` 和 `src/transaction/wal/recovery.rs` 中，我们把那一行改成了最纯粹、最诚实的 Rust 错误传播：
 
@@ -566,10 +610,25 @@ wal_storage.read_at(off, &mut fbuf)?;
 ```
 
 - **I/O 读错误（`read_at` 返回 `Err`）**：说明我们**根本没读到磁盘上的字节**，无权对日志有效性做任何判决！必须立即用 `?` 向上传播错误、中止 `open()`，**绝对不调用 `set_len`**，完好保留磁盘上的全部 16512 字节，把重试恢复的机会留给下一次打开！
-- **数据层不匹配（`decode` 失败、`salt` 不匹配、`cumulative_crc` 校验失败）**：说明我们确实完整读出了字节，确认从该帧起属于上一代残骸或崩溃撕裂尾，此时才安全地 `break` 并截断至最后一个已提交边界！
+- **数据层完整帧不匹配**（`decode` 失败、salt 不匹配、CRC 链断裂或保留字节不为零）：不能区分一笔未提交的完整长度撕裂写与一笔已经确认提交、后来介质损坏的日志。即使是最后一帧也不能简单删除。因此 `recover_wal_into_state` 返回 `Error::Corrupt` 并保持 WAL 的全部字节不变。
+- **已证实的尾部未提交**：所有完整帧逐个通过验证，最后的 `pending` 没有提交标记，或合法前缀之后还剩不足一整帧的字节。此时仅保留最后完整有效的提交前缀。因本格式没有 WAL 文件外的持久化水位，无法检测恰好截断到有效旧提交边界的外部破坏；不声称可自动修复任何介质损坏。
 
 > **🦀 Rust 惯用法与避坑：绝不要在存储恢复路径里滥用 `.ok()` 或 `if let Err(_) { break; }`**
-> 吞掉 `Result` 的具体错误类型是系统编程的大忌。只有**校验和/魔数/格式判定**（数据域）才能触发“视为日志结尾并截断”；任何来自操作系统的 `Error::Io`（介质域）都必须立刻中断并上报，绝不能转化为破坏性写操作（`set_len`）！
+> 吞掉 `Result` 的具体错误类型是系统编程的大忌。只有能够证明属于未提交、不完整尾部的字节才能被截断；完整帧格式错误、校验和错误或操作系统 I/O 错误必须停止恢复，保留原始字节以供诊断。
+
+### 第四轮审核：一帧错误为什么会吞掉两个已确认事务？
+
+审查基线版本在 WAL 里有两笔顺序提交。第 1 帧内容的单个比特被反转后，旧恢复器遇到 CRC 不匹配就执行 `break`。由于尚未扫描到任何提交帧，它把整个文件从 16512 字节截断为 32 字节，随后打开主库只读到了旧值 0，而不是先前确认提交的 2。这是确定的数据丢失，不只是 checksum 错误提示不够友好。
+
+本轮修复选择 fail-closed：对于非空短 WAL 头、完整异常 WAL 头、任意完整坏帧，不论位于中间还是末尾，均报损坏并保留原文件。不能确认的历史禁止自动修剪。第一次写入 WAL 时若只落盘短头，也会报错而不是猜测并丢弃；这是为了安全而有意接受的可用性取舍。
+
+```bash
+cargo test --offline --locked --test v3_review wal_interior_damage_must_not_silently_discard_commits
+cargo test --offline --locked --test wal_recovery_extended damaged_complete_wal_header_or_any_frame_is_never_discarded
+cargo test --offline --locked --test wal_recovery_extended confirmed_uncommitted_append_prefixes_are_discarded_only_at_commit_boundary
+```
+
+扩展测试不止改变一处 CRC，而是逐帧改变页号、提交标记、盐、CRC、保留字节和页面内容，断言返回 `Error::Corrupt`，并逐字节比较恢复前后主库及 WAL；另外构造已经写出但 sync 失败的三页追加事务，将它的可见字节按帧边界和边界前后各 1 字节落盘，验证只有完整有效提交（即使先前未获成功确认）可在重启时被接受。
 
 ---
 
@@ -631,6 +690,7 @@ fn wal_recovery_truncates_uncommitted_and_torn_trailing_frames() {
 > cargo test --offline --locked --test acceptance_review wal_read_error_must_not_truncate_committed_frames
 > cargo test --offline --locked --test durability_matrix wal_failed_append_then_smaller_successful_append_discards_old_tail
 > cargo test --offline --locked --test durability_matrix wal_every_write_and_sync_boundary_is_atomic_and_allows_retry
+> cargo test --offline --locked --test wal_recovery_extended
 > ```
 > 注意 `reopened_wal_must_not_overwrite_next_commit` 最后会调用真实的官方 `sqlite3` 读取经 `prepare_for_sqlite3()` 交接后的 `.db` 文件，确保最终结果为 `2`！
 
@@ -641,10 +701,11 @@ fn wal_recovery_truncates_uncommitted_and_torn_trailing_frames() {
 | 不变量编号 | 核心不变量 | 所在文件 |
 | :---: | :--- | :--- |
 | **I-22.1** | 事务中间帧 `db_pages_on_commit == 0`，仅最后一帧填新总页数（`> 0`）作为原子提交边界 | `src/transaction/wal/format.rs`, `engine.rs` |
-| **I-22.2** | `cumulative_crc` 必须链式纳入 `prev_crc`，彻底防乱序落盘与中间帧撕裂 | `src/transaction/wal/format.rs` |
+| **I-22.2** | `cumulative_crc` 必须链式纳入 `prev_crc`，检测乱序或中间帧撕裂；完整性校验不是纠错码 | `src/transaction/wal/format.rs` |
 | **I-22.3** | `commit_pages` 必须在 `wal_storage.sync()?` 成功后才能更新内存 `WalState::index` | `src/transaction/wal/engine.rs` |
 | **I-22.4** | 打开数据库若 WAL 恢复出 `committed_frame > 0`，必须自动保持 `JournalMode::Wal`（P0-1） | `src/database.rs` |
-| **I-22.5** | WAL 恢复遇到 `read_at` 返回 `Err(Error::Io)` 必须直接传播，绝不截断日志文件（P0-2） | `src/transaction/wal/engine.rs`, `recovery.rs` |
+| **I-22.5** | WAL 恢复遇到 I/O 错误、非空短头、完整坏头或坏帧，直接报错并保留日志；只截断已确认未提交/不完整的末尾 | `src/transaction/wal/recovery.rs` |
+| **I-22.6** | 先恢复 WAL 再验证合并视图；缺失或不完整的主库页必须全部由已提交帧覆盖 | `src/database.rs`、`src/transaction/wal/engine.rs` |
 
 本章对应初版历史 Git Tag：`ch22-wal-format`。现在我们的 WAL 已经能高速顺序写入并防断电崩溃了，但还有一个终极挑战在等着我们：**当多个读线程、一个写线程、以及后台 Checkpoint 同时运转时，如何保证旧读者永远不会被 Checkpoint 踩踏？** 这正是第 23 章的重头戏！
 
@@ -661,12 +722,12 @@ fn wal_recovery_truncates_uncommitted_and_torn_trailing_frames() {
 4. **Group Commit（组提交）构想**：
    目前 `WalEngine::commit_pages` 每次提交调一次 `wal_storage.sync()`。在高并发多线程写入场景下，如果在 `write_lock` 排队等待的 5 个写事务把各自的帧连续写入 `-mini-wal` 后，合并成**一次** `wal_storage.sync()` 再一起返回成功，写吞吐量（TPS）能提升多少？实现 Group Commit 时，`db_pages_on_commit` 应该打在哪些帧上？
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch22-wal-format`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch22-wal-format`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch22-wal-format
+git switch --detach v3-ch22-wal-format
 cargo test --offline --locked --test chapter_22
 ```
 
@@ -689,4 +750,4 @@ fn decode_checksummed_header() {
 }
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

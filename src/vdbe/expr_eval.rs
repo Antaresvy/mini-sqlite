@@ -1,6 +1,6 @@
 use crate::catalog::TypeAffinity;
 use crate::error::{Error, Result};
-use crate::sql::affinity::coerce_for_arithmetic;
+use crate::sql::affinity::{coerce_for_arithmetic, integer_for_remainder};
 use crate::sql::ast::{BinaryOp, UnaryOp};
 use crate::sql::binder::BoundExpr;
 use crate::sql::collation::Collation;
@@ -26,6 +26,7 @@ pub fn eval_expr(expr: &BoundExpr, scopes: &ScopeRows) -> Result<Value> {
         BoundExpr::Unary { op, expr } => {
             let v = eval_expr(expr, scopes)?;
             match op {
+                UnaryOp::Plus => Ok(v),
                 UnaryOp::Neg => match v {
                     Value::Null => Ok(Value::Null),
                     Value::Integer(i) => Ok(i
@@ -33,7 +34,9 @@ pub fn eval_expr(expr: &BoundExpr, scopes: &ScopeRows) -> Result<Value> {
                         .map_or_else(|| Value::from_f64(-(i as f64)), Value::Integer)),
                     Value::Real(f) => Ok(Value::from_f64(-f)),
                     other => match coerce_for_arithmetic(&other) {
-                        Value::Integer(i) => Ok(Value::Integer(-i)),
+                        Value::Integer(i) => Ok(i
+                            .checked_neg()
+                            .map_or_else(|| Value::from_f64(-(i as f64)), Value::Integer)),
                         Value::Real(f) => Ok(Value::from_f64(-f)),
                         _ => Ok(Value::Integer(0)),
                     },
@@ -52,73 +55,85 @@ pub fn eval_expr(expr: &BoundExpr, scopes: &ScopeRows) -> Result<Value> {
             let lv = eval_expr(left, scopes)?;
             let rv = eval_expr(right, scopes)?;
 
-            match op {
-                BinaryOp::And => Ok(to_truth(&lv).and(to_truth(&rv)).to_value()),
-                BinaryOp::Or => Ok(to_truth(&lv).or(to_truth(&rv)).to_value()),
-                BinaryOp::Eq => {
-                    Ok(
-                        eval_sql_comparison(CmpOp::Eq, &lv, l_aff, &rv, r_aff, Collation::Binary)
-                            .to_value(),
-                    )
-                }
-                BinaryOp::Ne => {
-                    Ok(
-                        eval_sql_comparison(CmpOp::Ne, &lv, l_aff, &rv, r_aff, Collation::Binary)
-                            .to_value(),
-                    )
-                }
-                BinaryOp::Lt => {
-                    Ok(
-                        eval_sql_comparison(CmpOp::Lt, &lv, l_aff, &rv, r_aff, Collation::Binary)
-                            .to_value(),
-                    )
-                }
-                BinaryOp::Le => {
-                    Ok(
-                        eval_sql_comparison(CmpOp::Le, &lv, l_aff, &rv, r_aff, Collation::Binary)
-                            .to_value(),
-                    )
-                }
-                BinaryOp::Gt => {
-                    Ok(
-                        eval_sql_comparison(CmpOp::Gt, &lv, l_aff, &rv, r_aff, Collation::Binary)
-                            .to_value(),
-                    )
-                }
-                BinaryOp::Ge => {
-                    Ok(
-                        eval_sql_comparison(CmpOp::Ge, &lv, l_aff, &rv, r_aff, Collation::Binary)
-                            .to_value(),
-                    )
-                }
-                BinaryOp::Like => {
-                    if lv.is_null() || rv.is_null() {
-                        Ok(Value::Null)
-                    } else {
-                        let s = lv.format_sqlite_text();
-                        let p = rv.format_sqlite_text();
-                        Ok(Value::Integer(if sql_like_match(&s, &p) { 1 } else { 0 }))
-                    }
-                }
-                BinaryOp::Concat => {
-                    if lv.is_null() || rv.is_null() {
-                        Ok(Value::Null)
-                    } else {
-                        Ok(Value::Text(format!(
-                            "{}{}",
-                            lv.format_sqlite_text(),
-                            rv.format_sqlite_text()
-                        )))
-                    }
-                }
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                    eval_arithmetic(*op, &lv, &rv)
-                }
-            }
+            eval_binary_values(*op, lv, l_aff, rv, r_aff)
         }
         BoundExpr::AggCall { .. } => Err(Error::Execution(
             "aggregate call evaluated outside aggregate operator".into(),
         )),
+    }
+}
+
+/// Shared by ordinary and grouped expressions so comparisons retain the
+/// original bound operand affinities instead of treating them as literals.
+pub(crate) fn eval_binary_values(
+    op: BinaryOp,
+    lv: Value,
+    l_aff: Option<TypeAffinity>,
+    rv: Value,
+    r_aff: Option<TypeAffinity>,
+) -> Result<Value> {
+    match op {
+        BinaryOp::And => Ok(to_truth(&lv).and(to_truth(&rv)).to_value()),
+        BinaryOp::Or => Ok(to_truth(&lv).or(to_truth(&rv)).to_value()),
+        BinaryOp::Eq => {
+            Ok(
+                eval_sql_comparison(CmpOp::Eq, &lv, l_aff, &rv, r_aff, Collation::Binary)
+                    .to_value(),
+            )
+        }
+        BinaryOp::Ne => {
+            Ok(
+                eval_sql_comparison(CmpOp::Ne, &lv, l_aff, &rv, r_aff, Collation::Binary)
+                    .to_value(),
+            )
+        }
+        BinaryOp::Lt => {
+            Ok(
+                eval_sql_comparison(CmpOp::Lt, &lv, l_aff, &rv, r_aff, Collation::Binary)
+                    .to_value(),
+            )
+        }
+        BinaryOp::Le => {
+            Ok(
+                eval_sql_comparison(CmpOp::Le, &lv, l_aff, &rv, r_aff, Collation::Binary)
+                    .to_value(),
+            )
+        }
+        BinaryOp::Gt => {
+            Ok(
+                eval_sql_comparison(CmpOp::Gt, &lv, l_aff, &rv, r_aff, Collation::Binary)
+                    .to_value(),
+            )
+        }
+        BinaryOp::Ge => {
+            Ok(
+                eval_sql_comparison(CmpOp::Ge, &lv, l_aff, &rv, r_aff, Collation::Binary)
+                    .to_value(),
+            )
+        }
+        BinaryOp::Like => {
+            if lv.is_null() || rv.is_null() {
+                Ok(Value::Null)
+            } else {
+                let s = lv.format_sqlite_text();
+                let p = rv.format_sqlite_text();
+                Ok(Value::Integer(if sql_like_match(&s, &p) { 1 } else { 0 }))
+            }
+        }
+        BinaryOp::Concat => {
+            if lv.is_null() || rv.is_null() {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Text(format!(
+                    "{}{}",
+                    lv.format_sqlite_text(),
+                    rv.format_sqlite_text()
+                )))
+            }
+        }
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            eval_arithmetic(op, &lv, &rv)
+        }
     }
 }
 
@@ -137,7 +152,11 @@ pub fn to_truth(v: &Value) -> TruthValue {
             Value::Real(f) => TruthValue::from_bool(f != 0.0),
             _ => TruthValue::False,
         },
-        Value::Blob(_) => TruthValue::False,
+        Value::Blob(_) => match coerce_for_arithmetic(v) {
+            Value::Integer(i) => TruthValue::from_bool(i != 0),
+            Value::Real(f) => TruthValue::from_bool(f != 0.0),
+            _ => TruthValue::False,
+        },
     }
 }
 
@@ -146,6 +165,21 @@ fn eval_arithmetic(op: BinaryOp, lhs: &Value, rhs: &Value) -> Result<Value> {
     let rv = coerce_for_arithmetic(rhs);
     if lv.is_null() || rv.is_null() {
         return Ok(Value::Null);
+    }
+    if op == BinaryOp::Mod {
+        let a = integer_for_remainder(lhs);
+        let b = integer_for_remainder(rhs);
+        if b == 0 {
+            return Ok(Value::Null);
+        }
+        // i64::MIN % -1 is mathematically zero; Rust checked_rem returns
+        // None for this one overflowing quotient. Do not panic.
+        let rem = a.checked_rem(b).unwrap_or(0);
+        return if matches!((&lv, &rv), (Value::Integer(_), Value::Integer(_))) {
+            Ok(Value::Integer(rem))
+        } else {
+            Ok(Value::from_f64(rem as f64))
+        };
     }
     match (lv, rv) {
         (Value::Integer(a), Value::Integer(b)) => match op {
@@ -162,14 +196,8 @@ fn eval_arithmetic(op: BinaryOp, lhs: &Value, rhs: &Value) -> Result<Value> {
                 if b == 0 {
                     Ok(Value::Null)
                 } else {
-                    Ok(Value::Integer(a / b))
-                }
-            }
-            BinaryOp::Mod => {
-                if b == 0 {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::Integer(a % b))
+                    Ok(a.checked_div(b)
+                        .map_or_else(|| Value::from_f64((a as f64) / (b as f64)), Value::Integer))
                 }
             }
             _ => unreachable!(),
@@ -194,13 +222,6 @@ fn eval_arithmetic(op: BinaryOp, lhs: &Value, rhs: &Value) -> Result<Value> {
                         Ok(Value::Null)
                     } else {
                         Ok(Value::from_f64(fa / fb))
-                    }
-                }
-                BinaryOp::Mod => {
-                    if fb == 0.0 {
-                        Ok(Value::Null)
-                    } else {
-                        Ok(Value::from_f64(fa % fb))
                     }
                 }
                 _ => unreachable!(),

@@ -2,11 +2,13 @@
 
 `mini-sqlite` 是《用 Rust 实现 SQLite：从字节到并发事务》配套的教学型关系数据库内核实现，行文与工程组织致敬 Tokio 官方教程 `mini-redis`。
 
+> **审核状态：v3 整改候选稿，待独立复审。** 教学工程，不能将测试通过等同于正式发布或生产安全保证。
+
 ## 核心特性
 
 1. **真实 SQLite 3 文件格式离线双向互操作（Level 2）**
    - 兼容 100 字节文件头、4096 字节 Slotted Page、SQLite 1–9 字节大端 Varint、完整 Serial Type Record（含 24/48-bit 整数与常量 0/1）、Payload Overflow Page 溢出页链表与 Freelist 空闲页链表。
-   - 严格区分 **Table B+Tree（`0x0D`/`0x05`）** 与 **Index B-Tree（`0x0A`/`0x02` 中序遍历与内部键存储）**，并支持 N-Way 字节感知变长记录分裂。
+   - 严格区分 **Table B+Tree（`0x0D`/`0x05`）** 与 **Index B-Tree（`0x0A`/`0x02` 中序遍历与内部键存储）**，Table 树支持 N-Way 字节感知变长记录分裂；Index 树采用字节容量验证的提升分裂。
    - 关闭连接（完成 Checkpoint 与同步）后生成的 `.db` 文件可直接用系统官方 `sqlite3` 打开并执行 `PRAGMA integrity_check;` 及双向 CRUD。
 2. **SQL 子集编译与 VDBE 虚拟机**
    - `SELECT`: `Lexer → Pratt/递归下降 Parser → Binder → LogicalPlan → PhysicalPlan → BytecodeCompiler → VDBE`。
@@ -35,16 +37,16 @@ python3 book/build_pdf.py
 
 ## 逐章代码版本导航
 
-本仓库保留 v1 历史，并在独立 `v2-chapters` 分支重建第 1–24 章不同的可编译代码增量，每个阶段含真实实验。
+本仓库保留 v1、v2 历史，并在独立 `v3-chapters` 分支重建第 1–24 章不同的可编译代码增量，每个阶段含真实实验。
 
 ```bash
-git tag -l "v2-ch*"
-git diff v2-ch08-sqlite-schema..v2-ch09-btree-insert
-git show v2-ch09-btree-insert:tests/chapter_09.rs
-python3 book/verify_chapter_versions.py
+git tag -l "v3-ch*"
+git diff v3-ch08-sqlite-schema..v3-ch09-btree-insert
+git show v3-ch09-btree-insert:tests/chapter_09.rs
+python3 book/verify_chapter_versions.py --edition v3
 ```
 
-详细架构与兼容性边界请参阅 [`docs/`](./docs/)；逐章提交和真实测试统计见 [章节验收清单](docs/chapter-versions.md)。
+详细架构与兼容性边界请参阅 [`docs/`](./docs/)；逐章提交和真实测试统计见 [v3 章节验收清单](docs/chapter-versions-v3.md)；[v2 记录](docs/chapter-versions.md)保留供历史对照。
 
 ## 阅读与验证边界
 
@@ -53,4 +55,4 @@ python3 book/verify_chapter_versions.py
 - PDF 使用 Chrome 生成，目录页码读取 PDF 的实际命名跳转目标；`python3 book/verify_book.py --run` 会验证 PDF 页数和目录目标，并检查书中的 Cargo 测试命令确实命中测试。
 - 生成 PDF 依赖 Python Markdown、Chrome/Chromium（可通过 `CHROME_BIN` 指定）、Poppler 的 `pdfinfo` 与中文字体。完整实现不依赖 Python 或 Chrome。
 
-本次整改记录与交付验收见 [验收报告](docs/takeover-verification.md)。
+本次整改记录与交付验收见 [v3 审核整改记录](docs/v3-review-remediation.md)。上一轮记录 [v2 验收报告](docs/takeover-verification.md) 仅用于历史对比。

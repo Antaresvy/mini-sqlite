@@ -95,6 +95,7 @@ pub struct ColumnDef {
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
+    Plus,
     Neg,
     Not,
 }
@@ -121,6 +122,7 @@ pub enum BinaryOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Literal(Value),
+    Boolean(bool),
     Column {
         table: Option<String>,
         name: String,
@@ -187,6 +189,9 @@ pub fn parse_statements(input: &str) -> Result<Vec<Statement>> {
             break;
         }
         stmts.push(parser.parse_stmt()?);
+        if !parser.at_eof() && !parser.eat(&Token::Semicolon) {
+            return Err(parser.syntax_err("expected ';' between statements"));
+        }
         while parser.eat(&Token::Semicolon) {}
     }
     Ok(stmts)
@@ -266,6 +271,8 @@ impl<'a> Parser<'a> {
 }
 ```
 
+在 v3 中，多语句切分还必须验证真正存在分号边界（除非已到 EOF）。否则像 `CREATE TABLE t(a) CREATE INDEX ix ON t(a)` 这种缺少分隔符的输入可能被误接受为两个 SQL；存储层的 DDL 重解析也就失去了严格消费输入的防线。
+
 注意 `eat` 与 `expect` 的分工：
 - `eat(&Token::Distinct)` 用于**可选子句**（有就吃掉并返回 `true`，没有就不动游标返回 `false`）；
 - `expect(&Token::RParen, "')'")?` 用于**必选语法锚点**（不匹配时立刻借助 `self.peek().span` 抛出精确的行列语法错误）。
@@ -326,66 +333,10 @@ impl<'a> Parser<'a> {
                     return Err(self.syntax_err("UNIQUE cannot precede TABLE"));
                 }
                 self.bump();
-                let if_not_exists = if self.eat(&Token::If) {
-                    self.expect(&Token::Not, "NOT")?;
-                    self.expect(&Token::Exists, "EXISTS")?;
-                    true
-                } else {
-                    false
-                };
+                let if_not_exists = self.optional_if_not_exists()?;
                 let name = self.expect_ident()?;
                 self.expect(&Token::LParen, "'('")?;
-                let mut columns = Vec::new();
-                while !matches!(self.peek_tok(), Token::RParen | Token::Eof) {
-                    let col_name = self.expect_ident()?;
-                    let mut type_parts = Vec::new();
-                    let mut not_null = false;
-                    let mut primary_key = false;
-                    let mut col_unique = false;
-
-                    while !matches!(self.peek_tok(), Token::Comma | Token::RParen | Token::Eof) {
-                        match self.peek_tok() {
-                            Token::Primary => {
-                                self.bump();
-                                self.expect(&Token::Key, "KEY")?;
-                                primary_key = true;
-                                col_unique = true;
-                            }
-                            Token::Not => {
-                                self.bump();
-                                self.expect(&Token::Null, "NULL")?;
-                                not_null = true;
-                            }
-                            Token::Unique => {
-                                self.bump();
-                                col_unique = true;
-                            }
-                            Token::Null => {
-                                self.bump();
-                            }
-                            Token::Ident(_) => {
-                                if let Token::Ident(t) = self.bump().token {
-                                    type_parts.push(t);
-                                }
-                            }
-                            other => {
-                                return Err(self.syntax_err(format!(
-                                    "unsupported column definition token: {other:?}"
-                                )));
-                            }
-                        }
-                    }
-                    columns.push(ColumnDef {
-                        name: col_name,
-                        declared_type: type_parts.join(" "),
-                        not_null,
-                        primary_key,
-                        unique: col_unique,
-                    });
-                    if !self.eat(&Token::Comma) {
-                        break;
-                    }
-                }
+                let columns = self.parse_table_columns()?;
                 let end_tok = self.expect(&Token::RParen, "')'")?;
                 let raw_sql = self.src[start_byte..end_tok.span.end].to_string();
                 Ok(Statement::CreateTable(CreateTableStmt {
@@ -395,10 +346,224 @@ impl<'a> Parser<'a> {
                     raw_sql,
                 }))
             }
-            // Token::Index 分支同理，以 `self.src[start_byte..end_tok.span.end]` 提取 raw_sql
+            Token::Index => {
+                self.bump();
+                let if_not_exists = self.optional_if_not_exists()?;
+                let name = self.expect_ident()?;
+                self.expect(&Token::On, "ON")?;
+                let table_name = self.expect_ident()?;
+                self.expect(&Token::LParen, "'('")?;
+                let mut columns = Vec::new();
+                loop {
+                    let col = self.expect_ident()?;
+                    if self.eat_ddl_word("COLLATE") {
+                        self.parse_binary_collation()?;
+                    }
+                    let order = if self.eat(&Token::Desc) {
+                        SortOrder::Desc
+                    } else {
+                        self.eat(&Token::Asc);
+                        SortOrder::Asc
+                    };
+                    columns.push((col, order));
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                let end_tok = self.expect(&Token::RParen, "')'")?;
+                let raw_sql = self.src[start_byte..end_tok.span.end].to_string();
+                Ok(Statement::CreateIndex(CreateIndexStmt {
+                    name,
+                    table_name,
+                    unique,
+                    if_not_exists,
+                    columns,
+                    raw_sql,
+                }))
+            }
+            other => Err(self.syntax_err(format!("expected TABLE or INDEX, found {other:?}"))),
+        }
+    }
 ```
 
-这样做有一个巨大的额外好处：如果用户的建表语句是多词类型（如 `DOUBLE PRECISION` 或 `UNSIGNED BIG INT`），`type_parts.join(" ")` 与 `raw_sql` 都会原汁原味保留下来，官方 `sqlite3` 重开库时能 100% 识别出完全相同的 Schema！
+这样做的额外好处是多词类型（如 `DOUBLE PRECISION` 或 `UNSIGNED BIG INT`）在 ColumnDef 中保留类型名，Schema 中则保留原始 raw_sql。我们还必须完整验证类型定义和 DDL 语句尾部，不能认为保留字符串就等于理解了所有 SQLite 语法。
+
+### 语法状态不可在 AST 布尔槽位中丢失
+
+上一节的解析规则看起来只需把 PRIMARY KEY 映射成 ColumnDef.primary_key=true。但第三轮实际回归中的错误正来自这里：
+
+```sql
+CREATE TABLE t(a INTEGER PRIMARY KEY PRIMARY KEY);
+```
+
+如果 parser 每吃一次 PRIMARY KEY 都执行 `primary_key = true`，两次声明与一次声明将产生完全相同的 AST。等到执行器计算「有多少个 column.primary_key=true」时，它会看见 1 而不是 2，重复约束已从 AST 中消失。SQLite 对这条语句返回「table has more than one primary key」。我们必须在还持有完整 token 流时判定。
+
+更一般地，表级和列级 PRIMARY KEY 要共用一个状态变量。下面这些定义都是重复主键，而不允许因两个约束引用同一列就默默合并：
+
+```sql
+CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER PRIMARY KEY);
+CREATE TABLE t(a INTEGER PRIMARY KEY, PRIMARY KEY(a));
+CREATE TABLE t(a INTEGER, PRIMARY KEY(a), PRIMARY KEY(a));
+```
+
+`primary_declared` 属于一张表的解析上下文，而不是某个列。解析器每遇到一个合法的 PRIMARY KEY，就检查此前是否已经解析过一个主键声明。表级单列主键还必须在读完定义列表后绑定到真实存在的列；对复合主键需要额外的隐式索引，我们在该语法位置拒绝。这个边界比最终数 bool 更强。
+
+```rust
+    fn parse_table_columns(&mut self) -> Result<Vec<ColumnDef>> {
+        let mut columns: Vec<ColumnDef> = Vec::new();
+        let mut primary_declared = false;
+        let mut table_primary: Option<String> = None;
+        loop {
+            let named_table_constraint = self.eat_ddl_word("CONSTRAINT");
+            if named_table_constraint {
+                self.expect_ident()?;
+            }
+            if self.eat(&Token::Primary) {
+                self.expect(&Token::Key, "KEY")?;
+                if primary_declared {
+                    return Err(self.syntax_err("table has more than one PRIMARY KEY"));
+                }
+                primary_declared = true;
+                self.expect(&Token::LParen, "'(' after table PRIMARY KEY")?;
+                let name = self.expect_ident()?;
+                // Unlike the column-level PRIMARY KEY DESC exception, a
+                // single-column table PRIMARY KEY(id DESC) can alias rowid.
+                if !self.eat(&Token::Desc) {
+                    self.eat(&Token::Asc);
+                }
+                if self.eat(&Token::Comma) {
+                    return Err(Error::UnsupportedFeature("composite PRIMARY KEY".into()));
+                }
+                self.expect(&Token::RParen, "')' after table PRIMARY KEY")?;
+                table_primary = Some(name);
+            } else {
+                if named_table_constraint
+                    || matches!(self.peek_tok(), Token::Unique)
+                    || self.at_ddl_word("CHECK")
+                    || self.at_ddl_word("FOREIGN")
+                {
+                    return Err(Error::UnsupportedFeature(
+                        "unsupported table constraint".into(),
+                    ));
+                }
+                if table_primary.is_some() {
+                    return Err(self.syntax_err("column definition after table constraint"));
+                }
+                let name = self.expect_ident()?;
+                if columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+                    return Err(Error::Schema(format!("duplicate column name: {name}")));
+                }
+                let declared_type = self.parse_declared_type()?;
+                let mut not_null = false;
+                let mut primary_key = false;
+                let mut unique = false;
+                while !matches!(self.peek_tok(), Token::Comma | Token::RParen | Token::Eof) {
+                    if self.eat_ddl_word("CONSTRAINT") {
+                        self.expect_ident()?;
+                    }
+                    if self.eat_ddl_word("COLLATE") {
+                        self.parse_binary_collation()?;
+                        continue;
+                    }
+                    match self.peek_tok() {
+                        Token::Primary => {
+                            self.bump();
+                            self.expect(&Token::Key, "KEY")?;
+                            if primary_declared {
+                                return Err(self.syntax_err("table has more than one PRIMARY KEY"));
+                            }
+                            if self.eat(&Token::Desc) {
+                                // SQLite's column-level INTEGER PRIMARY KEY DESC
+                                // needs an implicit index: do not misidentify it as a rowid alias.
+                                return Err(Error::UnsupportedFeature(
+                                    "column PRIMARY KEY DESC".into(),
+                                ));
+                            }
+                            self.eat(&Token::Asc);
+                            primary_declared = true;
+                            primary_key = true;
+                        }
+                        Token::Not => {
+                            self.bump();
+                            self.expect(&Token::Null, "NULL")?;
+                            not_null = true;
+                        }
+                        Token::Unique => {
+                            self.bump();
+                            unique = true;
+                        }
+                        Token::Null => {
+                            self.bump();
+                        }
+                        _ => {
+                            return Err(Error::UnsupportedFeature(format!(
+                                "unsupported column clause: {:?}",
+                                self.peek_tok()
+                            )));
+                        }
+                    }
+                }
+                columns.push(ColumnDef {
+                    name,
+                    declared_type,
+                    not_null,
+                    primary_key,
+                    unique,
+                });
+            }
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        if columns.is_empty() {
+            return Err(self.syntax_err("CREATE TABLE requires at least one column"));
+        }
+        if let Some(name) = table_primary {
+            let column = columns
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&name))
+                .ok_or_else(|| {
+                    Error::Schema(format!("PRIMARY KEY references unknown column {name}"))
+                })?;
+            column.primary_key = true;
+        }
+        Ok(columns)
+    }
+```
+
+在读取一个列定义前，我们先消费可选的 CONSTRAINT 名称；这只是当前语法中受支持的约束名称，不表示支持任意命名约束。列级 `PRIMARY KEY DESC` 明确拒绝（不会成为 rowid 别名），但表级 `PRIMARY KEY(a DESC)` 保留正常 rowid 别名语义。对未实现的 DEFAULT、CHECK、REFERENCES、GENERATED、AS、AUTOINCREMENT 等约束，parser 不能把它们误当成声明类型的一部分然后忽略。
+
+类型名本身是另一个观察点。SQLite 支持很多非固定类型名称，甚至多词名 `DOUBLE PRECISION`。因此语法解析器并不会枚举所有有效类型，而是读取声明中尚不构成约束的标识符，再消费可选的一个或两个数值参数，比如 `DECIMAL(10,2)`。这对 Catalog 的 TypeAffinity 判定已足够。因为 lexer 令带引号的标识符成为 Token::Ident，`at_ddl_word` 在匹配 CONSTRAINT、COLLATE 等不在保留词集合中的特殊词时还检查原始 span 的首字符。带引号的 `"constraint"` 是标识符，不是语法关键字。
+
+### 索引定义的唯一性来自结构位置
+
+CREATE INDEX 和 CREATE UNIQUE INDEX 的分歧由 parse_create 的开头决定：先吃 CREATE，然后只在紧接该 token 的位置消费可选 Token::Unique。词法分析器已经去掉注释、识别出标识符，所以索引叫 `nonunique_idx`、名字带空格 `"ordinary UNIQUE"`，或使用 `CREATE /* UNIQUE */ INDEX` 时，unique 都为 false。
+
+需要强调这是 DDL 执行与磁盘目录重开共用的解析入口。第 8 章曾经通过切分字符串重构 Catalog，但不可能在正式版本里继续保留两套规则；否则一次在 Parser 里正确创建的普通索引，又可能被 Catalog 的子串检测当成 UNIQUE。重开数据库不应该改变约束，统一 AST 解析规则才是合理结构。
+
+| DDL 输入 | 解析关键状态 | 预期 |
+| :--- | :--- | :--- |
+| `CREATE INDEX nonunique_idx ON t(a)` | unique=false | 普通索引 |
+| `CREATE /* UNIQUE */ INDEX "UNIQUE" ON t(a)` | unique=false | 普通索引 |
+| `CREATE UNIQUE INDEX ordinary ON t(a)` | unique=true | 唯一索引 |
+| `CREATE INDEX ix ON t(a COLLATE BINARY DESC)` | index column order=Desc | 支持 |
+| `CREATE INDEX ix ON t(a COLLATE NOCASE)` | 未支持 collation | 拒绝 |
+| `CREATE INDEX ix ON t(a) WHERE a>0` | 语句尚未完整结束 | 拒绝 |
+| `CREATE TABLE t(id INTEGER, PRIMARY KEY(id))` | 一次表级主键声明 | 合法 rowid 别名 |
+| `CREATE TABLE t(a INT PRIMARY KEY PRIMARY KEY)` | 重复 PRIMARY KEY token | 拒绝 |
+
+第三轮回归在临时数据库中对照官方 sqlite3 观察错误和成功路径。以下测试可在最终仓库根目录独立执行：
+
+```bash
+cargo test --offline --locked --test v3_review repeated_primary_key
+cargo test --offline --locked --test schema_dml_regression primary_key_occurrences_are_counted_across_columns_and_table_constraints
+cargo test --offline --locked --test schema_dml_regression table_level_integer_primary_key_stays_a_rowid_alias_after_reopening
+cargo test --offline --locked --test schema_dml_regression index_type_is_parsed_from_header_tokens_not_name_or_comment
+```
+
+这些用例不仅检查解析错误，还会验证未创建任何错误目录项，合法的主键元数据能正确写盘并由官方 SQLite 读出 rowid，普通索引的重复键不遭误拒绝。这样获得了比单纯匹配错误字符串更强的证据。
+
+
 
 ### `SELECT` 解析中的 LL(3) 消歧：`t.*` vs `t.col`
 
@@ -470,7 +635,7 @@ impl<'a> Parser<'a> {
 | 5 | `\|\|` (`Concat`) | 中缀 | 40 | 41 | 左结合 |
 | 6 | `+`, `-` | 中缀 | 50 | 51 | 左结合 |
 | 7 | `*`, `/`, `%` | 中缀 | 60 | 61 | 左结合 |
-| 8（最高） | `-x` (一元负号 `Neg`) | 一元前缀 | — | **70** | 右结合（高于 `* / %`） |
+| 8（最高） | `+x`, `-x` (一元运算符 `Plus` / `Neg`) | 一元前缀 | — | **70** | 右结合（高于 `* / %`） |
 
 请重点欣赏表里两个精妙的数值设计：
 1. **`NOT` 的右绑定力是 `25`，`IS [NOT] NULL` 的左绑定力是 `30`**：
@@ -484,22 +649,68 @@ impl<'a> Parser<'a> {
     /// Pratt operator-precedence parser (`min_bp` = minimum left binding power).
     fn parse_expr(&mut self, min_bp: u8) -> Result<Expr> {
         let mut lhs = match self.peek_tok().clone() {
-            Token::Integer(i) => { self.bump(); Expr::Literal(Value::Integer(i)) }
-            Token::Float(f) => { self.bump(); Expr::Literal(Value::from_f64(f)) }
-            Token::String(s) => { self.bump(); Expr::Literal(Value::Text(s)) }
-            Token::Blob(b) => { self.bump(); Expr::Literal(Value::Blob(Bytes::from(b))) }
-            Token::Null => { self.bump(); Expr::Literal(Value::Null) }
-            Token::True => { self.bump(); Expr::Literal(Value::Integer(1)) }
-            Token::False => { self.bump(); Expr::Literal(Value::Integer(0)) }
+            Token::Integer(i) => {
+                self.bump();
+                Expr::Literal(Value::Integer(i))
+            }
+            Token::Float(f) => {
+                self.bump();
+                Expr::Literal(Value::from_f64(f))
+            }
+            Token::String(s) => {
+                self.bump();
+                Expr::Literal(Value::Text(s))
+            }
+            Token::Blob(b) => {
+                self.bump();
+                Expr::Literal(Value::Blob(Bytes::from(b)))
+            }
+            Token::Null => {
+                self.bump();
+                Expr::Literal(Value::Null)
+            }
+            Token::True => {
+                self.bump();
+                Expr::Boolean(true)
+            }
+            Token::False => {
+                self.bump();
+                Expr::Boolean(false)
+            }
+            Token::Plus => {
+                self.bump();
+                Expr::Unary {
+                    op: UnaryOp::Plus,
+                    expr: Box::new(self.parse_expr(70)?),
+                }
+            }
             Token::Minus => {
                 self.bump();
-                let rhs = self.parse_expr(70)?;
-                Expr::Unary { op: UnaryOp::Neg, expr: Box::new(rhs) }
+                // SQLite recognizes the exact decimal spelling of i64::MIN.
+                // A general Float token may round to the same value, so check
+                // the original token text before treating it as an INTEGER.
+                let span = self.peek().span;
+                if matches!(self.peek_tok(), Token::Float(_))
+                    && self.src[span.start..span.end].trim_start_matches('0')
+                        == "9223372036854775808"
+                {
+                    self.bump();
+                    Expr::Literal(Value::Integer(i64::MIN))
+                } else {
+                    let rhs = self.parse_expr(70)?;
+                    Expr::Unary {
+                        op: UnaryOp::Neg,
+                        expr: Box::new(rhs),
+                    }
+                }
             }
             Token::Not => {
                 self.bump();
                 let rhs = self.parse_expr(25)?;
-                Expr::Unary { op: UnaryOp::Not, expr: Box::new(rhs) }
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(rhs),
+                }
             }
             Token::LParen => {
                 self.bump();
@@ -534,7 +745,10 @@ impl<'a> Parser<'a> {
                     }
                 } else if self.eat(&Token::Dot) {
                     let col = self.expect_ident()?;
-                    Expr::Column { table: Some(name), name: col }
+                    Expr::Column {
+                        table: Some(name),
+                        name: col,
+                    }
                 } else {
                     Expr::Column { table: None, name }
                 }
@@ -605,7 +819,7 @@ fn infix_binding_power(tok: &Token) -> Option<(BinaryOp, u8, u8)> {
 
 回到 12.1 节我们在官方 `sqlite3` 中观察到的惊人现象：`INT PRIMARY KEY`、复合 `PRIMARY KEY` 以及列级 `UNIQUE` 都会迫使 SQLite 创建隐式的 `sqlite_autoindex_*` 索引 B-Tree。
 
-如果在 Parser 中接受了 `ColumnDef { primary_key: true, unique: true, .. }`，但执行层不做检查就直接建表，会发生什么？
+如果在 Parser 中接受了 `primary_key`（非精确 INTEGER 的列）或 `unique`（显式 UNIQUE 约束），但执行层不做检查就直接建表，会发生什么？
 1. 用户执行 `CREATE TABLE bad(id INT PRIMARY KEY, email TEXT UNIQUE);`；
 2. 引擎只创建了 Table B+Tree，没有在 `sqlite_schema` 中写入 `sqlite_autoindex_bad_1` 与 `sqlite_autoindex_bad_2`；
 3. 后续插入两条重复 `email` 时居然成功了，且官方 `sqlite3` 打开后查询优化器找不到应有的自动索引！
@@ -613,13 +827,19 @@ fn infix_binding_power(tok: &Token) -> Option<(BinaryOp, u8, u8)> {
 因此，在 `src/database.rs` 的 `exec_create_table` 中，我们显式校验每一列的 `is_rowid_alias` 条件，一旦发现需要隐式自动索引的列约束，立即返回清晰的 `Error::UnsupportedFeature`，并引导用户改用 `INTEGER PRIMARY KEY` 或显式 `CREATE UNIQUE INDEX`：
 
 ```rust
-    // P0-7 fix: reject UNIQUE / non-rowid PRIMARY KEY (e.g. `INT PRIMARY KEY`) that require
-    // implicit `sqlite_autoindex_*` B-Trees so we NEVER produce corrupt SQLite files!
+    let mut seen_cols = HashSet::new();
     let pk_count = stmt.columns.iter().filter(|c| c.primary_key).count();
     for col in &stmt.columns {
-        let is_rowid_alias =
-            col.primary_key && pk_count == 1 && col.declared_type.trim().eq_ignore_ascii_case("INTEGER");
-        if col.unique && !is_rowid_alias {
+        if !seen_cols.insert(col.name.to_ascii_lowercase()) {
+            return Err(Error::Schema(format!(
+                "duplicate column name: {}",
+                col.name
+            )));
+        }
+        let is_rowid_alias = col.primary_key
+            && pk_count == 1
+            && col.declared_type.trim().eq_ignore_ascii_case("INTEGER");
+        if col.unique || (col.primary_key && !is_rowid_alias) {
             return Err(Error::UnsupportedFeature(format!(
                 "implicit autoindex for UNIQUE or non-rowid PRIMARY KEY on '{}.{}' is not supported (use INTEGER PRIMARY KEY or CREATE UNIQUE INDEX)",
                 stmt.name, col.name
@@ -631,7 +851,7 @@ fn infix_binding_power(tok: &Token) -> Option<(BinaryOp, u8, u8)> {
 同时，在 `Catalog::load`（`src/catalog/schema.rs`）打开外部 `.db` 文件时，如果检测到官方 `sqlite3` 生成的 `sql IS NULL` 的 `sqlite_autoindex_*` 记录，也会对称地返回 `Error::UnsupportedFeature`，严守“绝不静默破坏数据”的工程红线。
 
 > **💡 SQLite 内核揭秘：为什么 `TRUE` 和 `FALSE` 在 AST 里直接变成了 `Value::Integer(1)` 和 `Value::Integer(0)`？**
-> SQLite 没有独立的 Boolean 存储类！在 SQLite 3.23.0 引入 `TRUE`/`FALSE` 关键字之前，人们一直用 `1` 和 `0` 表示布尔值；引入后，官方文档明确规定 `TRUE` 就是整数字面量 `1` 的语法糖，`FALSE` 就是 `0` 的语法糖。你可以用官方 `sqlite3` 验证：`SELECT typeof(TRUE), TRUE + 1;` 输出 `integer|2`。因此我们的 Parser 直接将 `Token::True` / `Token::False` 归约为 `Expr::Literal(Value::Integer(1/0))`，与官方语义 100% 吻合。
+> SQLite 没有独立的 Boolean 存储类！在 SQLite 3.23.0 引入 `TRUE`/`FALSE` 关键字之前，人们一直用 `1` 和 `0` 表示布尔值；引入后，官方文档明确规定 `TRUE` 就是整数字面量 `1` 的语法糖，`FALSE` 就是 `0` 的语法糖。你可以用官方 `sqlite3` 验证：`SELECT typeof(TRUE), TRUE + 1;` 输出 `integer|2`。但 AST 不应该提前丢失词法区别：GROUP BY TRUE 是布尔常量，GROUP BY 1 是第一个结果列的序号。因此 V3 Parser 将真值保留为 `Expr::Boolean`，绑定器再生成整数 1/0 的运行期 Value。一元 `+` 也保留为独立 AST 节点，既支持 GROUP BY +1，又可在普通表达式中消除列亲和性。对于 `-9223372036854775808`，检查负号后 Token 的原始十进制拼写以产生精确的 i64::MIN；不能仅检查已经丢失精度的 Float 值。
 
 ---
 
@@ -708,12 +928,12 @@ fn parser_precedence_and_raw_sql_capture() {
 2. **支持 `IN (v1, v2, ...)` 与 `NOT IN (...)`**：在 `parse_expr` 的后缀循环中，参考 `IS [NOT] NULL` 的实现，添加对 `IN` 列表表达式的解析。
 3. **支持一元正号 `+x`**：目前 `parse_expr` 支持一元 `-x`（`bp = 70`），请补充一元 `+x` 的解析，并在 SQLite 中思考：`SELECT +'42';` 在 SQLite 里是原样返回字符串还是做数值转换？（提示：先用官方 `sqlite3` 验证！）
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch12-pratt-parser`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch12-pratt-parser`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch12-pratt-parser
+git switch --detach v3-ch12-pratt-parser
 cargo test --offline --locked --test chapter_12
 ```
 
@@ -727,6 +947,11 @@ fn parse_pratt() {
     assert!(matches!(s, Statement::Select(_)));
     assert!(parse_one_statement("SELECT (1 +").is_err());
 }
+
+#[test]
+fn duplicate_primary_key_clause_rejected() {
+    assert!(parse_one_statement("CREATE TABLE t(a INTEGER PRIMARY KEY PRIMARY KEY);").is_err());
+}
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

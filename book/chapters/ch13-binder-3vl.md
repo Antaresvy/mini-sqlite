@@ -97,7 +97,7 @@ impl Value {
 ```
 
 > **🦀 Rust 惯用法与避坑：把 `NaN` 与 `-0.0` 消灭在入口处**
-> IEEE-754 的 `NaN` 和 `-0.0` 是数据库索引排序和哈希分组的噩梦（`NaN != NaN`，而 `-0.0` 与 `+0.0` 位模式不同却数值相等）。SQLite 官方规定任何浮点运算产生 `NaN` 时自动转为 `NULL`。通过强制使用 `Value::from_f64(v)` 构造浮点值，我们在类型入口就把 `NaN` 归一化为 `Value::Null`，把 `-0.0` 归一化为 `+0.0`，让后续所有存储比较与 `total_cmp` 都能享有绝对确定性！而在单元测试或 AST 断言需要检查“两个值是否结构完全一致”时，则显式调用 `Value::bit_identical(&self, other)`。
+> IEEE-754 的 `NaN` 和 `-0.0` 是数据库索引排序和哈希分组的噩梦（`NaN != NaN`，而 `-0.0` 与 `+0.0` 位模式不同却数值相等）。SQLite 官方规定任何浮点运算产生 `NaN` 时自动转为 `NULL`。通过强制使用 `Value::from_f64(v)` 构造浮点值，我们在类型入口就把 `NaN` 归一化为 `Value::Null`，把 `-0.0` 归一化为 `+0.0`，但入口归一化不能替代比较器本身的正确性：公开的 Value 枚举仍能手工构造负零。因此比较器必须自行把 ±0 视为相等、把非规范 NaN 视为 NULL。而在单元测试或 AST 断言需要检查“两个值是否结构完全一致”时，则显式调用 `Value::bit_identical(&self, other)`。
 
 ---
 
@@ -255,8 +255,177 @@ pub fn apply_affinity(val: &Value, affinity: TypeAffinity) -> Value {
 ```
 
 这里暗藏两个 Rust 独有的细节陷阱，我们在 `real_to_exact_int_if_whole` 和 `parse_numeric_text` 中都做了严密防护：
-1. **`2^63_f64` 溢出陷阱**：`i64::MAX` 是 $2^{63} - 1 = 9223372036854775807$，但 `9_223_372_036_854_775_808.0`（即 $2^{63}$）是能被 `f64` 精确表示的整数，却**超出了 `i64` 上界**！如果直接 `f as i64`，Rust 饱和转换会静默变成 `i64::MAX` 造成数值失真！因此我们用半开区间 `(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)` 严格判定。
-2. **Rust `f64::from_str` 接受 `"inf"` / `"nan"`**：SQLite 不认为字符串 `'inf'`、`'infinity'` 或 `'nan'` 是数字！如果 `INSERT INTO t(num_col) VALUES ('nan')`，SQLite 必须原样存成文本 `'nan'`，不能转成浮点 `NaN`。因此 `parse_numeric_text` 主动拒绝包含字母 `'i'` / `'n'` 的字符串。
+1. **`2^63_f64` 溢出陷阱**：`i64::MAX` 是 $2^{63} - 1 = 9223372036854775807$，但 `9_223_372_036_854_775_808.0`（即 $2^{63}$）是能被 `f64` 精确表示的整数，却**超出了 `i64` 上界**！如果直接 `f as i64`，Rust 饱和转换会静默变成 `i64::MAX` 造成数值失真！因此 SQLite 亲和性中的 REAL→INTEGER 优化只在开区间 `(-2^63, 2^63)` 内且没有小数部分时进行；精确的十进制整数字面串 `-9223372036854775808` 则通过独立的整数解析路径。
+2. **Rust `f64::from_str` 接受 `"inf"` / `"nan"`**：SQLite 不认为字符串 `'inf'`、`'infinity'` 或 `'nan'` 是数字！如果 `INSERT INTO t(num_col) VALUES ('nan')`，SQLite 必须原样存成文本 `'nan'`，不能转成浮点 `NaN`。因此第三轮整改后的 `parse_numeric_text` 使用 ASCII 十进制语法扫描（符号、整数、小数、合法指数），而不是无条件交给 Rust 浮点解析器。字符串 'inf'、'nan' 不匹配语法；合法指数计算溢出得到的 Inf 则是 SQLite 可接受的 REAL 值。
+
+### V3 复核：为什么算术不能直接复用列亲和性？
+
+旧实现调用 `parse_numeric_text` 转换全部数值，将形如 `'5.0'`、`'5e0'` 的字符串压成 INTEGER 5。这个转换适用于 NUMERIC 列的写入，却使算术表达式 `'5.0' / 2` 错误变成 2。SQLite 3.55.0 的实际行为如下：
+
+| SQL 表达式 | 值 | 存储类 |
+|---|---:|---|
+| `'5' / 2` | 2 | integer |
+| `'5.0' / 2` | 2.5 | real |
+| `'5e0' / 2` | 2.5 | real |
+| `'5e1x' + 1` | 51.0 | real |
+| `X'32FF' + 1` | 3 | integer |
+| `'foo' + 1` | 1 | integer |
+| `(-9223372036854775807 - 1) / -1` | 9223372036854775808（浮点近似） | real |
+| `(-9223372036854775807 - 1) % -1` | 0 | integer |
+| `5.5 % 2` | 1.0 | real |
+| `5 % 0.5` | NULL | null |
+| `'6e1' % 7` | 6.0 | real |
+| `6e1 % 7` | 4.0 | real |
+
+最后两行尤其值得停下来：取模不会使用已四舍五入的浮点操作数；SQLite 首先将原始操作数转换为整数。TEXT/BLOB 的整数读取停在第一个非十进制数字，因此字符串 `'6e1'` 取出 6，REAL 60.0 则取出 60；数值运算的类型分类仍认为两个操作数中的指数形式属于 REAL。Rust 对 `i64::MIN / -1` 与 `i64::MIN % -1` 都可能 panic，所以处理除零后应使用 `checked_div` 和 `checked_rem`。对于整数加减乘溢出，算术表达式升级到 REAL；SUM 聚合规则不同，见第 19 章。
+
+实现明确拆成三个入口：列亲和性 `parse_numeric_text` 要求全串匹配；算术 `coerce_for_arithmetic` 保留浮点语法并允许合法前缀；聚合 `coerce_for_aggregate` 独立判断完整整数字符串，其余文本/BLOB 进入浮点累计。以下是第 13 章的源码接口：
+
+```rust
+/// SQLite numeric affinity uses the entire numeric string; arithmetic and
+/// aggregates instead have different coercion rules (see below).
+pub fn parse_numeric_text(s: &str) -> Option<Value> {
+    let bytes = trim_sql_space(s.as_bytes());
+    let (number, real_syntax) = scan_numeric_prefix(bytes)?;
+    if number.len() != bytes.len() {
+        return None;
+    }
+    match parse_number(number, real_syntax) {
+        Value::Real(f) => real_to_exact_int_if_whole(f).or(Some(Value::Real(f))),
+        val => Some(val),
+    }
+}
+
+/// Arithmetic preserves REAL syntax even for whole-looking values such as
+/// "5.0" and "5e0", accepts an ASCII numeric prefix, and maps nonnumeric
+/// strings to INTEGER 0. It does not apply column affinity.
+pub fn coerce_for_arithmetic(val: &Value) -> Value {
+    match val {
+        Value::Null => Value::Null,
+        Value::Integer(_) | Value::Real(_) => val.clone(),
+        Value::Text(s) => arithmetic_bytes(s.as_bytes()),
+        Value::Blob(b) => arithmetic_bytes(b.as_ref()),
+    }
+}
+
+/// SUM's numeric_type test accepts a full integer string as INTEGER,
+/// but nonnumeric/partial strings and blobs enter its floating path.
+/// AVG uses the same numeric interpretation, independently of integer overflow.
+pub fn coerce_for_aggregate(val: &Value) -> Value {
+    match val {
+        Value::Text(s) => {
+            let bytes = trim_sql_space(s.as_bytes());
+            if let Some((number, false)) = scan_numeric_prefix(bytes)
+                && number.len() == bytes.len()
+                && let Value::Integer(i) = parse_number(number, false)
+            {
+                return Value::Integer(i);
+            }
+            Value::Real(numeric_f64(&arithmetic_bytes(bytes)))
+        }
+        Value::Blob(b) => Value::Real(numeric_f64(&arithmetic_bytes(b.as_ref()))),
+        other => other.clone(),
+    }
+}
+
+/// SQLite's '%' takes an integer value from the original operand, not
+/// the rounded REAL produced by arithmetic coercion. TEXT/BLOB integer
+/// conversion stops at the first non-digit (including a decimal/exponent).
+pub fn integer_for_remainder(val: &Value) -> i64 {
+    match val {
+        Value::Null => 0, // caller propagates NULL before conversion
+        Value::Integer(i) => *i,
+        Value::Real(f) => *f as i64, // truncates toward zero and saturates at i64 bounds
+        Value::Text(s) => integer_prefix(s.as_bytes()),
+        Value::Blob(b) => integer_prefix(b.as_ref()),
+    }
+}
+```
+
+第 14 章执行器使用相同的转换规则，核心算术分支如下：
+
+```rust
+fn eval_arithmetic(op: BinaryOp, lhs: &Value, rhs: &Value) -> Result<Value> {
+    let lv = coerce_for_arithmetic(lhs);
+    let rv = coerce_for_arithmetic(rhs);
+    if lv.is_null() || rv.is_null() {
+        return Ok(Value::Null);
+    }
+    if op == BinaryOp::Mod {
+        let a = integer_for_remainder(lhs);
+        let b = integer_for_remainder(rhs);
+        if b == 0 {
+            return Ok(Value::Null);
+        }
+        // i64::MIN % -1 is mathematically zero; Rust checked_rem returns
+        // None for this one overflowing quotient. Do not panic.
+        let rem = a.checked_rem(b).unwrap_or(0);
+        return if matches!((&lv, &rv), (Value::Integer(_), Value::Integer(_))) {
+            Ok(Value::Integer(rem))
+        } else {
+            Ok(Value::from_f64(rem as f64))
+        };
+    }
+    match (lv, rv) {
+        (Value::Integer(a), Value::Integer(b)) => match op {
+            BinaryOp::Add => Ok(a
+                .checked_add(b)
+                .map_or_else(|| Value::from_f64((a as f64) + (b as f64)), Value::Integer)),
+            BinaryOp::Sub => Ok(a
+                .checked_sub(b)
+                .map_or_else(|| Value::from_f64((a as f64) - (b as f64)), Value::Integer)),
+            BinaryOp::Mul => Ok(a
+                .checked_mul(b)
+                .map_or_else(|| Value::from_f64((a as f64) * (b as f64)), Value::Integer)),
+            BinaryOp::Div => {
+                if b == 0 {
+                    Ok(Value::Null)
+                } else {
+                    Ok(a.checked_div(b)
+                        .map_or_else(|| Value::from_f64((a as f64) / (b as f64)), Value::Integer))
+                }
+            }
+            _ => unreachable!(),
+        },
+        (a, b) => {
+            let fa = match a {
+                Value::Integer(i) => i as f64,
+                Value::Real(f) => f,
+                _ => 0.0,
+            };
+            let fb = match b {
+                Value::Integer(i) => i as f64,
+                Value::Real(f) => f,
+                _ => 0.0,
+            };
+            match op {
+                BinaryOp::Add => Ok(Value::from_f64(fa + fb)),
+                BinaryOp::Sub => Ok(Value::from_f64(fa - fb)),
+                BinaryOp::Mul => Ok(Value::from_f64(fa * fb)),
+                BinaryOp::Div => {
+                    if fb == 0.0 {
+                        Ok(Value::Null)
+                    } else {
+                        Ok(Value::from_f64(fa / fb))
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+```
+
+复现 SQL 并验证真实 SQLite 类型和值（以下筛选命令实际运行过，单项用例涵盖多个 SQL 表达式）：
+
+```bash
+cargo test --offline --locked --test numeric_v3 arithmetic_uses_checked_i64_and_sqlite_result_types
+cargo test --offline --locked --test numeric_v3 arithmetic_prefix_and_affinity_are_distinct
+cargo test --offline --locked --test numeric_v3 remainder_truncates_integer_values_before_calculation
+cargo test --offline --locked --test numeric_v3 signed_zero_and_raw_nan_do_not_break_ordering
+```
+
+**比较器不变量**：REAL 的 -0.0 与 +0.0 数值相同，亦与 INTEGER 0 相同；若 REAL/REAL 使用 `total_cmp`，但 INTEGER/REAL 使用数学比较，会产生不传递的等价关系，破坏索引查找、唯一约束和分组。应在统一入口归一化原始 NaN 后使用 `partial_cmp`，使所有零的表示共享一个等价类。
 
 ### 比较表达式亲和性转换矩阵
 
@@ -343,13 +512,25 @@ pub fn cmp_int_real(i: i64, f: f64) -> Ordering {
 /// Total storage-class ordering required by SQLite B-Tree index keys, `ORDER BY`, and `GROUP BY`:
 /// `NULL < Numeric (exact Integer/Real mixed order) < Text (Collation) < Blob`.
 pub fn compare_storage_values(lhs: &Value, rhs: &Value, collation: Collation) -> Ordering {
+    // A public Value::Real may contain raw NaN even though normal constructors
+    // normalize it. Treat it as NULL, keeping the comparator transitive.
+    let lhs = if matches!(lhs, Value::Real(f) if f.is_nan()) {
+        &Value::Null
+    } else {
+        lhs
+    };
+    let rhs = if matches!(rhs, Value::Real(f) if f.is_nan()) {
+        &Value::Null
+    } else {
+        rhs
+    };
     match (lhs, rhs) {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => Ordering::Less,
         (_, Value::Null) => Ordering::Greater,
 
         (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
-        (Value::Real(a), Value::Real(b)) => a.total_cmp(b),
+        (Value::Real(a), Value::Real(b)) => a.partial_cmp(b).expect("NaN normalized above"),
         (Value::Integer(i), Value::Real(f)) => cmp_int_real(*i, *f),
         (Value::Real(f), Value::Integer(i)) => cmp_int_real(*i, *f).reverse(),
 
@@ -374,12 +555,15 @@ pub fn eval_sql_comparison(
     rhs_affinity: Option<TypeAffinity>,
     collation: Collation,
 ) -> TruthValue {
-    if lhs.is_null() || rhs.is_null() {
+    if lhs.is_null()
+        || rhs.is_null()
+        || matches!(lhs, Value::Real(f) if f.is_nan())
+        || matches!(rhs, Value::Real(f) if f.is_nan())
+    {
         return TruthValue::Unknown;
     }
 
-    let (coerced_l, coerced_r) =
-        apply_comparison_affinities(lhs, lhs_affinity, rhs, rhs_affinity);
+    let (coerced_l, coerced_r) = apply_comparison_affinities(lhs, lhs_affinity, rhs, rhs_affinity);
     let ord = compare_storage_values(&coerced_l, &coerced_r, collation);
 
     let matched = match op {
@@ -456,8 +640,76 @@ impl BoundExpr {
 
 ```rust
 pub fn bind_expr(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
+    bind_expr_with_aliases(tables, expr, &[])
+}
+
+/// Only integer literals (and their signed forms) denote result column
+/// positions. Boolean, real and computed expressions remain ordinary keys.
+fn result_position(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Literal(Value::Integer(pos)) => Some(*pos),
+        Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+        } => result_position(expr),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => result_position(expr)?.checked_neg(),
+        _ => None,
+    }
+}
+
+fn reject_aggregate(expr: &BoundExpr, context: &str) -> Result<()> {
+    if expr_contains_agg(expr) {
+        Err(Error::Execution(format!(
+            "aggregate functions not allowed in {context}"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn bind_result_term(
+    tables: &[BoundTable],
+    expr: &Expr,
+    projection: &[(String, BoundExpr)],
+    aliases: &[(String, BoundExpr)],
+    clause: &str,
+) -> Result<BoundExpr> {
+    if let Some(pos) = result_position(expr) {
+        let idx = usize::try_from(pos).ok().and_then(|p| p.checked_sub(1));
+        return idx
+            .and_then(|i| projection.get(i))
+            .map(|(_, expr)| expr.clone())
+            .ok_or_else(|| {
+                Error::Schema(format!(
+                    "{clause} term out of range (1..={}): {pos}",
+                    projection.len()
+                ))
+            });
+    }
+    // SQLite ORDER BY prefers a plain output alias over an equally named
+    // input column. GROUP BY/HAVING resolve input columns first.
+    if clause == "ORDER BY"
+        && let Expr::Column { table: None, name } = expr
+        && let Some((_, aliased)) = aliases
+            .iter()
+            .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+    {
+        return Ok(aliased.clone());
+    }
+    bind_expr_with_aliases(tables, expr, aliases)
+}
+
+fn bind_expr_with_aliases(
+    tables: &[BoundTable],
+    expr: &Expr,
+    aliases: &[(String, BoundExpr)],
+) -> Result<BoundExpr> {
     match expr {
         Expr::Literal(v) => Ok(BoundExpr::Literal(v.clone())),
+        Expr::Boolean(v) => Ok(BoundExpr::Literal(Value::Integer(i64::from(*v)))),
         Expr::Column { table, name } => {
             if let Some(tname) = table {
                 let bt = tables
@@ -476,7 +728,11 @@ pub fn bind_expr(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
                     }
                 }
                 match matches.len() {
-                    0 => Err(Error::Schema(format!("no such column: {name}"))),
+                    0 => aliases
+                        .iter()
+                        .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+                        .map(|(_, expr)| expr.clone())
+                        .ok_or_else(|| Error::Schema(format!("no such column: {name}"))),
                     1 => Ok(matches.into_iter().next().unwrap()),
                     _ => Err(Error::Schema(format!("ambiguous column name: {name}"))),
                 }
@@ -484,18 +740,28 @@ pub fn bind_expr(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
         }
         Expr::Unary { op, expr } => Ok(BoundExpr::Unary {
             op: *op,
-            expr: Box::new(bind_expr(tables, expr)?),
+            expr: Box::new(bind_expr_with_aliases(tables, expr, aliases)?),
         }),
         Expr::Binary { left, op, right } => Ok(BoundExpr::Binary {
-            left: Box::new(bind_expr(tables, left)?),
+            left: Box::new(bind_expr_with_aliases(tables, left, aliases)?),
             op: *op,
-            right: Box::new(bind_expr(tables, right)?),
+            right: Box::new(bind_expr_with_aliases(tables, right, aliases)?),
         }),
         Expr::IsNull { expr, negated } => Ok(BoundExpr::IsNull {
-            expr: Box::new(bind_expr(tables, expr)?),
+            expr: Box::new(bind_expr_with_aliases(tables, expr, aliases)?),
             negated: *negated,
         }),
-        Expr::FuncCall { name, wildcard, args, .. } => {
+        Expr::FuncCall {
+            name,
+            wildcard,
+            args,
+            distinct,
+        } => {
+            if *distinct {
+                return Err(Error::UnsupportedFeature(
+                    "DISTINCT inside aggregate arguments".into(),
+                ));
+            }
             let func = AggFuncKind::from_name(name)
                 .ok_or_else(|| Error::Execution(format!("unknown SQL function: {name}")))?;
             if *wildcard {
@@ -504,7 +770,11 @@ pub fn bind_expr(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
                         "wildcard '*' only allowed with COUNT(*), not {name}(*)"
                     )));
                 }
-                return Ok(BoundExpr::AggCall { func, wildcard: true, arg: None });
+                return Ok(BoundExpr::AggCall {
+                    func,
+                    wildcard: true,
+                    arg: None,
+                });
             }
             if args.len() != 1 {
                 return Err(Error::Execution(format!(
@@ -512,10 +782,12 @@ pub fn bind_expr(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
                     args.len()
                 )));
             }
+            let arg = bind_expr_with_aliases(tables, &args[0], aliases)?;
+            reject_aggregate(&arg, "another aggregate argument")?;
             Ok(BoundExpr::AggCall {
                 func,
                 wildcard: false,
-                arg: Some(Box::new(bind_expr(tables, &args[0])?)),
+                arg: Some(Box::new(arg)),
             })
         }
     }
@@ -540,7 +812,10 @@ fn resolve_column_in_table(bt: &BoundTable, col_name: &str) -> Result<BoundExpr>
             display_name: "rowid".into(),
         }));
     }
-    Err(Error::Schema(format!("no such column: {}.{}", bt.alias, col_name)))
+    Err(Error::Schema(format!(
+        "no such column: {}.{}",
+        bt.alias, col_name
+    )))
 }
 ```
 
@@ -643,12 +918,12 @@ mod tests {
 2. **支持 `SELECT` 别名在 `ORDER BY` 中引用**：目前 `bind_select` 仅在表作用域 `tables` 中解析 `ORDER BY` 表达式。尝试扩展 `bind_select`，使 `SELECT a + b AS total FROM t ORDER BY total DESC;` 也能正确绑定到投影列的表达式。
 3. **思考题**：SQLite 中 `SELECT '10' < 2;` 与 `SELECT '10' < '2';` 各自返回什么？为什么当列 `c` 声明为 `TEXT` 且存有 `'10'` 时，`WHERE c < 2` 和 `WHERE '10' < 2` 的结果竟然相反？用本章的比较亲和性转换矩阵推演一遍，再用官方 `sqlite3` 验证你的推演！
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch13-binder-3vl`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch13-binder-3vl`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch13-binder-3vl
+git switch --detach v3-ch13-binder-3vl
 cargo test --offline --locked --test chapter_13
 ```
 
@@ -672,4 +947,4 @@ fn null_logic_and_exact_comparison() {
 }
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

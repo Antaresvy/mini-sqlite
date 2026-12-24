@@ -13,7 +13,7 @@ use crate::storage::pager::PageReader;
 use crate::types::{PageId, RowId, Value};
 use crate::vdbe::aggregate::Accumulator;
 use crate::vdbe::compiler::{CompiledProgram, compile_plan_to_bytecode};
-use crate::vdbe::expr_eval::{ScopeRows, eval_expr, to_truth};
+use crate::vdbe::expr_eval::{ScopeRows, eval_binary_values, eval_expr, to_truth};
 use crate::vdbe::opcode::Opcode;
 use crate::vdbe::registers::RegisterFile;
 use crate::vdbe::sorter::EphemeralSorter;
@@ -685,7 +685,7 @@ fn eval_expr_in_group(expr: &BoundExpr, group_rows: &[ScopeRows]) -> Result<Valu
                 };
                 acc.step(&v);
             }
-            Ok(acc.finalize())
+            acc.finalize()
         }
         BoundExpr::Unary { op, expr } => {
             let v = eval_expr_in_group(expr, group_rows)?;
@@ -698,12 +698,7 @@ fn eval_expr_in_group(expr: &BoundExpr, group_rows: &[ScopeRows]) -> Result<Valu
         BoundExpr::Binary { left, op, right } => {
             let l = eval_expr_in_group(left, group_rows)?;
             let r = eval_expr_in_group(right, group_rows)?;
-            let wrapped = BoundExpr::Binary {
-                left: Box::new(BoundExpr::Literal(l)),
-                op: *op,
-                right: Box::new(BoundExpr::Literal(r)),
-            };
-            eval_expr(&wrapped, &Vec::new())
+            eval_binary_values(*op, l, left.affinity(), r, right.affinity())
         }
         BoundExpr::IsNull { expr, negated } => {
             let v = eval_expr_in_group(expr, group_rows)?;

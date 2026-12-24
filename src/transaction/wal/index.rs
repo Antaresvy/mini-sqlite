@@ -55,6 +55,21 @@ impl WalIndex {
         out
     }
 
+    /// Every page in a missing suffix must have a committed WAL version.
+    /// Iterate actual index keys, not an untrusted on-disk page count.
+    pub fn covers_range(&self, first: PageId, last: PageId, read_mark: FrameNo) -> bool {
+        if first > last {
+            return true;
+        }
+        let expected = u64::from(last.get()) - u64::from(first.get()) + 1;
+        let covered = self
+            .pages
+            .range(first..=last)
+            .filter(|(_, entries)| entries.first().is_some_and(|e| e.frame_no <= read_mark))
+            .count();
+        covered as u64 == expected
+    }
+
     pub fn clear(&mut self) {
         self.pages.clear();
     }

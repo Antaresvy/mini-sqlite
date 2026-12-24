@@ -603,12 +603,12 @@ fn index_must_preserve_affinity() {
 3. **思考题（为什么 `WHERE v = 'abc'` 在 `v INTEGER` 上要小心处理）**：假设 `t(v INTEGER)` 中有一行合法插入的文本 `'abc'`（SQLite 动态类型允许 `INTEGER` 列存放无法转成整数的字符串）。执行 `SELECT v FROM t WHERE v = 'abc'` 时，`apply_affinity(Text("abc"), TypeAffinity::Integer)` 会返回什么？此时走 `IndexScan` 能正确命中这行吗？请结合 `src/sql/affinity.rs` 推演验证。
 4. **思考题（何时不该走索引）**：假设表 `t` 有 10 万行，`v` 列只有 `0` 和 `1` 两个值各占 5 万行。执行 `SELECT * FROM t WHERE v = 1` 时，我们的规则优化器依然会选择 `IndexScan`。请分析在这种高选择率（50% 命中）场景下，`IndexScan` 的随机回表 I/O 为什么可能比全表扫描更慢，以及基于统计信息（如 SQLite 的 `ANALYZE` / `sqlite_stat1`）的代价优化器（CBO）会如何做出不同选择。
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch17-planner-explain`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch17-planner-explain`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch17-planner-explain
+git switch --detach v3-ch17-planner-explain
 cargo test --offline --locked --test chapter_17
 ```
 
@@ -638,4 +638,4 @@ fn plan_to_real_vm() {
 }
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

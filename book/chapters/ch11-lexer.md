@@ -670,12 +670,12 @@ fn lexer_handles_sqlite_literals_quotes_comments_and_spans() {
 2. **双引号标识符内部的 `""` 转义**：SQLite 允许在双引号标识符内部用 `""` 表示字面量双引号（例如 `"a""b"` 解析为 `a"b`）。参考单引号字符串的写法，为 `src/sql/lexer.rs` 的双引号标识符分支补上 `""` 转义支持。
 3. **支持十六进制整数字面量 `0x1A`**：SQLite 3.8.6+ 支持 `0x` / `0X` 前缀的十六进制整数（如 `SELECT 0xFF;` 返回 `255`）。如何在不破坏普通数字扫描的前提下，将其加入到数值字面量分支中？
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch11-lexer`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch11-lexer`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch11-lexer
+git switch --detach v3-ch11-lexer
 cargo test --offline --locked --test chapter_11
 ```
 
@@ -692,4 +692,4 @@ fn quote_and_token() {
 }
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

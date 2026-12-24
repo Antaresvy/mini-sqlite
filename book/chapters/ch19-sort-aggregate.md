@@ -176,44 +176,196 @@ SQL 聚合函数看似简单，但边界语义极多。如果漏掉哪怕一条�
 | 有 `GROUP BY` + 空表 | 返回 **0 行** | 错误吐出 1 行 `(NULL, 0)` |
 | `COUNT(*)` vs `COUNT(col)` | `COUNT(*)` 计入 `NULL` 行；`COUNT(col)` 跳过 `NULL` | 两者混用或把 `NULL` 也计入 `COUNT(col)` |
 | `SUM` 全为 `NULL` | 返回 **`NULL`**（而非 `0`！） | 初始化 `sum = 0` 导致返回 `0` |
-| `SUM` 整数累加溢出 `i64::MAX` | **平滑升级为 `REAL`（`f64`）继续累加，绝不 panic** | 直接 `int_sum += i` 在 debug 模式 panic、release 模式静默回绕 |
+| `SUM` 整数累加溢出 `i64::MAX` | **纯整数累加溢出返回 `integer overflow`；后续 REAL 输入可清除标记** | 直接 `int_sum += i` 在 debug 模式 panic、release 模式静默回绕 |
 | `AVG` 非空输入 | 无论输入是整数还是浮点，结果永远是 **`REAL`**（`f64`） | 用整数除法截断小数部分 |
 | `MIN` / `MAX` 混合类型 | 按 SQLite 全序 `INTEGER/REAL < TEXT < BLOB` 比较，跳过 `NULL` | 遇到不同类型直接报错 |
 
 来看 `src/vdbe/aggregate.rs` 中 `Accumulator` 枚举的真实实现，它是如何用 Rust 的代数数据类型（ADT）把上述 7 条规则严丝合缝地编码进去的：
 
 ```rust
-// src/vdbe/aggregate.rs
 use std::cmp::Ordering;
 
+use crate::error::{Error, Result};
+use crate::sql::affinity::coerce_for_aggregate;
 use crate::sql::binder::AggFuncKind;
 use crate::sql::collation::Collation;
 use crate::sql::comparison::compare_storage_values;
 use crate::types::Value;
 
-/// Stateful streaming accumulator for SQL aggregate functions (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
+/// A shared SUM/AVG numeric state. Keep exact integers until a REAL operand
+/// or integer overflow forces an approximate representation. Only SUM
+/// reports a pending integer overflow; AVG always uses the approximation.
+#[derive(Debug, Clone, Default)]
+pub struct NumericSum {
+    count: i64,
+    int_sum: i64,
+    running: f64,
+    correction: f64,
+    approximate: bool,
+    integer_overflow: bool,
+}
+
+impl NumericSum {
+    // Neumaier compensation preserves small values when opposite large
+    // operands cancel. Nonfinite values are handled by IEEE addition.
+    fn add_real(&mut self, value: f64) {
+        let sum = self.running;
+        let total = sum + value;
+        if sum.is_finite() && value.is_finite() && total.is_finite() {
+            self.correction += if sum.abs() >= value.abs() {
+                (sum - total) + value
+            } else {
+                (value - total) + sum
+            };
+        }
+        self.running = total;
+    }
+
+    // Retain all 64 integer bits on promotion: a single cast could lose
+    // unit increments before the compensated summation sees them.
+    fn add_integer_approx(&mut self, value: i64) {
+        let low = value % 16_384;
+        self.add_real((value - low) as f64);
+        self.add_real(low as f64);
+    }
+
+    fn promote(&mut self) {
+        if !self.approximate {
+            self.approximate = true;
+            self.add_integer_approx(self.int_sum);
+        }
+    }
+
+    fn step(&mut self, value: &Value) {
+        if value.is_null() {
+            return;
+        }
+        let value = coerce_for_aggregate(value);
+        self.count += 1;
+        match value {
+            Value::Integer(i) if !self.approximate => {
+                if let Some(s) = self.int_sum.checked_add(i) {
+                    self.int_sum = s;
+                } else {
+                    self.integer_overflow = true;
+                    self.promote();
+                    self.add_integer_approx(i);
+                }
+            }
+            Value::Integer(i) => self.add_integer_approx(i),
+            Value::Real(f) => {
+                self.promote();
+                // SQLite 3.55 keeps the approximation and clears an earlier
+                // integer overflow when a later REAL/noninteger input appears.
+                self.integer_overflow = false;
+                self.add_real(f);
+            }
+            _ => {}
+        }
+    }
+
+    fn as_real(&self) -> f64 {
+        if !self.approximate {
+            self.int_sum as f64
+        } else if self.running.is_finite() && !self.correction.is_nan() {
+            self.running + self.correction
+        } else {
+            self.running
+        }
+    }
+
+    fn sum(&self) -> Result<Value> {
+        if self.count == 0 {
+            Ok(Value::Null)
+        } else if self.integer_overflow {
+            Err(Error::Execution("integer overflow".into()))
+        } else if self.approximate {
+            Ok(Value::from_f64(self.as_real()))
+        } else {
+            Ok(Value::Integer(self.int_sum))
+        }
+    }
+
+    fn avg(&self) -> Value {
+        if self.count == 0 {
+            Value::Null
+        } else {
+            Value::from_f64(self.as_real() / self.count as f64)
+        }
+    }
+}
+
+/// Stateful streaming accumulator for SQL aggregate functions (COUNT, SUM,
+/// AVG, MIN, MAX). Errors such as integer SUM overflow propagate via Result.
 #[derive(Debug, Clone)]
 pub enum Accumulator {
-    Count {
-        count: i64,
-        wildcard: bool,
-    },
-    Sum {
-        has_value: bool,
-        int_sum: i64,
-        real_sum: f64,
-        use_real: bool,
-    },
-    Avg {
-        count: i64,
-        sum: f64,
-    },
-    Min {
-        current: Option<Value>,
-    },
-    Max {
-        current: Option<Value>,
-    },
+    Count { count: i64, wildcard: bool },
+    Sum(NumericSum),
+    Avg(NumericSum),
+    Min { current: Option<Value> },
+    Max { current: Option<Value> },
+}
+
+impl Accumulator {
+    pub fn new(func: AggFuncKind, wildcard: bool) -> Self {
+        match func {
+            AggFuncKind::Count => Self::Count { count: 0, wildcard },
+            AggFuncKind::Sum => Self::Sum(NumericSum::default()),
+            AggFuncKind::Avg => Self::Avg(NumericSum::default()),
+            AggFuncKind::Min => Self::Min { current: None },
+            AggFuncKind::Max => Self::Max { current: None },
+        }
+    }
+
+    pub fn step(&mut self, value: &Value) {
+        match self {
+            Self::Count { count, wildcard } => {
+                if *wildcard || !value.is_null() {
+                    *count += 1;
+                }
+            }
+            Self::Sum(state) | Self::Avg(state) => state.step(value),
+            Self::Min { current } => {
+                if value.is_null() {
+                    return;
+                }
+                match current {
+                    None => *current = Some(value.clone()),
+                    Some(cur) => {
+                        if compare_storage_values(value, cur, Collation::Binary) == Ordering::Less {
+                            *current = Some(value.clone());
+                        }
+                    }
+                }
+            }
+            Self::Max { current } => {
+                if value.is_null() {
+                    return;
+                }
+                match current {
+                    None => *current = Some(value.clone()),
+                    Some(cur) => {
+                        if compare_storage_values(value, cur, Collation::Binary)
+                            == Ordering::Greater
+                        {
+                            *current = Some(value.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn finalize(&self) -> Result<Value> {
+        match self {
+            Self::Count { count, .. } => Ok(Value::Integer(*count)),
+            Self::Sum(state) => state.sum(),
+            Self::Avg(state) => Ok(state.avg()),
+            Self::Min { current } | Self::Max { current } => {
+                Ok(current.clone().unwrap_or(Value::Null))
+            }
+        }
+    }
 }
 ```
 
@@ -345,12 +497,43 @@ impl Accumulator {
 }
 ```
 
-请留意 `Sum` 分支里最精妙的两处设计：
-- **双轨累加与溢出升级**：只要输入全是整数且未溢出，`Sum` 始终保持精确的 64 位整数 `int_sum`（避免大整数在 `f64` 的 53 位尾数下丢精度）；一旦某一步 `int_sum.checked_add(*i)` 返回 `None`（例如把两个 `9223372036854775800` 相加），或者遇到任意一个 `Value::Real(f)`，状态机立刻永久置位 `*use_real = true`，将已累计的 `int_sum` 转成 `f64` 后无缝衔接后续累加！
-- **`has_value` 哨兵标志**：如果一个组里有 3 行，但 `amount` 全是 `NULL`，`step` 每次都在首行 `if value.is_null() { return; }` 提前返回，`has_value` 保持 `false`，最终 `finalize()` 精准吐出 `Value::Null`，绝不误报 `0`。
+本次 V3 复核发现旧版把整数 SUM 溢出直接提升为 REAL，导致用户本应收到错误时却得到失去精度的数字。新状态机把 **表示方式**（`approximate`）和 **整数溢出语义**（`integer_overflow`）分离。两者不能用同一个布尔值替代。
 
-> **💡 SQLite 内核揭秘：`SUM()` vs `TOTAL()`**
-> 官方 SQLite 里实际上对整数溢出更严格：`SUM()` 在整数溢出时会直接报 `integer overflow` 错误，而 `TOTAL()` 永远返回浮点且空集返回 `0.0`。在 `mini-sqlite` 中，我们选择在 `SUM` 溢出时平滑升级到 `REAL`（兼顾大数分析不崩溃），同时严格保持空集/全 `NULL` 返回 `NULL` 的 SQL 标准行为。
+1. INTEGER 路径上的每次相加先执行 `checked_add`。溢出后保留近似累加结果，并置位 `integer_overflow`；后续仅有整数输入时该标记不会清除，最终 SUM 返回错误。
+2. 任意 REAL 输入令状态进入近似模式，并清除此前的整数溢出标记。以 SQLite 3.55.0 的实测语义为准：即使 REAL 晚于溢出出现，也会使最终 SUM 取近似结果。
+3. AVG 与 SUM 共享累计器，但调用 `avg()`，不会因整数溢出而返回错误。空组或全 NULL 用 `count == 0` 表示，两者都返回 NULL。
+4. 近似累计使用 Neumaier 补偿，避免 `1e16 + 1 - 1e16` 丢失中间的 1。将大整数拆成 16384 的整数倍和余数分别送入浮点累计器，使整数提升不必先丢弃低位。
+5. SUM 的 TEXT/BLOB 转换与算术表达式不同，参见第 13 章。完整整数字符串可以保持 INTEGER；'2.0'、'2x'、非数字文本和 BLOB 进入 REAL 路径，非数字文本的数值按 0 计，但仍不是 NULL。
+
+`TOTAL()` 尚未实现，不要将 SUM 包装成 TOTAL。SQLite 的浮点结果与输入顺序、存储类相关；本书采用有界的、可验证的教学实现，不承诺浮点最后一位在所有平台和任意长序列上完全一致。
+
+### V3 回归：整数溢出、平均值与相消
+
+```sql
+CREATE TABLE t(v);
+INSERT INTO t VALUES (9223372036854775807),(1);
+SELECT SUM(v) FROM t;
+-- SQLite: Error: integer overflow
+
+SELECT AVG(v) FROM t;
+-- 浮点平均值；不是整数溢出错误。
+
+INSERT INTO t VALUES (0.0);
+SELECT SUM(v) FROM t;
+-- 约 9.2233720368547758e+18；REAL 输入进入近似路径。
+
+DELETE FROM t;
+INSERT INTO t VALUES (1e16),(1),(-1e16);
+SELECT SUM(v), AVG(v) FROM t;
+-- 1.0 与约 0.33333333333333332
+```
+
+在运行时同时检查值、存储类及是否报错。真实 SQLite CLI 的浮点文本格式可能和 Rust 不同，测试不是仅比较字符串，而是核对类型和数值，允许极小的浮点表示舍入误差。
+
+```bash
+cargo test --offline --locked --test numeric_v3 sum_overflow_is_not_silently_changed_to_real
+cargo test --offline --locked --test numeric_v3 aggregate_text_blob_and_compensated_real_inputs
+```
 
 ---
 
@@ -446,7 +629,7 @@ fn eval_expr_in_group(expr: &BoundExpr, group_rows: &[ScopeRows]) -> Result<Valu
                 };
                 acc.step(&v);
             }
-            Ok(acc.finalize())
+            acc.finalize()
         }
         BoundExpr::Unary { op, expr } => {
             let v = eval_expr_in_group(expr, group_rows)?;
@@ -459,12 +642,7 @@ fn eval_expr_in_group(expr: &BoundExpr, group_rows: &[ScopeRows]) -> Result<Valu
         BoundExpr::Binary { left, op, right } => {
             let l = eval_expr_in_group(left, group_rows)?;
             let r = eval_expr_in_group(right, group_rows)?;
-            let wrapped = BoundExpr::Binary {
-                left: Box::new(BoundExpr::Literal(l)),
-                op: *op,
-                right: Box::new(BoundExpr::Literal(r)),
-            };
-            eval_expr(&wrapped, &Vec::new())
+            eval_binary_values(*op, l, left.affinity(), r, right.affinity())
         }
         BoundExpr::IsNull { expr, negated } => {
             let v = eval_expr_in_group(expr, group_rows)?;
@@ -484,7 +662,35 @@ fn eval_expr_in_group(expr: &BoundExpr, group_rows: &[ScopeRows]) -> Result<Valu
 }
 ```
 
-当 `eval_expr_in_group` 遇到普通列（如 `SELECT dept, COUNT(*) ... GROUP BY dept` 中的 `dept`）时，落入 `other` 分支，取组内第一行 `group_rows.first()` 求值——因为同一组内所有行的分组键都相等，这与 SQLite 的“非聚合列取组内代表行”语义完美吻合。
+当 `eval_expr_in_group` 遇到普通列（如 `SELECT dept, COUNT(*) ... GROUP BY dept` 中的 `dept`）时，落入 `other` 分支，取组内第一行 `group_rows.first()` 求值——这是普通分组键等值时的代表行取值策略。对于不参与分组的裸列，SQLite 有特殊的 MIN/MAX 选行规则及其他未指定情况，本书不保证完全兼容。组内二元表达式调用同一个 eval_binary_values，并传入原绑定树携带的亲和性，而不再将两端错误地转换成无亲和性的字面量。
+
+
+### V3 回归：GROUP BY 的数字是输出列序号
+
+`GROUP BY 1` 中的整数不是每行相同的常量 1，而是**展开星号投影之后**的第一个结果列。旧 Binder 直接把它绑定成 `BoundExpr::Literal(1)`，所有记录自然被归为同组。解决问题的地方不是排序器，而是绑定器：在生成关系计划前，将序号替换成目标列的完整绑定表达式；负数、零、越界序号，以及指向聚合表达式的序号，都必须在绑定阶段拒绝。
+
+- `GROUP BY 1`、`GROUP BY +1`、`GROUP BY (1)` 引用第一列。
+- `GROUP BY 1.0`、`GROUP BY TRUE`、`GROUP BY 1+0` 是普通常量表达式。
+- GROUP BY 中输入列名称优先于同名输出别名；ORDER BY 的简单输出别名有优先权；HAVING 可引用输出别名。
+- GROUP BY、WHERE、JOIN ON 中禁止聚合调用；聚合参数内不能再嵌套聚合函数。HAVING 本身不把非聚合查询变成聚合查询。
+
+对应完整实现见 `src/sql/binder.rs` 的 `result_position`、`bind_result_term`；执行器不会重新解释整数含义。
+
+```sql
+CREATE TABLE t(a INTEGER,b INTEGER);
+INSERT INTO t VALUES(1,2),(2,2),(1,3);
+SELECT a, COUNT(*) FROM t GROUP BY 1 ORDER BY a;
+-- 1|2
+-- 2|1
+SELECT a AS x, COUNT(*) AS c FROM t GROUP BY x + 0 HAVING c > 1;
+-- 1|2
+SELECT a, COUNT(*) FROM t GROUP BY 2;
+-- SQLite: aggregate functions are not allowed in the GROUP BY clause
+```
+
+```bash
+cargo test --offline --locked --test numeric_v3 group_by_result_positions_and_aliases_follow_sqlite
+```
 
 ---
 
@@ -677,7 +883,7 @@ cargo test --test acceptance_review sort_by_aggregate -- --nocapture
 | :---: | :--- | :--- |
 | **I-19.1** | `EphemeralSorter` 必须严格使用 `compare_storage_values` 并按列独立反转 `DESC` | `src/vdbe/sorter.rs` |
 | **I-19.2** | 无 `GROUP BY` 空表恒返回 1 行；有 `GROUP BY` 空表恒返回 0 行 | `src/vdbe/vm.rs` |
-| **I-19.3** | `SUM` 遇到全 `NULL` 返回 `NULL`，整数溢出平滑升级为 `Real` 绝不 panic | `src/vdbe/aggregate.rs` |
+| **I-19.3** | `SUM` 遇到全 `NULL` 返回 `NULL`，纯整数溢出返回错误，REAL 输入切换近似路径且绝不 panic | `src/vdbe/aggregate.rs` |
 | **I-19.4** | 聚合查询的 `ORDER BY` 表达式必须在 `AggBufEval` 内随每组切片同步求值 | `src/vdbe/compiler.rs`, `src/vdbe/vm.rs` |
 | **I-19.5** | `LIMIT / OFFSET` 永远在 `DISTINCT` 和 `ORDER BY` 之后执行，并在达到上限时立刻停机 | `src/vdbe/compiler.rs`, `src/vdbe/vm.rs` |
 
@@ -692,12 +898,12 @@ cargo test --test acceptance_review sort_by_aggregate -- --nocapture
 3. **`COUNT(DISTINCT col)` 支持**：目前 `Accumulator` 支持 `COUNT(*)` 和 `COUNT(col)`。请尝试在 AST、Binder 和 `Accumulator::Count` 中增加 `distinct: bool` 标志，使其正确支持 `SELECT dept, COUNT(DISTINCT user_id) FROM orders GROUP BY dept;`（提示：去重集合同样不能用 `HashSet<Value>`，思考为什么？）。
 4. **Top-N 堆排序优化**：当查询为 `SELECT * FROM logs ORDER BY ts DESC LIMIT 10` 时，目前 `EphemeralSorter` 会把全部 $N$ 行排序（$O(N \log N)$），再由 `LimitCheck` 截断前 10 行。如果把 `limit + offset` 传入 `EphemeralSorter`，改用大小为 $K = \text{limit} + \text{offset}$ 的有界二叉堆，空间复杂度和时间复杂度各能降到多少？
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch19-sort-aggregate`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch19-sort-aggregate`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch19-sort-aggregate
+git switch --detach v3-ch19-sort-aggregate
 cargo test --offline --locked --test chapter_19
 ```
 
@@ -737,6 +943,29 @@ fn group_sort_count() {
     let mut vm = Vm::new(p, &reader);
     assert_eq!(vm.run().unwrap().to_sqlite_list(), "1|1\n2|2");
 }
+
+#[test]
+fn group_by_ordinal_and_sum_overflow() {
+    let f = NamedTempFile::new().unwrap();
+    assert!(Command::new("sqlite3").arg(f.path()).arg("CREATE TABLE a(x); INSERT INTO a VALUES(2),(1),(2); CREATE TABLE b(v); INSERT INTO b VALUES(9223372036854775807),(1);").status().unwrap().success());
+    let reader = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&reader).unwrap();
+    let query = |sql: &str| {
+        let Statement::Select(q) = parse_one_statement(sql).unwrap() else {
+            panic!()
+        };
+        let bound = bind_select(&cat, &q).unwrap();
+        let plan = build_physical_plan(&cat, &bound);
+        Vm::new(compile_plan_to_bytecode(&plan, bound.tables.len()), &reader).run()
+    };
+    assert_eq!(
+        query("SELECT x,count(*) FROM a GROUP BY 1 ORDER BY x")
+            .unwrap()
+            .to_sqlite_list(),
+        "1|1\n2|2"
+    );
+    assert!(query("SELECT sum(v) FROM b").is_err());
+}
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

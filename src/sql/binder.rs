@@ -128,6 +128,7 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
                 alias,
             });
             let on = bind_expr(&tables, &jc.on)?;
+            reject_aggregate(&on, "JOIN ON")?;
             joins.push(BoundJoin {
                 kind: jc.kind,
                 right_scope: scope_idx,
@@ -136,8 +137,9 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
         }
     }
 
-    let mut has_aggregate = !stmt.group_by.is_empty() || stmt.having.is_some();
+    let mut has_aggregate = !stmt.group_by.is_empty();
     let mut projection = Vec::new();
+    let mut aliases = Vec::new();
 
     for item in &stmt.projection {
         match item {
@@ -184,6 +186,9 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
                     has_aggregate = true;
                 }
                 let col_name = alias.clone().unwrap_or_else(|| format_expr_name(expr));
+                if let Some(alias) = alias {
+                    aliases.push((alias.clone(), bound.clone()));
+                }
                 projection.push((col_name, bound));
             }
         }
@@ -192,36 +197,39 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
     let filter = stmt
         .filter
         .as_ref()
-        .map(|e| bind_expr(&tables, e))
+        .map(|e| bind_expr_with_aliases(&tables, e, &aliases))
         .transpose()?;
+    if let Some(filter) = &filter {
+        reject_aggregate(filter, "WHERE")?;
+    }
     let group_by: Vec<BoundExpr> = stmt
         .group_by
         .iter()
-        .map(|e| bind_expr(&tables, e))
+        .map(|e| {
+            let bound = bind_result_term(&tables, e, &projection, &aliases, "GROUP BY")?;
+            reject_aggregate(&bound, "GROUP BY")?;
+            Ok(bound)
+        })
         .collect::<Result<_>>()?;
+    // HAVING alone does not make SELECT an aggregate query.
+    if stmt.having.is_some() && !has_aggregate {
+        return Err(Error::Execution(
+            "HAVING clause on a non-aggregate query".into(),
+        ));
+    }
     let having = stmt
         .having
         .as_ref()
-        .map(|e| bind_expr(&tables, e))
+        .map(|e| bind_expr_with_aliases(&tables, e, &aliases))
         .transpose()?;
     let order_by: Vec<(BoundExpr, SortOrder)> = stmt
         .order_by
         .iter()
         .map(|o| {
-            let bound_expr = if let Expr::Literal(Value::Integer(pos)) = &o.expr {
-                let idx = usize::try_from(*pos).ok().and_then(|p| p.checked_sub(1));
-                match idx.and_then(|i| projection.get(i)) {
-                    Some((_, proj_expr)) => proj_expr.clone(),
-                    None => {
-                        return Err(Error::Schema(format!(
-                            "ORDER BY term out of range (1..={}): {pos}",
-                            projection.len()
-                        )));
-                    }
-                }
-            } else {
-                bind_expr(&tables, &o.expr)?
-            };
+            let bound_expr = bind_result_term(&tables, &o.expr, &projection, &aliases, "ORDER BY")?;
+            if !has_aggregate {
+                reject_aggregate(&bound_expr, "ORDER BY on a non-aggregate query")?;
+            }
             Ok((bound_expr, o.order))
         })
         .collect::<Result<_>>()?;
@@ -261,8 +269,76 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
 }
 
 pub fn bind_expr(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
+    bind_expr_with_aliases(tables, expr, &[])
+}
+
+/// Only integer literals (and their signed forms) denote result column
+/// positions. Boolean, real and computed expressions remain ordinary keys.
+fn result_position(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Literal(Value::Integer(pos)) => Some(*pos),
+        Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+        } => result_position(expr),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => result_position(expr)?.checked_neg(),
+        _ => None,
+    }
+}
+
+fn reject_aggregate(expr: &BoundExpr, context: &str) -> Result<()> {
+    if expr_contains_agg(expr) {
+        Err(Error::Execution(format!(
+            "aggregate functions not allowed in {context}"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn bind_result_term(
+    tables: &[BoundTable],
+    expr: &Expr,
+    projection: &[(String, BoundExpr)],
+    aliases: &[(String, BoundExpr)],
+    clause: &str,
+) -> Result<BoundExpr> {
+    if let Some(pos) = result_position(expr) {
+        let idx = usize::try_from(pos).ok().and_then(|p| p.checked_sub(1));
+        return idx
+            .and_then(|i| projection.get(i))
+            .map(|(_, expr)| expr.clone())
+            .ok_or_else(|| {
+                Error::Schema(format!(
+                    "{clause} term out of range (1..={}): {pos}",
+                    projection.len()
+                ))
+            });
+    }
+    // SQLite ORDER BY prefers a plain output alias over an equally named
+    // input column. GROUP BY/HAVING resolve input columns first.
+    if clause == "ORDER BY"
+        && let Expr::Column { table: None, name } = expr
+        && let Some((_, aliased)) = aliases
+            .iter()
+            .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+    {
+        return Ok(aliased.clone());
+    }
+    bind_expr_with_aliases(tables, expr, aliases)
+}
+
+fn bind_expr_with_aliases(
+    tables: &[BoundTable],
+    expr: &Expr,
+    aliases: &[(String, BoundExpr)],
+) -> Result<BoundExpr> {
     match expr {
         Expr::Literal(v) => Ok(BoundExpr::Literal(v.clone())),
+        Expr::Boolean(v) => Ok(BoundExpr::Literal(Value::Integer(i64::from(*v)))),
         Expr::Column { table, name } => {
             if let Some(tname) = table {
                 let bt = tables
@@ -281,7 +357,11 @@ pub fn bind_expr(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
                     }
                 }
                 match matches.len() {
-                    0 => Err(Error::Schema(format!("no such column: {name}"))),
+                    0 => aliases
+                        .iter()
+                        .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+                        .map(|(_, expr)| expr.clone())
+                        .ok_or_else(|| Error::Schema(format!("no such column: {name}"))),
                     1 => Ok(matches.into_iter().next().unwrap()),
                     _ => Err(Error::Schema(format!("ambiguous column name: {name}"))),
                 }
@@ -289,23 +369,28 @@ pub fn bind_expr(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
         }
         Expr::Unary { op, expr } => Ok(BoundExpr::Unary {
             op: *op,
-            expr: Box::new(bind_expr(tables, expr)?),
+            expr: Box::new(bind_expr_with_aliases(tables, expr, aliases)?),
         }),
         Expr::Binary { left, op, right } => Ok(BoundExpr::Binary {
-            left: Box::new(bind_expr(tables, left)?),
+            left: Box::new(bind_expr_with_aliases(tables, left, aliases)?),
             op: *op,
-            right: Box::new(bind_expr(tables, right)?),
+            right: Box::new(bind_expr_with_aliases(tables, right, aliases)?),
         }),
         Expr::IsNull { expr, negated } => Ok(BoundExpr::IsNull {
-            expr: Box::new(bind_expr(tables, expr)?),
+            expr: Box::new(bind_expr_with_aliases(tables, expr, aliases)?),
             negated: *negated,
         }),
         Expr::FuncCall {
             name,
             wildcard,
             args,
-            ..
+            distinct,
         } => {
+            if *distinct {
+                return Err(Error::UnsupportedFeature(
+                    "DISTINCT inside aggregate arguments".into(),
+                ));
+            }
             let func = AggFuncKind::from_name(name)
                 .ok_or_else(|| Error::Execution(format!("unknown SQL function: {name}")))?;
             if *wildcard {
@@ -326,10 +411,12 @@ pub fn bind_expr(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
                     args.len()
                 )));
             }
+            let arg = bind_expr_with_aliases(tables, &args[0], aliases)?;
+            reject_aggregate(&arg, "another aggregate argument")?;
             Ok(BoundExpr::AggCall {
                 func,
                 wildcard: false,
-                arg: Some(Box::new(bind_expr(tables, &args[0])?)),
+                arg: Some(Box::new(arg)),
             })
         }
     }

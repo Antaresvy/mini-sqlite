@@ -140,22 +140,31 @@ impl Database {
             let _ = recover_hot_journal(main_db.as_ref(), journal_storage.as_ref())?;
         }
 
-        // 2. Ensure Page 1 is initialized & validated via Pager.
-        let pager = Pager::open(Arc::clone(&main_db))?;
-        let main_db_pages = pager.page_count();
+        // 2. Recover WAL first, using only the count of complete main pages.
+        // The physical main file may contain Page 1 from a newer checkpoint
+        // without the file extension referenced by that header.
+        let physical_pages = u32::try_from(main_db.len()? / PAGE_SIZE as u64)
+            .map_err(|_| Error::Corrupt("main page count exceeds u32".into()))?;
         let main_cache = Arc::new(MainDbCache::new(512));
         let wal_cache = Arc::new(WalFrameCache::new(512));
-        // Seed root page into shared main cache.
-        main_cache.put_clean(PageId::ROOT, pager.read_page(PageId::ROOT)?);
-
-        // 3. Open/recover WAL engine (replays committed frames, truncates torn tail).
         let wal = Arc::new(WalEngine::open(
             Arc::clone(&main_db),
             Arc::clone(&wal_storage),
             Arc::clone(&main_cache),
             Arc::clone(&wal_cache),
-            main_db_pages,
+            physical_pages,
         )?);
+
+        // 3. With a committed WAL, validate the merged view rather than the
+        // (possibly torn/incomplete) standalone file. Otherwise retain the
+        // strict Pager path, including initialization of an empty database.
+        if wal.committed_frame() > 0 {
+            wal.validate_recovered_overlay()?;
+        } else {
+            let pager = Pager::open(Arc::clone(&main_db))?;
+            main_cache.put_clean(PageId::ROOT, pager.read_page(PageId::ROOT)?);
+            wal.sync_main_db_pages(pager.page_count());
+        }
 
         // 4. Fail-safe: validate sqlite_schema compatibility right on open.
         {
@@ -640,11 +649,25 @@ fn apply_dml_or_ddl(tx: &mut WriteTransaction, stmt: &Statement) -> Result<()> {
 }
 
 fn exec_create_table(tx: &mut WriteTransaction, stmt: &CreateTableStmt) -> Result<()> {
+    if tx
+        .catalog
+        .indexes
+        .iter()
+        .any(|i| i.name.eq_ignore_ascii_case(&stmt.name))
+    {
+        return Err(Error::Schema(format!("index {} already exists", stmt.name)));
+    }
     if tx.catalog.find_table(&stmt.name).is_some() {
         if stmt.if_not_exists {
             return Ok(());
         }
         return Err(Error::Schema(format!("table {} already exists", stmt.name)));
+    }
+    if stmt.name.to_ascii_lowercase().starts_with("sqlite_") || stmt.columns.is_empty() {
+        return Err(Error::Schema(format!(
+            "invalid user table definition: {}",
+            stmt.name
+        )));
     }
     let mut seen_cols = HashSet::new();
     let pk_count = stmt.columns.iter().filter(|c| c.primary_key).count();
@@ -684,6 +707,14 @@ fn exec_create_table(tx: &mut WriteTransaction, stmt: &CreateTableStmt) -> Resul
 }
 
 fn exec_create_index(tx: &mut WriteTransaction, stmt: &CreateIndexStmt) -> Result<()> {
+    let table = tx
+        .catalog
+        .find_table(&stmt.table_name)
+        .ok_or_else(|| Error::Schema(format!("no such table: {}", stmt.table_name)))?
+        .clone();
+    if tx.catalog.find_table(&stmt.name).is_some() {
+        return Err(Error::Schema(format!("table {} already exists", stmt.name)));
+    }
     if tx
         .catalog
         .indexes
@@ -695,11 +726,20 @@ fn exec_create_index(tx: &mut WriteTransaction, stmt: &CreateIndexStmt) -> Resul
         }
         return Err(Error::Schema(format!("index {} already exists", stmt.name)));
     }
-    let table = tx
-        .catalog
-        .find_table(&stmt.table_name)
-        .ok_or_else(|| Error::Schema(format!("no such table: {}", stmt.table_name)))?
-        .clone();
+    if stmt.name.to_ascii_lowercase().starts_with("sqlite_") || stmt.columns.is_empty() {
+        return Err(Error::Schema(format!(
+            "invalid user index definition: {}",
+            stmt.name
+        )));
+    }
+    for (name, _) in &stmt.columns {
+        if table.find_column(name).is_none() {
+            return Err(Error::Schema(format!(
+                "no such column: {}.{name}",
+                table.name
+            )));
+        }
+    }
 
     let root = init_empty_index_root(tx)?;
     let schema_rowid = max_table_rowid(tx, PageId::ROOT)?
@@ -744,10 +784,20 @@ fn exec_drop_table(tx: &mut WriteTransaction, name: &str, if_exists: bool) -> Re
     let indexes: Vec<_> = tx.catalog.indexes_for_table(&table.name).cloned().collect();
     for ix in &indexes {
         free_index_btree(tx, ix.root_page)?;
-        table_btree_delete(tx, PageId::ROOT, ix.schema_rowid)?;
+        if !table_btree_delete(tx, PageId::ROOT, ix.schema_rowid)? {
+            return Err(Error::Corrupt(format!(
+                "missing schema row for index '{}'",
+                ix.name
+            )));
+        }
     }
     free_table_btree(tx, table.root_page)?;
-    table_btree_delete(tx, PageId::ROOT, table.schema_rowid)?;
+    if !table_btree_delete(tx, PageId::ROOT, table.schema_rowid)? {
+        return Err(Error::Corrupt(format!(
+            "missing schema row for table '{}'",
+            table.name
+        )));
+    }
     tx.header_mut().schema_cookie = tx.header().schema_cookie.wrapping_add(1);
     tx.catalog = Catalog::load(tx)?;
     Ok(())

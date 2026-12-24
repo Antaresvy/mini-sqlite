@@ -18,9 +18,9 @@
 如果一个开发者带着“B+Tree 思维定势”去写索引游标或分裂逻辑，会产生三个灾难性后果：
 1. **静默丢数据**：游标只扫描 `0x0A` 叶子页，直接漏掉所有躺在 `0x02` 内节点里的索引项！对一张 1000 行的表建索引后，`SELECT v FROM b WHERE v >= 1` 可能只扫出 998 行，凭空消失 2 行！
 2. **分裂产生重复键或破坏格式**：如果像 B+Tree 那样分裂时把 pivot 键“复制”一份留在线上叶子页里、再提升一份到内节点，不仅违反 SQLite 磁盘格式（官方 `sqlite3 PRAGMA integrity_check` 直接报错），还会导致 `UNIQUE` 索引和范围扫描全部错乱。
-3. **删除内节点键破坏树结构**：当被 `DELETE` 或 `UPDATE` 删掉的恰好是某个 `0x02` 内节点里的索引项时，你不能简单删掉这个 Cell（那会让它的 `left_child` 变成孤儿子树），必须像经典 B-Tree 教科书那样，从左子树提取最大前驱（Predecessor）顶替上来！
+3. **删除内节点键破坏树结构**：当被 `DELETE` 或 `UPDATE` 删掉的恰好是某个 `0x02` 内节点里的索引项时，你不能简单删掉这个 Cell（那会让它的 `left_child` 变成孤儿子树），应先评估左子树最大前驱或右子树最小后继是否可安全搬移；若两侧都无法安全替换，则在同一事务内进行保守重建。
 
-本章将深入 `src/storage/btree/index.rs` 的每一处精妙实现，配合官方 `sqlite3` 的 1000 行实测证据（`interior > 0 && leaf + interior == 1000`），彻底吃透 Index B-Tree 的编码、显式栈中序遍历、无重复提升分裂、前驱替换删除与复合 `DESC` 键比较。
+本章将深入 `src/storage/btree/index.rs` 的每一处精妙实现，配合官方 `sqlite3` 的 1000 行实测证据（`interior > 0 && leaf + interior == 1000`），彻底吃透 Index B-Tree 的编码、显式栈中序遍历、无重复提升分裂、前驱/后继安全替换及保守重建与复合 `DESC` 键比较。
 
 ---
 
@@ -41,7 +41,7 @@
 | 内联溢出阈值（4096B 页） | `X = U - 35 = 4061` 字节 | `X = ((U - 12) * 64 / 255) - 23 = 1002` 字节（保证每页至少放 4 个 Cell） |
 | 顺序遍历方式 | 只需依次访问所有 `0x0D` 叶子 | **必须做严格中序遍历**：`left_child -> cell[i] -> right_neighbor` |
 | 分裂提升策略 | 复制最大键作路由分隔符 | **移动（Move）**中间 Cell body 到父 `0x02` 节点，绝不重复 |
-| 删除内节点键 | 无需删除（数据只在叶子） | **前驱替换（`pop_rightmost_entry`）**从左子树最右叶提取最大项顶替 |
+| 删除内节点键 | 无需删除（数据只在叶子） | **安全前驱或后继替换**；若源叶将空或父页装不下则重新组织索引树 |
 
 > **💡 SQLite 内核揭秘：为什么 SQLite 刻意把 Index 做成经典 B-Tree 而不是 B+Tree？**  
 > 原因极其务实：**节省存储空间与 I/O**。Table B+Tree 的路由键只是一个 1～9 字节的整数 `rowid`，在 `0x05` 内节点中复制一份几乎没有成本。但二级索引的键可能是长达几百字节的字符串或复合列组合！如果采用 B+Tree 在每一层内节点都把完整索引键再复制一份，索引文件体积会显著膨胀，且内节点扇出（Fan-out）下降。采用经典 B-Tree 将索引记录直接留在 `0x02` 内节点（且不重复存储），既消除了冗余拷贝，又让热点上层键在下降途中就能直接命中！
@@ -235,256 +235,443 @@ fn advance_after_current(&mut self, reader: &impl PageReader) -> Result<bool> {
 来看 `seek_prefix` 的完整实现（`src/storage/btree/index.rs` 第 107-189 行）：
 
 ```rust
-// src/storage/btree/index.rs (第 107-189 行)
-pub fn seek_prefix(
-    &mut self,
-    reader: &impl PageReader,
-    key_prefix: &[Value],
-    inclusive: bool,
-) -> Result<bool> {
-    self.stack.clear();
-    self.visited_pages.clear();
-    self.exhausted = false;
-
-    let mut cur_id = self.root_page;
-    loop {
-        self.push_guard(cur_id)?;
-        let buf = reader.read_page(cur_id)?;
-        let view = parse_index_page(cur_id, &buf)?;
-        let page_type = view.page_type();
-        let count = view.cell_count();
-
-        // 在当前页内二分查找第一个满足 `cell_prefix >= (或 >) key_prefix` 的下标
-        let mut lo = 0u16;
-        let mut hi = count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let payload = match page_type {
-                BtreePageType::IndexLeaf => {
-                    IndexLeafCellRef::parse(view.cell_slice_from_offset(mid)?)?
-                        .read_full_payload(reader)?
-                }
-                BtreePageType::IndexInterior => {
-                    IndexInteriorCellRef::parse(view.cell_slice_from_offset(mid)?)?
-                        .read_full_payload(reader)?
-                }
-                _ => unreachable!(),
-            };
-            let (vals, _) = decode_index_key(&payload)?;
-            let prefix_len = key_prefix.len().min(vals.len());
-            let ord = compare_index_key_slices(
-                &vals[..prefix_len],
-                key_prefix,
-                &self.orders,
-                Collation::Binary,
-            );
-            let go_right = if inclusive {
-                ord == Ordering::Less
-            } else {
-                ord != Ordering::Greater
-            };
-            if go_right {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
+// IndexBtreeCursor::seek_prefix (src/storage/btree/index.rs)
+    pub fn seek_prefix(
+        &mut self,
+        reader: &impl PageReader,
+        key_prefix: &[Value],
+        inclusive: bool,
+    ) -> Result<bool> {
+        if key_prefix.len() > self.orders.len() {
+            return Err(Error::Execution(
+                "index seek prefix exceeds indexed columns".into(),
+            ));
         }
+        self.stack.clear();
+        self.visited_pages.clear();
+        self.exhausted = false;
 
-        if page_type == BtreePageType::IndexLeaf {
-            self.stack.push(IndexStackFrame {
-                page_id: cur_id,
-                buf,
-                page_type,
-                cell_count: count,
-                slot_idx: lo,
-            });
-            if lo >= count {
-                // 该叶子页所有键都小于目标前缀：向上回溯，自动落到右侧父内节点 Cell 上！
-                return self.advance_after_current(reader);
+        let mut cur_id = self.root_page;
+        loop {
+            self.push_guard(cur_id)?;
+            let buf = reader.read_page(cur_id)?;
+            let view = parse_index_page(cur_id, &buf)?;
+            let page_type = view.page_type();
+            let count = view.cell_count();
+
+            // Binary search for first cell where `cell_prefix >= (or >) key_prefix`.
+            let mut lo = 0u16;
+            let mut hi = count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let payload = match page_type {
+                    BtreePageType::IndexLeaf => {
+                        IndexLeafCellRef::parse(view.cell_slice_from_offset(mid)?)?
+                            .read_full_payload(reader)?
+                    }
+                    BtreePageType::IndexInterior => {
+                        IndexInteriorCellRef::parse(view.cell_slice_from_offset(mid)?)?
+                            .read_full_payload(reader)?
+                    }
+                    _ => unreachable!(),
+                };
+                let (vals, _) = decode_index_key(&payload)?;
+                if vals.len() != self.orders.len() {
+                    return Err(Error::Corrupt("index key arity mismatch in seek".into()));
+                }
+                let prefix_len = key_prefix.len();
+                let ord = compare_index_key_slices(
+                    &vals[..prefix_len],
+                    key_prefix,
+                    &self.orders,
+                    Collation::Binary,
+                );
+                let go_right = if inclusive {
+                    ord == Ordering::Less
+                } else {
+                    ord != Ordering::Greater
+                };
+                if go_right {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
             }
-            return Ok(true);
-        } else {
-            let next_child = if lo < count {
-                IndexInteriorCellRef::parse(view.cell_slice_from_offset(lo)?)?.left_child
+
+            if page_type == BtreePageType::IndexLeaf {
+                self.stack.push(IndexStackFrame {
+                    page_id: cur_id,
+                    buf,
+                    page_type,
+                    cell_count: count,
+                    slot_idx: lo,
+                });
+                if lo >= count {
+                    return self.advance_after_current(reader);
+                }
+                return Ok(true);
             } else {
-                view.right_most_child().unwrap()
-            };
-            self.stack.push(IndexStackFrame {
-                page_id: cur_id,
-                buf,
-                page_type,
-                cell_count: count,
-                slot_idx: lo,
-            });
-            cur_id = next_child;
+                let next_child = if lo < count {
+                    IndexInteriorCellRef::parse(view.cell_slice_from_offset(lo)?)?.left_child
+                } else {
+                    view.right_most_child().unwrap()
+                };
+                self.stack.push(IndexStackFrame {
+                    page_id: cur_id,
+                    buf,
+                    page_type,
+                    cell_count: count,
+                    slot_idx: lo,
+                });
+                cur_id = next_child;
+            }
         }
     }
-}
 ```
 
 同时，每次压栈前 `push_guard` 都会检查 `stack.len() >= MAX_BTREE_DEPTH` 以及 `visited_pages.insert(pid)`，防止恶意损坏的磁盘文件通过制造页指针环路让数据库陷入死循环。
 
 ---
 
-## 16.5 插入分裂（无重复提升）与删除（内节点前驱替换）
+## 16.5 插入与删除：以完整索引键次序和页所有权为核心
 
-### 16.5.1 插入分裂：`partition_index_leaf_promote` 与移动语义
+本章初稿只演示“分裂时移动中间键”和“删除时前驱替换”，但第四轮实机验收揭示了隐藏前提：移动记录必须同时满足源节点仍有记录、目标页能容纳新记录、记录和溢出链恰好存在一份。任何一条不成立，都不能返回成功。
 
-向 Index B-Tree 插入新项时，除了在叶子页和内节点上检查 `UNIQUE` 约束（注意 SQL 标准：`NULL` 与 `NULL` 互不冲突，因此只有 `has_no_nulls(&full_key[..prefix_len])` 时才触发 `UNIQUE` 冲突！），最关键的区别发生在**叶子页溢出分裂**时。
+### 16.5.1 唯一性检查先于插入
 
-看 `partition_index_leaf_promote`（`src/storage/btree/index.rs` 第 666-712 行）：
+假设表中已有 `(k=333,rowid=333)`，它恰好是根内节点的真实记录。准备插入 `(k=333,rowid=1001)`。完整键比较结果为“大于”，于是按旧算法向右子树下降；旧实现只检查将要访问的下一个内节点键，却漏掉刚跨过的前一个键。右侧叶子完全可能没有 `333`——该真实记录已移动到父节点。这样两个不同 rowid 相同 k 的记录都被插入，破坏 SQL UNIQUE。
+
+修订版在分配任何溢出页之前，用索引列前缀做全树 lower bound 的独立检查：
+
+- 对有 k 列的索引，查询前缀只包含这 k 列；rowid 只用来唯一标识物理条目，不参与唯一约束。
+- `seek_prefix` 沿着根到叶做 lower bound 二分。若落点叶页没有满足条件的记录，游标向上回溯，访问真实的内节点键。它并不要求索引键必须出现在叶子。
+- 找到第一项大于等于待插前缀后，判断索引列按对应 ASC/DESC、存储类比较规则是否相等。由于中序序列有序，相同前缀天然形成连续区间，检查第一个足够；无需扫完整棵树。
+- 若任一索引列为 NULL，SQLite 的 UNIQUE 不把这些 NULL 当成相等约束；可以保存多条相同的含 NULL 组合。物理完整键仍应严格递增。
+
+以下为当前已编译的实际入口：
 
 ```rust
-// src/storage/btree/index.rs (第 666-712 行)
+pub fn index_btree_insert(
+    tx: &mut impl PageWriter,
+    root_page: PageId,
+    cols: &[Value],
+    rowid: RowId,
+    orders: &[SortOrder],
+    unique: bool,
+) -> Result<()> {
+    if cols.len() != orders.len() {
+        return Err(Error::Corrupt(
+            "index key arity disagrees with index metadata".into(),
+        ));
+    }
+
+    // UNIQUE compares only indexed columns, not rowid. Lower-bound search
+    // across the whole B-Tree visits an interior pivot as well as its leaves.
+    // Do this before allocating any overflow pages for the new record.
+    if unique && has_no_nulls(cols) {
+        let mut cursor = IndexBtreeCursor::new(root_page, orders.to_vec());
+        if cursor.seek_prefix(tx, cols, true)? {
+            let (existing, _) = cursor.current_entry(tx)?;
+            if existing.len() != cols.len() {
+                return Err(Error::Corrupt("index key arity mismatch".into()));
+            }
+            if compare_index_key_slices(&existing, cols, orders, Collation::Binary)
+                == Ordering::Equal
+            {
+                return Err(Error::Constraint(
+                    "UNIQUE constraint failed on index".into(),
+                ));
+            }
+        }
+    }
+
+    let mut full_key = cols.to_vec();
+    full_key.push(Value::Integer(rowid.get()));
+    let encoded_payload = encode_record(&full_key)?;
+    let new_leaf_body = encode_index_leaf_cell(tx, &encoded_payload)?;
+    insert_raw_entry(tx, root_page, &full_key, &new_leaf_body, orders)
+}
+```
+
+这样拒绝重复值时尚未分配溢出页，也就不会在普通约束失败中制造泄漏。后续分配和写入仍需处于 `StatementGuard` 中：它承担 I/O 失败或页重排失败后的回滚职责。
+
+### 16.5.2 字节平衡，而非数量中位数
+
+对于页容量为 4096 字节的索引，任意记录的 local payload 不超过 1002 字节，超过阈值的余量进入 overflow；索引叶 Cell 还包括 payload 长度 varint、可能的溢出指针，以及页槽位开销。内节点格式再附加 4 字节左孩子指针。单纯按 Cell 数量一刀切，可能使其中一页的字节数超过容量。
+
+本次修订利用每次插入最多新增一个提升键、单个 Cell local 尺寸受限的前提，枚举所有非边缘 pivot，检查左右页面的实际字节成本；选出同时能容纳、平衡程度最好的 pivot。找不到合法 pivot 就返回错误（不能写入半成品）。
+
+```rust
+fn choose_split_pivot(bodies: &[Bytes], page_type: BtreePageType) -> Result<usize> {
+    let ptr_bytes = if page_type == BtreePageType::IndexInterior {
+        4
+    } else {
+        0
+    };
+    let capacity = crate::storage::io::PAGE_SIZE - page_type.header_size();
+    let cost = |body: &Bytes| 2 + cell_slot_footprint(body.len() + ptr_bytes);
+    let total: usize = bodies.iter().map(cost).sum();
+    let mut left = 0usize;
+    let mut best: Option<(usize, usize)> = None;
+    for (i, body) in bodies.iter().enumerate() {
+        let pivot_cost = cost(body);
+        let right = total - left - pivot_cost;
+        if i > 0 && i + 1 < bodies.len() && left <= capacity && right <= capacity {
+            let imbalance = left.abs_diff(right);
+            if best.is_none_or(|(old, _)| imbalance < old) {
+                best = Some((imbalance, i));
+            }
+        }
+        left += pivot_cost;
+    }
+    best.map(|(_, i)| i)
+        .ok_or_else(|| Error::Corrupt("no legal byte-balanced index split".into()))
+}
+
 fn partition_index_leaf_promote(cells: &[Bytes]) -> Result<(Vec<Vec<Bytes>>, Vec<Bytes>)> {
-    let max_cap = crate::storage::io::PAGE_SIZE - BtreePageType::IndexLeaf.header_size();
-    if cells.len() >= 3 {
-        let mid = cells.len() / 2;
-        let left = &cells[..mid];       // 0 .. mid-1
-        let right = &cells[mid + 1..];  // mid+1 .. len-1（注意：跳过 mid！）
-        let l_cost: usize = left.iter().map(|b| 2 + cell_slot_footprint(b.len())).sum();
-        let r_cost: usize = right.iter().map(|b| 2 + cell_slot_footprint(b.len())).sum();
-        if l_cost <= max_cap && r_cost <= max_cap {
-            return Ok((
-                vec![left.to_vec(), right.to_vec()],
-                vec![cells[mid].clone()], // cells[mid] 被直接“移动”提升到父 0x02 节点！
+    let mid = choose_split_pivot(cells, BtreePageType::IndexLeaf)?;
+    Ok((
+        vec![cells[..mid].to_vec(), cells[mid + 1..].to_vec()],
+        vec![cells[mid].clone()],
+    ))
+}
+```
+
+`cells[..mid]` 留在左孙页，`cells[mid+1..]` 留在右孙页，而 `cells[mid]` 只被移动至父节点。父节点装不下时同样应用字节平衡策略，但成本还计入每条内节点 Cell 的 4 字节孩子指针。这个版次的索引分裂使用合法的两路分裂，不要与第 9 章的表树多路变长分裂混淆。库中保留向量形式的分裂结果接口，当前每次索引分裂实际提升一项。
+
+### 16.5.3 删除内节点键：先证明能够安全移动
+
+旧删除实现有两个非常危险的分支：当目标处于内节点而左子树最右叶已经为空时，返回 `Ok(false)`；当替换记录导致父页超容量时，仍返回成功，尽管源叶已经失去前驱。若上层 DML 继续删除表记录，索引中留下真实的旧键或失去替换键。1000 行的官方 SQLite 索引删除全部表行后，仍有两个内节点键，这是实际复现而非假设。
+
+新版采用两层策略：
+
+1. 普通叶删除：非根叶移除后仍有记录，就重写该叶并释放目标记录自己的 overflow；根叶允许变成空页。
+2. 内节点删除：先只读观察左子树最大前驱及右子树最小后继。候选源叶至少有两项，保证移动后不留空叶；同时计算替换后的父页 Cell 容量。优先选前驱，不合适则试后继。验证完毕才开始修改。
+3. 候选不足、替换超容量、非根叶即将变空：返回明确的“需要重建”状态，进入下一节的保守结构重排。
+4. 确认写入开始后，不因写失败而猜测另一条路线。错误上浮由 StatementGuard 回滚整个 DML；目标索引条目确实不存在时，上层也不能无视返回值继续处理。
+
+当前源码主流程（`RawIndexEntry` 持有完整解码键、原始叶 Cell body、可选 overflow 页号；`movable_extreme` 先只读查找极端叶）：
+
+```rust
+fn index_delete_local(
+    tx: &mut impl PageWriter,
+    root: PageId,
+    target: &[Value],
+    orders: &[SortOrder],
+) -> Result<DeleteOutcome> {
+    let mut page = root;
+    let mut ancestors = HashSet::new();
+    loop {
+        if ancestors.len() >= MAX_BTREE_DEPTH || !ancestors.insert(page) {
+            return Err(Error::Corrupt("index cycle/depth while deleting".into()));
+        }
+        let buf = tx.read_page(page)?;
+        let view = parse_index_page(page, &buf)?;
+        let mut entries = Vec::with_capacity(view.cell_count() as usize);
+        for i in 0..view.cell_count() {
+            let entry = read_raw_entry(tx, view.page_type(), view.cell_slice_from_offset(i)?)?;
+            if entry.key.len() != target.len() {
+                return Err(Error::Corrupt("index key arity mismatch".into()));
+            }
+            entries.push(entry);
+        }
+        let i = entries.partition_point(|e| {
+            compare_index_key_slices(&e.key, target, orders, Collation::Binary) == Ordering::Less
+        });
+        let found = i < entries.len()
+            && compare_index_key_slices(&entries[i].key, target, orders, Collation::Binary)
+                == Ordering::Equal;
+        if view.page_type() == BtreePageType::IndexLeaf {
+            if !found {
+                return Ok(DeleteOutcome::Missing);
+            }
+            if page != root && entries.len() == 1 {
+                // No empty leaf may remain attached to a parent.
+                return Ok(DeleteOutcome::Rebuild);
+            }
+            let removed = entries.remove(i);
+            write_index_leaf(tx, page, &entries)?;
+            free_overflow_chain(tx, removed.overflow)?;
+            return Ok(DeleteOutcome::Done);
+        }
+
+        let mut children = Vec::with_capacity(entries.len() + 1);
+        for j in 0..view.cell_count() {
+            children.push(IndexInteriorCellRef::parse(view.cell_slice_from_offset(j)?)?.left_child);
+        }
+        children.push(view.right_most_child().unwrap());
+        if !found {
+            page = children[i];
+            continue;
+        }
+
+        // Interior cells are real entries, not separator copies. Prefer
+        // the predecessor, then successor. Only move if the source leaf
+        // remains occupied AND the new parent cell list fits in bytes.
+        for (child, largest) in [(children[i], true), (children[i + 1], false)] {
+            let Some((leaf, mut source, k)) = movable_extreme(tx, child, largest, &ancestors)?
+            else {
+                continue;
+            };
+            let candidate = &source[k];
+            if candidate.key.len() != target.len() {
+                return Err(Error::Corrupt(
+                    "index replacement key arity mismatch".into(),
+                ));
+            }
+            let order = compare_index_key_slices(&candidate.key, target, orders, Collation::Binary);
+            if order
+                != if largest {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            {
+                return Err(Error::Corrupt("index replacement key out of order".into()));
+            }
+            let cells = entries
+                .iter()
+                .enumerate()
+                .map(|(j, e)| {
+                    encode_index_interior_cell(
+                        children[j],
+                        if j == i { &candidate.body } else { &e.body },
+                    )
+                })
+                .collect::<Vec<_>>();
+            if !cells_fit_in_page(page, BtreePageType::IndexInterior, &cells) {
+                continue;
+            }
+            // No fall-back after mutation: any write/free failure is an
+            // error, rolled back by the encompassing StatementGuard.
+            let _moved = source.remove(k);
+            write_index_leaf(tx, leaf, &source)?;
+            crate::storage::btree::balance::write_compacted_with_page1_guard(
+                tx,
+                page,
+                BtreePageType::IndexInterior,
+                children.last().copied(),
+                &cells,
+            )?;
+            free_overflow_chain(tx, entries[i].overflow)?;
+            return Ok(DeleteOutcome::Done);
+        }
+        // Both replacements unavailable (or too large) / an emptied
+        // predecessor/successor leaf would require rebalancing. The
+        // conservative teaching engine rebuilds the remaining index in
+        // the same statement, preserving the catalog's root page.
+        return Ok(DeleteOutcome::Rebuild);
+    }
+}
+```
+
+注意 `source.remove(k)` 取出的记录只是移动了存储位置，没有释放自身 overflow 页。最后释放的是被删目标原本指向的链。这条差异正是“删除”和“搬家”的页所有权边界。
+
+### 16.5.4 保守重建：解决空子树、根页收缩和超长替换
+
+工业级 SQLite 在兄弟页之间借键、合并、重新分配变长字节，并向上递归修复父页。在教学引擎中，如果局部安全前驱/后继移动不成立，使用更容易验证的全树重建兜底。它不是高性能的原地兄弟平衡算法，但保持存储格式正确及事务原子性。
+
+- 通过中序 DFS 收集完整原始 Cell body、解码键和各 overflow 指针。验证页不得重复、键必须严格递增、所有键长度一致；沿溢出链检查无别名与循环，并与 freelist 归属验证。
+- 确认目标存在，仅剔除精确的完整键。其余 body 原样保存，仍持有各自 overflow 所有权。释放原 B-Tree 非根页及被删除记录的 overflow 页；重新将原根页写成空叶（不改 `sqlite_schema.rootpage`）。
+- 用正常插入路径把剩余已编码 body 重新加入树中，必要时重新分裂。它使用同一个 allocator，释放的页可立即回收再利用。
+- 这整个过程都在调用方的 StatementGuard 内；若任何一步失败，之前写入、释放及页头修改全部回退。中途没有可读取的提交状态。
+
+```rust
+fn rebuild_without_entry(
+    tx: &mut impl PageWriter,
+    root: PageId,
+    target: &[Value],
+    orders: &[SortOrder],
+) -> Result<bool> {
+    let mut pages = HashSet::new();
+    let mut entries = Vec::new();
+    collect_raw_index(tx, root, 0, &mut pages, &mut entries)?;
+
+    // Validate all full keys and all overflow chain ownership before freeing
+    // a page. Moving raw bodies keeps surviving overflow pages allocated.
+    if entries.iter().any(|e| e.key.len() != target.len())
+        || entries.windows(2).any(|w| {
+            compare_index_key_slices(&w[0].key, &w[1].key, orders, Collation::Binary)
+                != Ordering::Less
+        })
+    {
+        return Err(Error::Corrupt(
+            "invalid key arity/order during index rebuild".into(),
+        ));
+    }
+    let mut all_occupied = pages.clone();
+    for entry in &entries {
+        let mut cur = entry.overflow;
+        while let Some(pid) = cur {
+            if !all_occupied.insert(pid) {
+                return Err(Error::Corrupt("shared/cyclic index overflow page".into()));
+            }
+            let page = tx.read_page(pid)?;
+            cur = PageId::from_be_bytes_opt(page[..4].try_into().unwrap());
+        }
+    }
+    let pos = entries.partition_point(|e| {
+        compare_index_key_slices(&e.key, target, orders, Collation::Binary) == Ordering::Less
+    });
+    if pos == entries.len()
+        || compare_index_key_slices(&entries[pos].key, target, orders, Collation::Binary)
+            != Ordering::Equal
+    {
+        return Ok(false);
+    }
+    let removed = entries.remove(pos);
+    // Deterministic page recycling (and hence deterministic physical layout).
+    for page in crate::storage::freelist::collect_freelist_pages(tx)? {
+        if all_occupied.contains(&page) {
+            return Err(Error::Corrupt(
+                "index tree or overflow page on freelist".into(),
             ));
         }
     }
-
-    // 变长记录多路分裂兜底：[g0], promoted[0], [g1], promoted[1], [g2], ...
-    let mut groups: Vec<Vec<Bytes>> = Vec::new();
-    let mut promoted: Vec<Bytes> = Vec::new();
-    let mut cur: Vec<Bytes> = Vec::new();
-    let mut cur_cost = 0usize;
-
-    for (idx, cell) in cells.iter().enumerate() {
-        let cost = 2 + cell_slot_footprint(cell.len());
-        if !cur.is_empty() && cur_cost + cost > max_cap {
-            groups.push(std::mem::take(&mut cur));
-            cur_cost = 0;
-            if idx + 1 < cells.len() {
-                promoted.push(cell.clone());
-                continue;
-            }
-        }
-        cur.push(cell.clone());
-        cur_cost += cost;
+    let mut obsolete = pages.into_iter().filter(|p| *p != root).collect::<Vec<_>>();
+    obsolete.sort();
+    for page in obsolete {
+        free_page(tx, page)?;
     }
-    if !cur.is_empty() {
-        groups.push(cur);
+    free_overflow_chain(tx, removed.overflow)?;
+    write_index_leaf(tx, root, &[])?;
+    for entry in entries {
+        insert_raw_entry(tx, root, &entry.key, &entry.body, orders)?;
     }
-    if groups.len() != promoted.len() + 1 {
-        while promoted.len() + 1 > groups.len() {
-            let p = promoted.pop().unwrap();
-            groups.push(vec![p]);
-        }
-    }
-    Ok((groups, promoted))
+    Ok(true)
 }
-```
 
-请重点品味第 670-677 行：左半页拿 `cells[..mid]`，右半页拿 `cells[mid + 1..]`，而 **`cells[mid]` 既不在左叶，也不在右叶**，而是被放进 `promoted_leaf_bodies` 返回给父节点！父节点收到分裂结果后，用 `encode_index_interior_cell(left_pid, &body)` 把它拼成一条 `0x02` 内节点 Cell 写入父页。
-
-如果父内节点插入提升键后也满了，同样按 `mid = leaf_bodies.len() / 2` 把中间的 `leaf_bodies[mid]` 移动提升到更上一层；若是根节点分裂，则在 `root_page` 原地重写为新的 `0x02` 内节点，树高加 1。整个过程中，任意一条索引记录在整棵树里**有且仅出现一次**！
-
-### 16.5.2 删除内节点键：`pop_rightmost_entry` 前驱替换
-
-现在看删除（`index_btree_delete`）。如果目标键在 `0x0A` 叶子页里，直接移除该 Cell 并释放其可能挂载的 Overflow 链即可。但如果目标键恰好落在某个 `0x02` 内节点的 `keys[idx]` 位置呢？
-
-算法步骤非常优雅：
-1. 进入 `children[idx]`（即该内节点键的左子树），调用 `pop_rightmost_entry` 沿着 `right_most_child` 一路向右下降到底部叶子页；
-2. 取出并移除该叶子页的最后一个 Cell（也就是严格小于目标键、但大于左子树所有其他键的**最大前驱** `pred_body`），注意**绝不释放 `pred_body` 的 Overflow 链**，因为它要整体搬家到内节点继续服役；
-3. 释放被删目标键原本的溢出链 `free_overflow_chain(tx, ovf_ptrs[idx])?`，用 `pred_body` 原地替换 `leaf_bodies[idx]`，重新编码并写回该 `0x02` 内节点！
-
-来看 `src/storage/btree/index.rs` 中的真实代码：
-
-```rust
-// src/storage/btree/index.rs (第 828-857 行，内节点命中分支)
-if idx < keys.len()
-    && compare_index_key_slices(&keys[idx], target_key, orders, Collation::Binary)
-        == Ordering::Equal
-{
-    // 目标键直接位于当前 0x02 内节点中！
-    // 从左子树 children[idx] 的最右叶提取最大前驱顶替上来。
-    let Some((pred_body, _pred_key)) = pop_rightmost_entry(tx, children[idx], depth + 1)?
-    else {
-        return Ok(false);
-    };
-    free_overflow_chain(tx, ovf_ptrs[idx])?;
-    leaf_bodies[idx] = pred_body;
-
-    let int_cells: Vec<Bytes> = children[..leaf_bodies.len()]
-        .iter()
-        .zip(leaf_bodies.iter())
-        .map(|(&ch, b)| encode_index_interior_cell(ch, b))
-        .collect();
-    let rmc = *children.last().unwrap();
-    if cells_fit_in_page(page_id, BtreePageType::IndexInterior, &int_cells) {
-        crate::storage::btree::balance::write_compacted_with_page1_guard(
-            tx,
-            page_id,
-            BtreePageType::IndexInterior,
-            Some(rmc),
-            &int_cells,
-        )?;
-    }
-    return Ok(true);
-}
-```
-
-以及 `pop_rightmost_entry` 的实现（第 865-906 行）：
-
-```rust
-// src/storage/btree/index.rs (第 865-906 行)
-fn pop_rightmost_entry(
+/// Delete a full index entry. Ordinary leaf edits and safe interior pivot
+/// replacement are local. When an empty non-root leaf or oversized replacement
+/// needs structural rebalancing, rebuild with the same root page, release all
+/// obsolete tree pages, and preserve surviving overflow chains. The fallback is
+/// O(n log n), intentionally simpler than SQLite's production sibling balancing.
+/// Callers MUST wrap this mutation in a statement savepoint.
+pub fn index_btree_delete(
     tx: &mut impl PageWriter,
-    page_id: PageId,
-    depth: usize,
-) -> Result<Option<(Bytes, Vec<Value>)>> {
-    if depth >= MAX_BTREE_DEPTH {
-        return Err(Error::Corrupt("Index B-Tree cycle in pop_rightmost_entry".into()));
+    root_page: PageId,
+    cols: &[Value],
+    rowid: RowId,
+    orders: &[SortOrder],
+) -> Result<bool> {
+    if cols.len() != orders.len() {
+        return Err(Error::Corrupt("index delete key arity mismatch".into()));
     }
-    let page_arc = tx.read_page(page_id)?;
-    let view = parse_index_page(page_id, &page_arc)?;
-    match view.page_type() {
-        BtreePageType::IndexLeaf => {
-            if view.cell_count() == 0 {
-                return Ok(None);
-            }
-            let last_idx = view.cell_count() - 1;
-            let last_cell = IndexLeafCellRef::parse(view.cell_slice_from_offset(last_idx)?)?;
-            let payload = last_cell.read_full_payload(tx)?;
-            let decoded = decode_record(&payload)?;
-            let body = Bytes::copy_from_slice(last_cell.raw_cell);
-
-            let mut remaining = Vec::with_capacity(last_idx as usize);
-            for i in 0..last_idx {
-                let c = IndexLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                remaining.push(Bytes::copy_from_slice(c.raw_cell));
-            }
-            crate::storage::btree::balance::write_compacted_with_page1_guard(
-                tx,
-                page_id,
-                BtreePageType::IndexLeaf,
-                None,
-                &remaining,
-            )?;
-            Ok(Some((body, decoded)))
-        }
-        BtreePageType::IndexInterior => {
-            let rmc = view.right_most_child().unwrap();
-            pop_rightmost_entry(tx, rmc, depth + 1)
-        }
-        _ => unreachable!(),
+    let mut full_key = cols.to_vec();
+    full_key.push(Value::Integer(rowid.get()));
+    match index_delete_local(tx, root_page, &full_key, orders)? {
+        DeleteOutcome::Missing => Ok(false),
+        DeleteOutcome::Done => Ok(true),
+        DeleteOutcome::Rebuild => rebuild_without_entry(tx, root_page, &full_key, orders),
     }
 }
 ```
 
-最后，当 `DROP TABLE` 需要释放整棵索引树时，`free_index_btree`（第 913-961 行）与 `free_table_btree` 有一个极其关键的区别：**在 `BtreePageType::IndexInterior` 分支中，除了递归释放所有子页 `children`，还必须遍历每个内节点 Cell 并释放它们各自挂载的 `first_overflow` 溢出链**——因为内节点里存着真实索引记录，长字符串索引键完全可能在内节点上挂载 Overflow Page！
+时间复杂度的代价应如实写清：普通叶写和可行的内节点替换仍为局部操作；最坏全树重建需要 O(n log n) 次索引维护，并保留 O(n) 原始键及键值内存。大量随机删除可能多次触发，因此不能宣称达到生产级 SQLite 的性能。设计收益是当键移动或合并极端情况频繁出现时，算法不丢键、不重复键、不遗留空子树或孤儿页，且根页可在删除最后一条记录后收缩为一个空叶。更快的兄弟重平衡是清晰的下一步练习。
+
+`DROP TABLE` 释放整棵树则与删除单项不同：所有子页和所有真实索引 Cell 的 overflow 链都要释放，包括 0x02 内节点记录。当前完整实现：
 
 ```rust
-// src/storage/btree/index.rs (第 913-961 行)
 pub fn free_index_btree(tx: &mut impl PageWriter, root_page: PageId) -> Result<()> {
     free_index_btree_recursive(tx, root_page, 0)
 }
@@ -675,13 +862,25 @@ fn review_case_2_1000_row_index_covers_interior_keys_without_missing_rows() {
 
 ---
 
+### 16.8.1 第四轮专项回归与差分实验
+
+下面的测试保留了独立审核提出的两个失败案例，并扩展到不同 rowid 方向、复合 DESC/ASC 与 NULL，以及长可变记录造成的深层索引：
+
+```bash
+cargo test --offline --locked --test v3_review index_delete_all_including_pivots
+cargo test --offline --locked --test v3_review unique_index_interior_key
+cargo test --offline --locked --test index_integrity_v3
+```
+
+专项测试的三个案例：官方 SQLite 构建 1000 行复合唯一索引后拒绝不同 rowid 的重复前缀但允许含 NULL 的重复组合；用官方 SQLite 创建普通非唯一索引再在测试副本中修改 schema 声称 UNIQUE，保证所有行物理存在、条目数匹配，却存在重复前缀，要求本引擎独立检测；构建 180 行两棵索引，键长度从 20 字节到 5000 字节变化，要求深度至少三层，随后进行 8 轮共 96 条确定性随机 INSERT / UPDATE / DELETE，每轮分别交给官方 SQLite 做完整性检查及差分查询，最后删除全部记录并验证两棵索引仅保留空根页。三个测试均实际通过。每个数据库文件位于独立临时目录，避免误改读者已有文件。
+
 ## 16.9 本章小结
 
 本章彻底揭开了 SQLite Index B-Tree 的真实面貌：
 
 1. **经典 B-Tree 而非 B+Tree**：`0x02` 内节点直接存储真实索引记录而不向下复制，使得 `leaf_cells + interior_cells == N` 且 `interior_cells > 0`。
 2. **显式栈严格中序遍历**：`IndexBtreeCursor` 利用 `IndexStackFrame` 的 `slot_idx` 语义，在叶子耗尽回溯父帧时产出内节点键，再推进到右邻子树最左叶，完美兼容 `seek_prefix` 定位与 VDBE 逐行步进。
-3. **无重复分裂与前驱替换删除**：`partition_index_leaf_promote` 将中间键**移动**提升至父节点；`index_btree_delete` 在命中内节点时通过 `pop_rightmost_entry` 拉取左子树最大前驱顶替，并复用 `leaf_body` 实现溢出链零拷贝搬迁；`free_index_btree` 同步释放内节点与叶子的所有溢出链。
+3. **无重复分裂与安全删除**：字节平衡 pivot 将真实 Cell 移至内节点；安全前驱/后继移动预先检查源叶和目标容量，复杂下溢使用事务内根页保留重建，`free_index_btree` 释放内节点和叶子的全部溢出链。
 
 现在底层已经同时拥有了高速的 `Table B+Tree`（按 `rowid` $O(\log N)$ 定位）和 `Index B-Tree`（按索引列 $O(\log N + K)$ 范围扫描）。下一章，我们就来打造查询规划器（Planner & Optimizer），教数据库自动把一条 SQL `WHERE` 翻译成 `RowidSeek` 或 `IndexScan`，并复盘一个极其隐蔽的 **P1-1 亲和性丢失线上级 Bug**！
 
@@ -690,16 +889,16 @@ fn review_case_2_1000_row_index_covers_interior_keys_without_missing_rows() {
 ## 16.10 动手练习与思考题
 
 1. **验证 `DESC` 复合索引扫描**：建表 `CREATE TABLE scores(dept TEXT, score INTEGER)` 并建立降序复合索引 `CREATE INDEX idx_ds ON scores(dept ASC, score DESC)`，插入 500 条随机数据。调用 `scan_index_all(&snap, ix.root_page, &[SortOrder::Asc, SortOrder::Desc])`，验证返回结果严格满足 `dept` 升序、`score` 降序，且经过官方 `sqlite3 PRAGMA integrity_check` 为 `ok`。
-2. **模拟删除全部内节点键**：在 1000 行的 `b(v INTEGER)` 表上建索引 `ix_b`，先找出哪些 `v` 值恰好落在 `0x02` 根内节点上，然后只用 `DELETE FROM b WHERE v = ?` 精准删除这几个内节点键！随后重新扫描索引并运行 `PRAGMA integrity_check`，验证 `pop_rightmost_entry` 前驱替换后的树依然严格有序且无任何孤立页。
+2. **模拟删除全部内节点键**：在 1000 行的 `b(v INTEGER)` 表上建索引 `ix_b`，先找出哪些 `v` 值恰好落在 `0x02` 根内节点上，然后只用 `DELETE FROM b WHERE v = ?` 精准删除这几个内节点键！随后重新扫描索引并运行 `PRAGMA integrity_check`，验证前驱、后继替换与重建后的树依然严格有序且无任何孤立页。
 3. **思考题（覆盖索引与回表优化）**：在 `IndexBtreeCursor` 中，每条索引项已经包含了 `[col_0, ..., col_{k-1}, rowid]`。如果用户执行 `SELECT v FROM b WHERE v >= 100 AND v <= 200`（查询所需的所有列都已经在索引里了），当前执行计划仍然会做一次 `IdxRowid -> SeekRowid` 回表。请思考：在什么条件下可以安全跳过 `SeekRowid` 实现 **Covering Index（覆盖索引）**？如果 `b` 表还有额外的 `WHERE other_col > 0` 呢？
-4. **思考题（前驱替换导致内节点溢出）**：在 `index_delete_recursive` 的内节点前驱替换中，我们用 `pred_body` 替换了被删的 `leaf_bodies[idx]`。如果被删的键很短（比如 10 字节），而拉上来的前驱键很长（比如 900 字节），导致替换后的 `0x02` 内节点超过了 4096 字节怎么办？请结合 `cells_fit_in_page` 设计一套内节点重平衡或分裂补救流程。
+4. **思考题（前驱替换导致内节点溢出）**：在 `index_delete_local` 的内节点替换中，我们构造候选的新父页 Cell 列表，而不是先修改源叶再检查容量。如果被删的键很短（比如 10 字节），而拉上来的前驱键很长（比如 900 字节），导致替换后的 `0x02` 内节点超过了 4096 字节怎么办？现有实现会改试后继或进行同根重建。请结合 `cells_fit_in_page` 设计局部兄弟页重平衡或分裂补救流程。
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch16-index-btree`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch16-index-btree`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch16-index-btree
+git switch --detach v3-ch16-index-btree
 cargo test --offline --locked --test chapter_16
 ```
 
@@ -717,6 +916,75 @@ fn key_preserves_rowid() {
     assert_eq!(id, RowId(42));
     assert_eq!(cols, vec![Value::Text("x".repeat(1200))]);
 }
+
+#[test]
+fn unique_promoted_key_and_interior_delete() {
+    use mini_sqlite::{
+        catalog::{Catalog, SortOrder},
+        storage::{
+            FileStorage, InMemoryWriteTx, Pager,
+            btree::{
+                count_index_cells_by_level, index_btree_delete, index_btree_insert, scan_index_all,
+            },
+        },
+    };
+    use std::{process::Command, sync::Arc};
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let sqlite = |sql: &str| {
+        let out = Command::new("sqlite3")
+            .arg(file.path())
+            .arg(sql)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    sqlite(
+        "PRAGMA page_size=4096; CREATE TABLE t(id INTEGER PRIMARY KEY,k INTEGER); CREATE UNIQUE INDEX ix ON t(k); WITH RECURSIVE nums(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM nums WHERE x<1000) INSERT INTO t SELECT x,x FROM nums;",
+    );
+    let pivot: i64 = sqlite(
+        "SELECT ncell+1 FROM dbstat WHERE name='ix' AND pagetype='leaf' ORDER BY path LIMIT 1",
+    )
+    .parse()
+    .unwrap();
+    let mut p = Pager::open(Arc::new(FileStorage::open_main_db(file.path()).unwrap())).unwrap();
+    let root = Catalog::load(&p).unwrap().indexes[0].root_page;
+    let (_, interior) = count_index_cells_by_level(&p, root).unwrap();
+    assert!(interior > 0);
+    let mut tx = InMemoryWriteTx::begin(&mut p);
+    let order = [SortOrder::Asc];
+    assert!(
+        index_btree_insert(
+            &mut tx,
+            root,
+            &[Value::Integer(pivot)],
+            RowId(1001),
+            &order,
+            true
+        )
+        .is_err()
+    );
+    // A fresh transaction avoids relying on partially staged mutations after failed uniqueness validation.
+    drop(tx);
+    let mut tx = InMemoryWriteTx::begin(&mut p);
+    assert!(
+        index_btree_delete(
+            &mut tx,
+            root,
+            &[Value::Integer(pivot)],
+            RowId(pivot),
+            &order
+        )
+        .unwrap()
+    );
+    let keys = scan_index_all(&tx, root, &order).unwrap();
+    assert_eq!(keys.len(), 999);
+    assert!(keys.iter().all(|(_, rid)| rid.get() != pivot));
+}
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

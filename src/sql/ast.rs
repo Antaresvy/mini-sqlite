@@ -113,6 +113,7 @@ pub struct DeleteStmt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
+    Plus,
     Neg,
     Not,
 }
@@ -139,6 +140,7 @@ pub enum BinaryOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Literal(Value),
+    Boolean(bool),
     Column {
         table: Option<String>,
         name: String,

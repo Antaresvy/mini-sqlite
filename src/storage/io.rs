@@ -229,10 +229,12 @@ struct FaultInner {
     write_count: usize,
     sync_count: usize,
     read_count: usize,
+    len_count: usize,
     set_len_count: usize,
     fail_on_write: Option<usize>,
     fail_on_sync: Option<usize>,
     fail_on_read: Option<usize>,
+    fail_on_len: Option<usize>,
     fail_on_set_len: Option<usize>,
 }
 
@@ -267,6 +269,7 @@ impl FaultInjectionStorage {
         g.fail_on_write = None;
         g.fail_on_sync = None;
         g.fail_on_read = None;
+        g.fail_on_len = None;
         g.fail_on_set_len = None;
     }
 
@@ -286,6 +289,7 @@ impl FaultInjectionStorage {
         g.fail_on_write = None;
         g.fail_on_sync = None;
         g.fail_on_read = None;
+        g.fail_on_len = None;
         g.fail_on_set_len = None;
     }
 
@@ -308,6 +312,13 @@ impl FaultInjectionStorage {
         let mut g = self.inner.lock();
         g.read_count = 0;
         g.fail_on_read = nth;
+    }
+
+    /// Trigger an I/O error on the nth future file-size query.
+    pub fn set_fail_on_len(&self, nth: Option<usize>) {
+        let mut g = self.inner.lock();
+        g.len_count = 0;
+        g.fail_on_len = nth;
     }
 
     /// Trigger an I/O error before the nth future file-length change.
@@ -371,7 +382,12 @@ impl Storage for FaultInjectionStorage {
     }
 
     fn len(&self) -> Result<u64> {
-        Ok(self.inner.lock().volatile.len() as u64)
+        let mut g = self.inner.lock();
+        g.len_count += 1;
+        if g.fail_on_len == Some(g.len_count) {
+            return Err(Error::Io(io::Error::other("injected len failure")));
+        }
+        Ok(g.volatile.len() as u64)
     }
 
     fn set_len(&self, len: u64) -> Result<()> {

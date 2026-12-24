@@ -162,7 +162,7 @@ def build_cover_html() -> str:
     return """
 <section class="cover-page">
   <div>
-    <span class="cover-badge">RUST SYSTEMS &amp; DATABASE INTERNALS · MINI-SQLITE</span>
+    <span class="cover-badge">RUST SYSTEMS &amp; DATABASE INTERNALS · MINI-SQLITE · 修订候选稿</span>
     <h1 class="cover-title">用 Rust 实现 SQLite<br/>从字节到并发事务</h1>
     <p class="cover-subtitle">
       对标 Tokio Mini-Redis 渐进式实战风格 · 兼容真实 SQLite 3 二进制文件格式（Level 2）·

@@ -265,6 +265,74 @@ pub fn reset_after_full_checkpoint(&mut self, final_db_pages: u32) {
 }
 ```
 
+### Checkpoint 的另一个崩溃窗口：Page 1 已落盘，物理文件还没长大
+
+考虑新建的主库只有 1 页，而 WAL 里已经提交了表及长文本记录，需要 6 页。Checkpoint 以页号升序写回；假设 Page 1 写入成功，Page 2 写入报错。断电时可能恰好只有新 Page 1 的头部或整页已经落盘。此时物理主库仍只有一页，却宣称总页数为 6。此前打开路径先调用独立 `Pager::open`，因此误判正常可恢复的数据库为损坏。WAL 里虽然全是已提交帧，却永远没有机会参与恢复。
+
+修复不是让 Pager 无条件容忍文件长度不符。数据库打开时先扫描、验证完整 WAL，再决定验证对象：
+
+- 无已提交 WAL 时，仍使用严格的独立 Pager，空库可初始化，页数越界仍报错。
+- 有已提交 WAL 时，以 WAL 最近的提交页数为逻辑总页数，以物理文件长度整除 4096 得到完整的主库页数（不足一页的末尾不算完整）。针对物理完整页数之后直到逻辑末尾的范围，检查每一页是否有已提交的 WAL 版本，而不是用 `set_len` 生造空白页。
+- 合并视图中读取 Page 1，解析真实数据库头并核对提交页数。最后加载合并视图的 schema，确认兼容性。只要缺页没有 WAL 版本，即报损坏；绝不退回旧状态静默打开。
+
+```rust
+// src/transaction/wal/engine.rs
+pub(crate) fn validate_recovered_overlay(&self) -> Result<()> {
+    let physical_pages = self.main_db.len()? / PAGE_SIZE as u64;
+    let (mark, pages) = {
+        let state = self.state.read();
+        let pages = state.db_pages_at_commit;
+        if state.committed_frame == 0 {
+            return Ok(());
+        }
+        if physical_pages < u64::from(pages) {
+            let first = PageId::new((physical_pages + 1) as u32).unwrap();
+            let last = PageId::new(pages).unwrap();
+            if !state.index.covers_range(first, last, state.committed_frame) {
+                return Err(Error::Corrupt(format!(
+                    "recovered WAL does not cover missing main pages {}..={}",
+                    first.get(),
+                    last.get()
+                )));
+            }
+        }
+        (state.committed_frame, pages)
+    };
+    let root = self.read_page_at_mark(PageId::ROOT, mark, pages)?;
+    // Do not normalize a zero declared page count here. Legacy standalone
+    // SQLite files can infer it from physical length, but mini-sqlite WAL
+    // commits carry an explicit count and a finalized Page 1 image.
+    let header = DatabaseHeader::parse(&root[..HEADER_SIZE])?;
+    if header.db_size_pages != pages {
+        return Err(Error::Corrupt(format!(
+            "recovered Page 1 declares {} pages but WAL commits {pages}",
+            header.db_size_pages
+        )));
+    }
+    Ok(())
+}
+```
+
+`WalIndex::covers_range` 依赖 BTreeMap 的实际索引键，不按照不可信的 32 位页数逐页进行数十亿次循环。范围两端对应的应有页数可以用 64 位整数直接计算，再对实际有已提交版本的键计数。
+
+```rust
+// src/transaction/wal/index.rs
+pub fn covers_range(&self, first: PageId, last: PageId, read_mark: FrameNo) -> bool {
+    if first > last {
+        return true;
+    }
+    let expected = u64::from(last.get()) - u64::from(first.get()) + 1;
+    let covered = self
+        .pages
+        .range(first..=last)
+        .filter(|(_, entries)| entries.first().is_some_and(|e| e.frame_no <= read_mark))
+        .count();
+    covered as u64 == expected
+}
+```
+
+执行 `cargo test --offline --locked --test v3_review wal_reopen_after_first_page_only_checkpoint` 可复现本次修复的原始验收；更广的 `wal_recovery_extended` 使用两个溢出文本记录制造增长，并模拟逐次主库写失败、长度调整失败和 sync 失败后不同字节前缀/页面片段实际落盘。每个恢复分支使用新存储实例，验证两条记录的逐字符值与完整性检查；前缀实验还执行完整 Truncate 并再次重启，验证主库独立可读。
+
 ---
 
 ## 23.4 真实踩坑复盘（P0-4）：`prepare_for_sqlite3()` 与切模式竟静默忽略了 `busy` Checkpoint！
@@ -679,12 +747,12 @@ pub fn begin_read(&self) -> Result<WalReadSnapshot> {
 4. **多写者冲突与 `BUSY` 重试策略**：
    当两个 `Connection` 同时开启 `BEGIN;`、各自读完快照后都尝试 `UPDATE` 并 `COMMIT;` 时，后提交的那个会收到 `Error::BusySnapshot`。请仿照 SQLite 的 `BEGIN IMMEDIATE`（在事务开始时就抢占写锁），思考如何在 `Connection` 中增加 `BEGIN IMMEDIATE` 语法，把写冲突提前到事务起始阶段而非提交阶段！
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch23-mvcc-snapshot`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch23-mvcc-snapshot`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch23-mvcc-snapshot
+git switch --detach v3-ch23-mvcc-snapshot
 cargo test --offline --locked --test chapter_23
 ```
 
@@ -701,6 +769,45 @@ fn oldest_snapshot_watermark() {
     r.unregister(first);
     assert_eq!(r.min_read_mark(), Some(9));
 }
+
+#[test]
+fn damaged_committed_frame_never_truncates_wal() {
+    use mini_sqlite::{
+        storage::{MainDbCache, MemoryStorage, PageReader, Pager, Storage, WalFrameCache},
+        transaction::WalEngine,
+        types::PageId,
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+    let main = Arc::new(MemoryStorage::new());
+    let wal = Arc::new(MemoryStorage::new());
+    let p = Pager::open(main.clone()).unwrap();
+    let open = || {
+        WalEngine::open(
+            main.clone(),
+            wal.clone(),
+            Arc::new(MainDbCache::new(16)),
+            Arc::new(WalFrameCache::new(16)),
+            1,
+        )
+    };
+    let engine = open().unwrap();
+    let pages = BTreeMap::from([(PageId::ROOT, p.read_page(PageId::ROOT).unwrap())]);
+    engine.commit_pages(None, &pages, 1).unwrap();
+    engine.commit_pages(None, &pages, 1).unwrap();
+    drop(engine);
+    let len = wal.len().unwrap();
+    let off = 32 + 24 + 100;
+    let mut b = [0u8; 1];
+    wal.read_at(off, &mut b).unwrap();
+    b[0] ^= 1;
+    wal.write_at(off, &b).unwrap();
+    wal.sync().unwrap();
+    assert!(
+        open().is_err(),
+        "damaged committed frame must not look like a torn uncommitted tail"
+    );
+    assert_eq!(wal.len().unwrap(), len);
+}
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

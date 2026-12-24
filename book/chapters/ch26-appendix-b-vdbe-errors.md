@@ -1,6 +1,6 @@
 # 附录 B：`mini-sqlite` VDBE 指令集、错误码与 SQL 兼容性速查
 
-本附录系统梳理了 `mini-sqlite` 查询执行层、错误处理层与兼容性边界的完整参考规范，涵盖 `src/vdbe/opcode.rs` 中的全部 **37 条 VDBE 字节码指令**、`src/vdbe/dml.rs` 中的 **17 条写侧字节码指令**、`src/error.rs` 中的全部 **12 个 `Error` 错误变体**，以及源自 `docs/sql-compatibility.md` 与 `docs/file-compatibility.md` 的 **Level 2 SQL 与文件格式兼容性矩阵**。
+本附录系统梳理了 `mini-sqlite` 查询执行层、错误处理层与兼容性边界的完整参考规范，涵盖 `src/vdbe/opcode.rs` 中的全部 **37 条 VDBE 字节码指令**、`src/vdbe/dml.rs` 中的 **18 条写侧字节码指令**、`src/error.rs` 中的全部 **12 个 `Error` 错误变体**，以及源自 `docs/sql-compatibility.md` 与 `docs/file-compatibility.md` 的 **Level 2 SQL 与文件格式兼容性矩阵**。
 
 ## B.1 VDBE 虚拟机运行时架构与核心状态
 
@@ -100,7 +100,7 @@ pub struct Vm<'r, R: PageReader> {
 | `AggBufNext { buf_id, out_start, count, jump_if_done }` | 取出下一组聚合结果写入 `r[out_start..+count]` | 若已耗尽则 `pc = jump_if_done` | 驱动聚合结果输出循环 |
 | `ResultRow { start_reg, count }` | 切片读取 `r[start_reg..start_reg+count]` | 暂停并返回 `StepResult::Row` | 向上层调用方产出一条完整结果行 |
 
-### 8. 写侧指令集：17 条 `DmlOpcode`
+### 8. 写侧指令集：18 条 `DmlOpcode`
 
 SELECT 的 `Vm` 使用不可变 `PageReader` 引用；INSERT、UPDATE、DELETE 不会通过只读 VM 绕行到 Rust 的整条语句处理函数。这三种 SQL 由 `compile_dml` 构建 `DmlProgram`，随后由 `DmlVm` 逐指令执行。写侧行寄存器、两个队列以及保存点的所有权定义在 `src/vdbe/dml.rs`：
 
@@ -123,6 +123,7 @@ pub struct DmlVm<'tx> {
 | :--- | :--- | :--- | :--- |
 | `InitInsertRow` | current | 清除旧状态，构造全 NULL 新值数组 | 顺序 |
 | `EvalInsertValue { column, expr }` | new_values | 求值绑定的 VALUES 表达式，写目标列 | 顺序 |
+| `EvalInsertDiscard { expr }` | 无 | 求值但不改变列槽位；重复普通目标采用首次值，rowid 别名目标采用末次值 | 顺序 |
 | `ApplyInsertAffinity { column }` | new_values、new_rowid | 类型亲和性、NOT NULL 检查；rowid 别名抽出整数并写 NULL 槽位 | 顺序 |
 | `ResolveInsertRowid` | new_rowid | 未指定主键时根据当前表最大 rowid 自动分配 | 顺序 |
 | `MaterializeSource` | source | 读出当前事务可见的全部表行 | 顺序 |
@@ -133,9 +134,9 @@ pub struct DmlVm<'tx> {
 | `NextStaged { jump_if_done }` | staged、current | 取出下一项已计算的变更候选 | 队列空时跳转至 Halt |
 | `MakeRecord` | record | 根据 new_values 生成符合 SQLite 格式的负载 | 顺序 |
 | `TableInsert` | tx、new_rowid、record | 调用表 B+Tree 插入，执行即时 rowid 唯一性检查 | 顺序 |
-| `TableDelete` | tx、old | 调用表 B+Tree 删除旧 rowid | 顺序 |
+| `TableDelete` | tx、old | 调用表 B+Tree 删除旧 rowid；缺失返回 Corrupt | 顺序 |
 | `IndexInsert { index }` | tx、new_rowid、new_values | 还原 rowid 别名逻辑值，写入目标索引，检查唯一约束 | 顺序 |
-| `IndexDelete { index }` | tx、old | 由旧行构造键，删除目标索引条目 | 顺序 |
+| `IndexDelete { index }` | tx、old | 由旧行构造键，删除目标索引条目；缺失返回 Corrupt | 顺序 |
 | `Goto { target }` | pc | 无条件跳转，连接读/写循环回边 | pc = target |
 | `Halt` | guard、halted | 提交语句保存点（不是数据库事务），返回 Done | 终止 |
 
@@ -323,6 +324,7 @@ pub enum Error {
 | Schema Format `4`（或空库 `0`） | **支持** | Format `1/2/3` 返回 `Error::UnsupportedFeature` |
 | 普通 Rowid 表与 `INTEGER PRIMARY KEY` | **支持** | `WITHOUT ROWID` 或 `AUTOINCREMENT` 返回 `Error::UnsupportedFeature` |
 | 显式二级索引（`CREATE INDEX`，`0x0A`/`0x02`） | **支持** | 表达式索引、部分索引（`WHERE`）返回 `Error::UnsupportedFeature` |
+| 表/索引命名空间、重复 PRIMARY KEY | **验证并拒绝冲突** | Schema 名称与解析后的 DDL 必须对应；不允许重复主键声明 |
 | 隐式索引 DDL（包括 `INTEGER PRIMARY KEY UNIQUE`、`UNIQUE` 列、`INT PRIMARY KEY`） | **显式拒绝** | 返回 `Error::UnsupportedFeature`，且不在 `sqlite_schema` 留下脏元数据 |
 | `CHECK(...)` 约束（含官方库已有表） | **保护性拒绝** | 检测到官方表含 `CHECK` 约束时禁止破坏性写入，返回 `Error::UnsupportedFeature` |
 | Record 全量 Serial Types（`0..=9`, `>=12`） | **支持**（含 24/48-bit） | 保留类型 `10, 11` 返回 `Error::Corrupt` |

@@ -37,81 +37,174 @@ fn real_to_exact_int_if_whole(f: f64) -> Option<Value> {
         return None;
     }
     // Check exact `i64` bounds `[-2^63, 2^63)` (`2^63_f64 == 9223372036854775808.0` overflows i64!)
-    if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f) {
+    if f > -9_223_372_036_854_775_808.0 && f < 9_223_372_036_854_775_808.0 {
         Some(Value::Integer(f as i64))
     } else {
         None
     }
 }
 
-/// Parse a well-formed SQLite numeric string (trimmed ASCII integer or float) into `Integer` or `Real`.
+/// SQLite numeric affinity uses the entire numeric string; arithmetic and
+/// aggregates instead have different coercion rules (see below).
 pub fn parse_numeric_text(s: &str) -> Option<Value> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
+    let bytes = trim_sql_space(s.as_bytes());
+    let (number, real_syntax) = scan_numeric_prefix(bytes)?;
+    if number.len() != bytes.len() {
         return None;
     }
-    if let Ok(i) = trimmed.parse::<i64>() {
-        return Some(Value::Integer(i));
+    match parse_number(number, real_syntax) {
+        Value::Real(f) => real_to_exact_int_if_whole(f).or(Some(Value::Real(f))),
+        val => Some(val),
     }
-    // Reject strings like "inf", "nan", or trailing garbage that Rust's f64 parser accepts.
-    if trimmed
-        .bytes()
-        .any(|b| matches!(b.to_ascii_lowercase(), b'i' | b'n'))
-    {
-        return None;
-    }
-    if let Ok(f) = trimmed.parse::<f64>()
-        && f.is_finite()
-    {
-        return real_to_exact_int_if_whole(f).or_else(|| Some(Value::from_f64(f)));
-    }
-    None
 }
 
-/// Coerce `Value` to SQLite numeric arithmetic operand (`0` if non-numeric text/blob, `Null` stays `Null`).
+/// Arithmetic preserves REAL syntax even for whole-looking values such as
+/// "5.0" and "5e0", accepts an ASCII numeric prefix, and maps nonnumeric
+/// strings to INTEGER 0. It does not apply column affinity.
 pub fn coerce_for_arithmetic(val: &Value) -> Value {
     match val {
         Value::Null => Value::Null,
         Value::Integer(_) | Value::Real(_) => val.clone(),
-        Value::Text(s) => parse_numeric_text_prefix(s),
-        Value::Blob(b) => match std::str::from_utf8(b) {
-            Ok(s) => parse_numeric_text_prefix(s),
-            Err(_) => Value::Integer(0),
-        },
+        Value::Text(s) => arithmetic_bytes(s.as_bytes()),
+        Value::Blob(b) => arithmetic_bytes(b.as_ref()),
     }
 }
 
-fn parse_numeric_text_prefix(s: &str) -> Value {
-    if let Some(v) = parse_numeric_text(s) {
-        return v;
+/// SUM's numeric_type test accepts a full integer string as INTEGER,
+/// but nonnumeric/partial strings and blobs enter its floating path.
+/// AVG uses the same numeric interpretation, independently of integer overflow.
+pub fn coerce_for_aggregate(val: &Value) -> Value {
+    match val {
+        Value::Text(s) => {
+            let bytes = trim_sql_space(s.as_bytes());
+            if let Some((number, false)) = scan_numeric_prefix(bytes)
+                && number.len() == bytes.len()
+                && let Value::Integer(i) = parse_number(number, false)
+            {
+                return Value::Integer(i);
+            }
+            Value::Real(numeric_f64(&arithmetic_bytes(bytes)))
+        }
+        Value::Blob(b) => Value::Real(numeric_f64(&arithmetic_bytes(b.as_ref()))),
+        other => other.clone(),
     }
-    let trimmed = s.trim_start();
-    let mut end = 0usize;
-    let bytes = trimmed.as_bytes();
-    if end < bytes.len() && matches!(bytes[end], b'+' | b'-') {
-        end += 1;
+}
+
+/// SQLite's '%' takes an integer value from the original operand, not
+/// the rounded REAL produced by arithmetic coercion. TEXT/BLOB integer
+/// conversion stops at the first non-digit (including a decimal/exponent).
+pub fn integer_for_remainder(val: &Value) -> i64 {
+    match val {
+        Value::Null => 0, // caller propagates NULL before conversion
+        Value::Integer(i) => *i,
+        Value::Real(f) => *f as i64, // truncates toward zero and saturates at i64 bounds
+        Value::Text(s) => integer_prefix(s.as_bytes()),
+        Value::Blob(b) => integer_prefix(b.as_ref()),
     }
-    let mut saw_digit = false;
-    let mut saw_dot = false;
-    while end < bytes.len() {
-        if bytes[end].is_ascii_digit() {
-            saw_digit = true;
+}
+
+fn numeric_f64(val: &Value) -> f64 {
+    match val {
+        Value::Integer(i) => *i as f64,
+        Value::Real(f) => *f,
+        _ => 0.0,
+    }
+}
+
+fn is_sql_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c')
+}
+
+fn trim_sql_space(s: &[u8]) -> &[u8] {
+    let start = s.iter().position(|&b| !is_sql_space(b)).unwrap_or(s.len());
+    let end = s
+        .iter()
+        .rposition(|&b| !is_sql_space(b))
+        .map_or(start, |i| i + 1);
+    &s[start..end]
+}
+
+/// Scan decimal integer, REAL with dot, or scientific notation. Invalid
+/// exponent suffixes are not consumed, preserving the preceding numeric prefix.
+fn scan_numeric_prefix(bytes: &[u8]) -> Option<(&[u8], bool)> {
+    let mut i = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let begin = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    let mut saw_digit = i > begin;
+    let mut real_syntax = false;
+    if bytes.get(i) == Some(&b'.') {
+        real_syntax = true;
+        i += 1;
+        let start_frac = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        saw_digit |= i > start_frac;
+    }
+    if !saw_digit {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let mut end = i + 1;
+        if matches!(bytes.get(end), Some(b'+' | b'-')) {
             end += 1;
-        } else if bytes[end] == b'.' && !saw_dot {
-            saw_dot = true;
+        }
+        let exp_start = end;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
             end += 1;
-        } else {
+        }
+        if end > exp_start {
+            real_syntax = true;
+            i = end;
+        }
+    }
+    Some((&bytes[..i], real_syntax))
+}
+
+fn parse_number(bytes: &[u8], real_syntax: bool) -> Value {
+    // Scanner accepts ASCII only, so even BLOBs with invalid UTF-8 suffixes
+    // can have a valid numeric prefix.
+    let s = std::str::from_utf8(bytes).expect("decimal scanner emits ASCII");
+    if !real_syntax && let Ok(i) = s.parse::<i64>() {
+        return Value::Integer(i);
+    }
+    match s.parse::<f64>() {
+        Ok(f) => Value::from_f64(f),
+        Err(_) => Value::Integer(0),
+    }
+}
+
+fn arithmetic_bytes(bytes: &[u8]) -> Value {
+    let bytes = trim_sql_space(bytes);
+    scan_numeric_prefix(bytes).map_or(Value::Integer(0), |(prefix, real)| {
+        parse_number(prefix, real)
+    })
+}
+
+fn integer_prefix(bytes: &[u8]) -> i64 {
+    let bytes = trim_sql_space(bytes);
+    let negative = bytes.first() == Some(&b'-');
+    let start = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let limit = i64::MAX as u64 + u64::from(negative);
+    let mut n = 0u64;
+    for &b in &bytes[start..] {
+        if !b.is_ascii_digit() {
             break;
         }
+        n = n
+            .saturating_mul(10)
+            .saturating_add(u64::from(b - b'0'))
+            .min(limit);
     }
-    if saw_digit {
-        let prefix = &trimmed[..end];
-        if !saw_dot && let Ok(i) = prefix.parse::<i64>() {
-            return Value::Integer(i);
+    if negative {
+        if n == i64::MAX as u64 + 1 {
+            i64::MIN
+        } else {
+            -(n as i64)
         }
-        if let Ok(f) = prefix.parse::<f64>() {
-            return Value::from_f64(f);
-        }
+    } else {
+        n as i64
     }
-    Value::Integer(0)
 }

@@ -8,7 +8,7 @@
 
 | 验证防线 | 对应测试文件 | 核心验证目标与不变量 |
 | :--- | :--- | :--- |
-| 全库结构自检 | `src/integrity/mod.rs` | 全量页归属唯一性（无孤儿页/无双重引用）、Freelist 闭环、二级索引条目数 == 主表行数 |
+| 全库结构自检 | `src/integrity/mod.rs` | 全量页归属唯一性（无孤儿页/无双重引用）、Freelist 闭环、二级索引的完整键、rowid 一一对应及 UNIQUE 前缀；索引树平衡和页归属 |
 | 十二项回归验收 | `tests/acceptance_review.rs` | 12 场真实世界边界事故：WAL 重开覆盖、阻塞交接、隐式索引、`CHECK` 防护、读错误不截断等 |
 | 审核参考基准 | `tests/review_reference_cases.rs` | 1200B 索引溢出、1000 行索引内部键中序遍历、SQL 5 项比较边界、WAL 旧读者阻断 Checkpoint |
 | B+Tree 属性模型 | `tests/btree_proptest.rs` | `1800/3000/1800` 三路分裂 + 对标 `BTreeMap`（强制 `tree_height >= 3`）+ 根收缩与 Freelist |
@@ -18,65 +18,154 @@
 
 本章将逐一拆解这套验证工程的设计哲学、真实代码与踩坑复盘，最后给出一份从 `mini-sqlite` 迈向工业级数据库内核的进阶路线图。
 
-## 24.2 告别“假装 ok”：全库结构校验引擎 `src/integrity/mod.rs`
+## 24.2 告别“假装 ok”：全库结构与语义自检
 
-在早期原型阶段，许多玩具数据库会把 `PRAGMA integrity_check;` 硬编码成直接返回一行 `"ok"`。这是一种极其危险的自我欺骗：当 `DROP TABLE` 漏掉回收二级索引页时，引擎自己的 `PRAGMA integrity_check` 会喜气洋洋地报告 `"ok"`，而把同一个 `.db` 文件交给官方 `sqlite3` 一查，立刻爆出 `Page 4: never used`。
+早期原型把完整性检查理解成了“表有多少行，树里就应该有多少项”。这只能证明一个计数等式。举例来说，表中两条记录的索引键均为 99，但索引标记为 UNIQUE；两条记录对应的两个索引键都存在，rowid 也一一匹配，计数和排序均正确，唯一约束却已经被破坏。另一个更隐蔽的场景：一个索引的两个真实条目都指向同一条表记录，丢失另一条的映射，只看计数也可能漏报。
 
-为了彻底杜绝这类“假装健康”，我们在 `src/integrity/mod.rs` 中实现了一套真正遍历全库物理页、与官方 SQLite 语义对齐的结构校验引擎 `run_integrity_check`：
+新版完整性检查有相互独立的验证层：
+
+- 物理页归属：从系统表、Freelist、所有表树、所有索引树及 overflow 链访问页。在 `owners` 中重复登记时报告问题并立即停止沿该重复引用继续递归，以抵御恶意循环及别名。最后对 (1..=total_pages) 扫描，缺少归属说明孤立页泄漏。
+- 表记录行号：逐叶单调性与整个表树物理扫描顺序均检查，不能只看一个叶页。
+- 索引结构：通过独立递归检查非根索引页非空、所有索引叶深度一致、内节点及叶节点 overflow 归属正确；通过中序游标检查完整键（索引列＋rowid）的严格全序，以及索引列数量符合 schema。
+- 索引和表一一对应：为表的每条物理记录独立抽取索引列值，特殊处理 INTEGER PRIMARY KEY 对应的 rowid；每个索引条目都验证指向的表行与索引键相等，并禁止同一 rowid 重复出现。每条表记录都必须出现一次，计数核对只是额外检查。
+- 唯一约束检查：对 UNIQUE 索引本身的中序键序列，相邻非 NULL 前缀不得相等；还对表推导出的全部键独立排序并验证相同约束。比较只看索引列，不含 rowid。两层同时检查，意味着“索引与表均存在重复且彼此完全匹配”也必须报告问题。
+
+下面是真正执行的当前 `src/integrity/mod.rs` 核心函数与语义辅助函数，而不是旧版的计数示意。
 
 ```rust
-/// Full-database structural integrity verifier checking:
-/// 1. `sqlite_schema` readability & Catalog invariants
-/// 2. Freelist chain validity & absence of cycles
-/// 3. Exhaustive page ownership: every page `1..=db_pages` must be owned by EXACTLY ONE owner
-///    (detects orphan "never used" pages left by buggy `DROP TABLE` and duplicate page refs!)
-/// 4. Index entry count == Table row count for every secondary index.
 pub fn run_integrity_check(reader: &impl PageReader) -> Result<Vec<String>> {
     let mut problems = Vec::new();
     let total_pages = reader.page_count();
     let mut owners: BTreeMap<u32, String> = BTreeMap::new();
 
-    let mut claim = |pid: PageId, owner: &str, problems: &mut Vec<String>| {
-        if let Some(prev) = owners.insert(pid.get(), owner.to_string()) {
-            problems.push(format!(
-                "Page {}: referenced multiple times (by '{}' and '{}')",
-                pid.get(),
-                prev,
-                owner
-            ));
-        }
-    };
-
     // 1. Walk `sqlite_schema` (rooted at Page 1)
-    walk_table_pages(reader, PageId::ROOT, "sqlite_schema", 0, &mut claim, &mut problems)?;
+    walk_table_pages(
+        reader,
+        PageId::ROOT,
+        "sqlite_schema",
+        0,
+        &mut owners,
+        &mut problems,
+    )?;
 
     // 2. Walk Freelist
     match collect_freelist_pages(reader) {
         Ok(free_pages) => {
             for pid in free_pages {
-                claim(pid, "freelist", &mut problems);
+                let _ = claim_page(&mut owners, pid, "freelist", &mut problems);
             }
         }
         Err(e) => problems.push(format!("freelist error: {e}")),
     }
 
-    // 3. Load Catalog and walk every Table & Index B-Tree + Overflow chains
+    // 3. Load Catalog and verify every Table & Index B-Tree + full index key/rowid consistency
     let catalog = Catalog::load(reader)?;
     for tbl in &catalog.tables {
         let tag = format!("table '{}'", tbl.name);
-        walk_table_pages(reader, tbl.root_page, &tag, 0, &mut claim, &mut problems)?;
-        let table_rows = scan_table_all(reader, tbl.root_page)?.len();
+        walk_table_pages(reader, tbl.root_page, &tag, 0, &mut owners, &mut problems)?;
+        let table_rows = scan_table_all(reader, tbl.root_page)?;
+        if table_rows.windows(2).any(|w| w[0].0 >= w[1].0) {
+            problems.push(format!(
+                "out-of-order or duplicate rowid in table {}",
+                tbl.name
+            ));
+        }
+        let row_map: BTreeMap<RowId, Vec<Value>> = table_rows.iter().cloned().collect();
 
         for ix in catalog.indexes_for_table(&tbl.name) {
             let ix_tag = format!("index '{}'", ix.name);
-            walk_index_pages(reader, ix.root_page, &ix_tag, 0, &mut claim, &mut problems)?;
-            let (leaf, interior) = count_index_cells_by_level(reader, ix.root_page)?;
-            if leaf + interior != table_rows {
+            let mut leaf_depth = None;
+            walk_index_pages(
+                reader,
+                ix.root_page,
+                &ix_tag,
+                0,
+                &mut leaf_depth,
+                &mut owners,
+                &mut problems,
+            )?;
+
+            let orders: Vec<SortOrder> = ix.columns.iter().map(|c| c.order).collect();
+            let ix_entries = scan_index_all(reader, ix.root_page, &orders)?;
+
+            // Full keys include rowid as the final ascending tie breaker.
+            // Their strict order and uniqueness are independent of SQL UNIQUE.
+            for w in ix_entries.windows(2) {
+                let ord = compare_index_key_slices(&w[0].0, &w[1].0, &orders, Collation::Binary)
+                    .then_with(|| w[0].1.cmp(&w[1].1));
+                if ord != Ordering::Less {
+                    problems.push(format!(
+                        "out-of-order or duplicate full key in index {}",
+                        ix.name
+                    ));
+                    break;
+                }
+            }
+            if ix.unique && has_duplicate_unique_prefix(&ix_entries, &orders) {
+                problems.push(format!("non-unique entry in index {}", ix.name));
+            }
+
+            // Derive keys independently from each physical table row instead
+            // of assuming that a row count match proves index correctness.
+            let expected: BTreeMap<RowId, Vec<Value>> = row_map
+                .iter()
+                .map(|(rid, vals)| (*rid, expected_index_key(tbl, ix, *rid, vals)))
+                .collect();
+            if ix.unique {
+                let mut table_keys = expected
+                    .iter()
+                    .map(|(r, v)| (v.clone(), *r))
+                    .collect::<Vec<_>>();
+                table_keys.sort_by(|a, b| {
+                    compare_index_key_slices(&a.0, &b.0, &orders, Collation::Binary)
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+                if has_duplicate_unique_prefix(&table_keys, &orders) {
+                    problems.push(format!(
+                        "duplicate table keys violate UNIQUE index {}",
+                        ix.name
+                    ));
+                }
+            }
+
+            let mut seen_rowids = HashSet::new();
+            for (idx_cols, rid) in &ix_entries {
+                if idx_cols.len() != ix.columns.len() {
+                    problems.push(format!("wrong key arity in index {}", ix.name));
+                }
+                if !seen_rowids.insert(*rid) {
+                    problems.push(format!("duplicate row {} in index {}", rid.get(), ix.name));
+                }
+                let Some(tbl_key) = expected.get(rid) else {
+                    problems.push(format!(
+                        "row {} in index {} missing from table {}",
+                        rid.get(),
+                        ix.name,
+                        tbl.name
+                    ));
+                    continue;
+                };
+                if compare_index_key_slices(idx_cols, tbl_key, &orders, Collation::Binary)
+                    != Ordering::Equal
+                {
+                    problems.push(format!(
+                        "row {} missing from index {} (key mismatch)",
+                        rid.get(),
+                        ix.name
+                    ));
+                }
+            }
+            for (rid, _) in &table_rows {
+                if !seen_rowids.contains(rid) {
+                    problems.push(format!("row {} missing from index {}", rid.get(), ix.name));
+                }
+            }
+            if ix_entries.len() != table_rows.len() {
                 problems.push(format!(
                     "wrong # of entries in index {}: found {}, expected {}",
                     ix.name,
-                    leaf + interior,
-                    table_rows
+                    ix_entries.len(),
+                    table_rows.len()
                 ));
             }
         }
@@ -91,33 +180,65 @@ pub fn run_integrity_check(reader: &impl PageReader) -> Result<Vec<String>> {
 
     Ok(problems)
 }
+
+fn expected_index_key(tbl: &TableMeta, ix: &IndexMeta, rid: RowId, vals: &[Value]) -> Vec<Value> {
+    ix.columns
+        .iter()
+        .map(|ic| {
+            if tbl.rowid_alias_col == Some(ic.table_col_idx) {
+                Value::Integer(rid.get())
+            } else {
+                vals.get(ic.table_col_idx).cloned().unwrap_or(Value::Null)
+            }
+        })
+        .collect()
+}
+
+fn has_duplicate_unique_prefix(keys: &[(Vec<Value>, RowId)], orders: &[SortOrder]) -> bool {
+    keys.windows(2).any(|w| {
+        !w[0].0.iter().any(Value::is_null)
+            && !w[1].0.iter().any(Value::is_null)
+            && compare_index_key_slices(&w[0].0, &w[1].0, orders, Collation::Binary)
+                == Ordering::Equal
+    })
+}
 ```
 
-这段不到 80 行的核心函数同时守住了四道极其硬核的存储引擎不变量：
-
-1. **物理页唯一归属（Exact-Once Ownership）**：通过 `owners: BTreeMap<u32, String>` 为从 `1` 到 `total_pages` 的每一页登记唯一归属者（`sqlite_schema`、`freelist`、某张表或某个索引）。如果同一页被两个结构引用，立刻报告 `referenced multiple times`；如果某页在扫描结束后没有出现在 `owners` 中，立刻报告 `Page {pno}: never used`——这正是抓出孤儿页泄漏的利器。
-2. **表内 `rowid` 严格递增与溢出链表无环**：在 `walk_table_pages` 中，逐页解析 `TableLeafCellRef` 并断言 `c.rowid > prev_rowid`；对每个携带 `first_overflow` 的 Cell，调用 `walk_overflow_pages` 用 `HashSet` 检测溢出链表成环，并把所有溢出页登记到所属表/索引名下。
-3. **Index B-Tree 内部键与叶节点联合计数**：Index B-Tree（`0x02`/`0x0A`）的内部节点存储着真实的索引记录，因此我们在 `walk_index_pages` 中不仅递归遍历 `left_child` 与 `right_most_child`，还会对内部节点 Cell 的 `first_overflow` 同样进行归属登记，最后通过 `count_index_cells_by_level` 验证 `leaf + interior == table_rows`。
-4. **递归深度硬上限**：`walk_table_pages` 与 `walk_index_pages` 均检查 `depth >= MAX_BTREE_DEPTH`，防止恶意构造的父子成环 B-Tree 导致栈溢出。
-
-下面是 `src/integrity/mod.rs` 中三个递归遍历辅助函数的完整实现，注意它们如何统一通过闭包 `claim` 上报每一页的归属，并在 `IndexInterior` 分支同时校验内部键的溢出链与子节点：
+物理递归层实现如下：
 
 ```rust
+/// Returns `true` if `pid` was newly claimed, or `false` if already visited (caller MUST stop recursing!).
+fn claim_page(
+    owners: &mut BTreeMap<u32, String>,
+    pid: PageId,
+    owner: &str,
+    problems: &mut Vec<String>,
+) -> bool {
+    if let Some(prev) = owners.get(&pid.get()) {
+        problems.push(format!(
+            "Page {}: referenced multiple times (by '{}' and '{}')",
+            pid.get(),
+            prev,
+            owner
+        ));
+        return false;
+    }
+    owners.insert(pid.get(), owner.to_string());
+    true
+}
+
 fn walk_overflow_pages(
     reader: &impl PageReader,
     first: Option<PageId>,
     owner: &str,
-    claim: &mut impl FnMut(PageId, &str, &mut Vec<String>),
+    owners: &mut BTreeMap<u32, String>,
     problems: &mut Vec<String>,
 ) -> Result<()> {
     let mut cur = first;
-    let mut seen = HashSet::new();
     while let Some(pid) = cur {
-        if !seen.insert(pid) {
-            problems.push(format!("overflow cycle at {pid} in {owner}"));
+        if !claim_page(owners, pid, owner, problems) {
             break;
         }
-        claim(pid, owner, problems);
         let page = reader.read_page(pid)?;
         cur = PageId::from_be_bytes_opt([page[0], page[1], page[2], page[3]]);
     }
@@ -129,14 +250,16 @@ fn walk_table_pages(
     pid: PageId,
     owner: &str,
     depth: usize,
-    claim: &mut impl FnMut(PageId, &str, &mut Vec<String>),
+    owners: &mut BTreeMap<u32, String>,
     problems: &mut Vec<String>,
 ) -> Result<()> {
     if depth >= MAX_BTREE_DEPTH {
         problems.push(format!("Table B-Tree depth exceeded at {pid} in {owner}"));
         return Ok(());
     }
-    claim(pid, owner, problems);
+    if !claim_page(owners, pid, owner, problems) {
+        return Ok(());
+    }
     let buf = reader.read_page(pid)?;
     let view = parse_table_page(pid, &buf)?;
     match view.page_type() {
@@ -144,19 +267,28 @@ fn walk_table_pages(
             let mut prev_rowid = None;
             for i in 0..view.cell_count() {
                 let c = TableLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                if let Some(prev) = prev_rowid && c.rowid <= prev {
+                if let Some(prev) = prev_rowid
+                    && c.rowid <= prev
+                {
                     problems.push(format!("out-of-order rowid on {pid} in {owner}"));
                 }
                 prev_rowid = Some(c.rowid);
-                walk_overflow_pages(reader, c.first_overflow, owner, claim, problems)?;
+                walk_overflow_pages(reader, c.first_overflow, owner, owners, problems)?;
             }
         }
         BtreePageType::TableInterior => {
             for i in 0..view.cell_count() {
                 let c = TableInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                walk_table_pages(reader, c.left_child, owner, depth + 1, claim, problems)?;
+                walk_table_pages(reader, c.left_child, owner, depth + 1, owners, problems)?;
             }
-            walk_table_pages(reader, view.right_most_child().unwrap(), owner, depth + 1, claim, problems)?;
+            walk_table_pages(
+                reader,
+                view.right_most_child().unwrap(),
+                owner,
+                depth + 1,
+                owners,
+                problems,
+            )?;
         }
         _ => {}
     }
@@ -168,30 +300,59 @@ fn walk_index_pages(
     pid: PageId,
     owner: &str,
     depth: usize,
-    claim: &mut impl FnMut(PageId, &str, &mut Vec<String>),
+    leaf_depth: &mut Option<usize>,
+    owners: &mut BTreeMap<u32, String>,
     problems: &mut Vec<String>,
 ) -> Result<()> {
     if depth >= MAX_BTREE_DEPTH {
         problems.push(format!("Index B-Tree depth exceeded at {pid} in {owner}"));
         return Ok(());
     }
-    claim(pid, owner, problems);
+    if !claim_page(owners, pid, owner, problems) {
+        return Ok(());
+    }
     let buf = reader.read_page(pid)?;
     let view = parse_index_page(pid, &buf)?;
+    if depth > 0 && view.cell_count() == 0 {
+        problems.push(format!("empty non-root index page {pid} in {owner}"));
+    }
     match view.page_type() {
         BtreePageType::IndexLeaf => {
+            if let Some(expected_depth) = *leaf_depth {
+                if depth != expected_depth {
+                    problems.push(format!("unbalanced index leaf at {pid} in {owner}"));
+                }
+            } else {
+                *leaf_depth = Some(depth);
+            }
             for i in 0..view.cell_count() {
                 let c = IndexLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                walk_overflow_pages(reader, c.first_overflow, owner, claim, problems)?;
+                walk_overflow_pages(reader, c.first_overflow, owner, owners, problems)?;
             }
         }
         BtreePageType::IndexInterior => {
             for i in 0..view.cell_count() {
                 let c = IndexInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                walk_overflow_pages(reader, c.first_overflow, owner, claim, problems)?;
-                walk_index_pages(reader, c.left_child, owner, depth + 1, claim, problems)?;
+                walk_overflow_pages(reader, c.first_overflow, owner, owners, problems)?;
+                walk_index_pages(
+                    reader,
+                    c.left_child,
+                    owner,
+                    depth + 1,
+                    leaf_depth,
+                    owners,
+                    problems,
+                )?;
             }
-            walk_index_pages(reader, view.right_most_child().unwrap(), owner, depth + 1, claim, problems)?;
+            walk_index_pages(
+                reader,
+                view.right_most_child().unwrap(),
+                owner,
+                depth + 1,
+                leaf_depth,
+                owners,
+                problems,
+            )?;
         }
         _ => {}
     }
@@ -199,13 +360,16 @@ fn walk_index_pages(
 }
 ```
 
-举一个直观的追踪案例：假设数据库有 3 页——Page 1 存放 `sqlite_schema`，Page 2 是表 `t` 的根页，Page 3 是二级索引 `ix` 的根页。若早期有 bug 的 `DROP TABLE t` 只删除了 `sqlite_schema` 中的两行元数据而忘了把 Page 2 和 Page 3 放进 Freelist：
-- 遍历结束后，`owners` 中只有 `{1: "sqlite_schema"}`，`total_pages = 3`；
-- 第 4 步循环扫描 `1..=3` 立即产出 `["Page 2: never used", "Page 3: never used"]`；
-- 只有当 `DROP TABLE` 递归回收表和索引的所有物理页并更新 Page 1 文件头的 `first_freelist_trunk` 与 `total_freelist_pages` 后，`owners` 才会变成 `{1: "sqlite_schema", 2: "freelist", 3: "freelist"}`，此时 `problems` 为空，`PRAGMA integrity_check;` 才真正返回 `"ok"`。
+举一个孤立页的案例：Page 1 是系统表、Page 2 表根、Page 3 索引根。如果 DROP TABLE 只删除系统表记录但不释放表页和索引页，遍历结束 owners 只剩 Page 1，最后检查会报告 Page 2、3 未使用。只有将这两页归还 Freelist 并更新头部计数，才可能返回 ok。
 
-> **SQLite 内核揭秘：`PRAGMA integrity_check` 的底层实现**
-> 官方 SQLite 在 `src/btree.c` 的 `sqlite3BtreeIntegrityCheck()` 中采用了完全同构的思路：它分配一个长度为 `nPage` 的引用计数数组 `aRef[]`，自顶向下遍历 `sqlite_schema`、每张表、每个索引、每条溢出链以及 Freelist，把访问到的页号计数加一。扫描结束后，任何 `aRef[i] == 0` 都是孤儿页（`Page i is never used`），任何 `aRef[i] > 1` 都是双重引用（`Multiple uses for byte/page`）。
+第四轮专项实验则更难：官方 SQLite 创建 1000 条具有完全相同索引列值的普通索引记录，然后仅在临时测试库中通过 writable_schema 将该索引的 DDL 改成 UNIQUE。表和索引的数量、rowid、完整键有序性均不受影响，但官方 sqlite3 的 `PRAGMA integrity_check` 报 `non-unique entry in index ix`。本版的索引扫描及从表推导的独立检查均能识别该违反唯一约束的数据库。本实验不可用于正式数据库或修复已有损坏文件；只是在临时目录制造测试反例。
+
+```bash
+cargo test --offline --locked --test index_integrity_v3 integrity_check_rejects_corresponding_duplicate_unique_keys_even_if_counts_match
+cargo test --offline --locked --test index_integrity_v3
+```
+
+注意，这仍然是支持的 SQLite 格式/SQL 子集内的物理和语义检查，不表示遍历了工业级 SQLite 所有可能的文件损坏模式。超过支持范围的 schema 或读取失败会返回明确错误，而不是模拟成功。以独立 SQLite oracle 的完整性检查和实际查询差分作为交叉门禁。
 
 ## 24.3 十二场真实回归战役：`acceptance_review.rs` 深度复盘
 
@@ -462,6 +626,29 @@ cargo test --offline --locked --test durability_matrix
 
 实际运行（第三轮修复后）：`running 10 tests`，最终 `10 passed; 0 failed; 0 ignored`。测试结果描述的是这个确定性存储模型，不意味着生产数据库已经通过跨文件系统、真实电源切断、坏扇区和长期并发压力测试。
 
+### 第四轮补强：物理页前缀、损坏保留与完整提交的边界
+
+`tests/wal_recovery_extended.rs` 新增七组测试。上一轮的 `FaultInjectionStorage` 多数测试将未同步变化全部丢弃；真实断电可能只有部分变化落盘。本轮使用同一份已提交 WAL 和每次重新构造的主库字节镜像，分别覆盖：
+
+| 测试族 | 变化空间 | 核心断言 |
+| :--- | :--- | :--- |
+| Checkpoint 增长前缀 | 每个页写失败位置，持久化 0/1/100/4095/4096/4097 字节及各页边界、边界后 113 字节 | 合并视图可读全部长文本；完整性 OK；完成 Truncate 后独立主库重启仍正确 |
+| 长度更新/同步错误 | 每页各持久化 1/99/4095/4096 字节，其他未同步变化不落盘 | 即使物理文件已延伸，WAL 覆盖的实际数据仍正确 |
+| WAL 损坏 | 非空短头、完整头多个字段、每个完整帧的页号/提交标记/salt/CRC/保留字节/正文 | 明确 Corrupt，日志 volatile 与 durable 字节均不改变 |
+| 未确认追加边界 | sync 返回错误的三页事务只落盘一部分，枚举帧边界及前后 1 字节 | 没有完整有效提交则恢复旧事务，完整有效提交则恢复新事务 |
+| 读取及文件长度查询 | WAL 头及各完整帧读取，主库/日志/WAL 文件大小读失败 | I/O 错误向上传播，不误删除日志，故障解除可重开 |
+| 已缺失主库页 | 截短主库使未被本轮 WAL 修改的表页丢失 | 不被 WAL 覆盖的缺页使打开明确失败，原 WAL 保留 |
+| 有效 CRC 但逻辑页数矛盾 | 将最后一个 Page 1 版本的页数字段改成 0 或 u32 最大值，再重算全部链式 CRC | 仍然报 Corrupt，不能用主库长度推断覆盖 WAL 显式提交标记 |
+
+```bash
+cargo test --offline --locked --test v3_review wal_
+cargo test --offline --locked --test wal_recovery_extended -- --nocapture
+```
+
+实际运行：两项原始 WAL 审核用例通过；扩展套件 7/7 通过，其中 Checkpoint 写入失败后的 40 个字节前缀变体与长度/同步失败后的 40 个页面片段变体均通过。
+
+与第 22 章一致：完整异常帧或非空短头既可能是撕裂写，也可能是介质破坏曾经确认的提交；在没有额外外部持久水位的自有格式中，不猜测并删除。这样有时会拒绝一份原本可以通过人工判断修复的日志，但不会把存在的字节证据悄悄清除。这个行为特意区分了可用性与数据安全。
+
 ## 24.7 拒绝 `thread::sleep`：基于 `Barrier` 的确定性并发与 MVCC 验证
 
 多线程并发测试中最糟糕的写法就是到处塞 `thread::sleep(Duration::from_millis(50))`——在空闲开发机上它可能碰巧按你预想的交错顺序执行，但放到高负载 CI 容器里就会频发偶发失败（Flaky Test），更无法精确锁定“旧读者刚刚捕获快照、写者恰好提交并触发 Checkpoint、旧读者随后首次读取目标页”这一最严苛的竞态窗口。
@@ -629,21 +816,59 @@ cargo test --offline --locked --all-targets
 ### 本章与全书收官练习
 
 1. **扩展 `integrity_check`**：在 `src/integrity/mod.rs` 的 `walk_index_pages` 中增加**索引键严格有序性校验**——使用 `compare_storage_values` 验证每个索引页内相邻 Cell 以及跨内部节点分隔键满足 `prev_key < cur_key`（按索引定义的 `SortOrder`），并构造一个故意颠倒两个索引 Cell 顺序的损坏页测试，确认 `run_integrity_check` 能精准捕获。
-2. **补充第 11 个崩溃点（C10 自动化）**：仿照 `tests/crash_recovery.rs`，使用 `FaultInjectionStorage` 构造“WAL 模式 `CheckpointMode::Full` 回写主库第 2 页时注入写失败并模拟断电”的测试用例，验证重开后数据既不丢失也不损坏。
+2. **扩大部分落盘矩阵**：在 `tests/wal_recovery_extended.rs` 已有 `CheckpointMode::Truncate` 多页增长崩溃矩阵基础上，再加入旧快照仍存活的 Passive Checkpoint、删除大记录后的 freelist 复用和物理尾页变化，用真实查询结果与完整性检查核验。
 3. **编写你的第一个 Fuzz Target**：在本地安装 `cargo-fuzz`（或编写基于 `StdRng` 的随机字节变异循环），对 `decode_record` 连续投喂 1,000,000 份随机变异字节切片，验证其 0 `panic`、0 死循环且内存占用恒定。
 4. **设计 `Tie-Group` 差分比对器**：在 `tests/differential.rs` 中实现 `assert_ordered_with_ties(mini_rows, ref_rows, key_cols)`，用于验证 `SELECT id, dept FROM users ORDER BY dept ASC` 这类 `ORDER BY` 存在并列键的查询（`dept` 严格有序，相同 `dept` 内的 `id` 集合构成多重集相等）。
 
 > **最后一句寄语**
 > 造轮子的意义从来不是取代 SQLite——SQLite 是计算机工程史上经受过数十亿台设备考验的奇迹。造轮子的意义在于：从此以后，当你再写下一条 `SELECT ... LEFT JOIN ... GROUP BY` 或开启一个 `WAL` 事务时，你脑海里浮现的不再是模糊的八股名词，而是一页页真实、精密、清晰运转的 4096 字节。
 
-全书正文完。本版最终完整教学工程对应 `v2-ch24-final`；`ch24-final` 与 `v2-engine-verified` 仅是保留的初版及中期整改历史标签。
+全书正文完。本版最终完整教学工程对应 `v3-ch24-final`；`ch24-final`、`v2-engine-verified` 和 `v2-ch24-final` 是保留的历史版本。
 
-## 阶段源码实验（v2）
 
-以下是从**独立的教学源码标签 `v2-ch24-final`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+## 24.10 第四轮审核：为什么 65 项测试通过仍然不够？
+
+这一版不是用增加页数代替工程验证。真实的 SQLite 3.55.0 交叉审查对上一版追加了 13 个最小反例，初次重跑时 13 个全部失败。这些是有意挑选的反例，不能把 0/13 当成全系统的错误率。同样，原有 65 项全部通过亦不能证明安全性。应先锁定可复现的失败，再扩展测试覆盖同一不变量的邻近边界。
+
+| 审核反例 | 以前为什么漏过 | 现在如何复核 |
+|---|---|---|
+| 索引删空仍留两个内部键 | 把前驱为空解释为目标不存在，调用侧忽略删除结果 | 检查表及所有索引记录的双向对应，运行多轮官方完整性检查；第 16 章介绍本地替换及保守重建 |
+| UNIQUE 重复内部键 | 用索引列加 RowId 定位，检查了错误前缀 | 独立前缀下界查找及从表推导键验证，含复合 DESC、NULL 和负零 |
+| 检查器返回 ok 但索引有重复 | 仅依赖键与记录数量 | 验证完整键严格顺序、RowId 双射和两套 UNIQUE 前缀验证 |
+| Checkpoint 仅首页落盘后重启失败 | 先用物理长度打开 Pager，误拒绝 WAL 能补齐的页面 | 先恢复 WAL 再校验合并逻辑视图；第 22–23 章包含扩容及部分落盘实验 |
+| WAL 中段损坏丢掉两次已确认提交 | 把所有 CRC 错误当作正常尾部 | 完整坏帧失败封锁，保存原始日志，不报告旧结果为成功 |
+| 表索引同名、重复主键、普通索引误认唯一 | 分离对象名称空间、布尔约束丢失重复次数、字符串 contains 判断语法 | 统一名称检查、正式 Lexer/Parser 与元数据约束；第 8、12、15 章 |
+| 整数除法、取模溢出；浮点取模；SUM 溢出 | Rust 原生运算和浮点自动转换并不等价于 SQLite | checked_div/checked_rem、整数转换规则、SUM 与 AVG 分离；第 13、19 章 |
+| GROUP BY 1 | 把整数位置当普通常量 | 绑定到第一个投影表达式，验证范围和别名 |
+| INSERT 重复列 | 每次覆盖同一赋值槽 | 普通列首项保留，RowId 别名对照 SQLite 的特殊行为，并保留表达式求值 |
+
+### 先看真实失败，再运行新版本
+
+上一版的 13 项用例现在原样保留在 `tests/v3_review.rs`。它们并非被修改成适配本引擎行为。
 
 ```bash
-git switch --detach v2-ch24-final
+cargo test --offline --locked --test v3_review
+cargo test --offline --locked --test index_integrity_v3
+cargo test --offline --locked --test schema_dml_regression
+cargo test --offline --locked --test numeric_v3
+cargo test --offline --locked --test wal_recovery_extended
+cargo test --offline --locked --test v3_integration
+```
+
+这里的最后一项综合测试从官方 SQLite 建库开始。在两种日志模式下各进行 12 轮随机 DML，每轮 8 次写操作；每轮制造多行语句第二条记录的 UNIQUE 冲突，检查第一条操作也被还原。查询包括范围、NULL、有序结果和 GROUP BY 列序号。每轮都先在内核内运行完整性检查，再同步主库、关闭 mini-sqlite，改由 SQLite 官方 CLI 进行完整性检查及所有数据行对比。这样可以发现只有某个子系统独立通过，组合起来却损坏数据库的问题。
+
+### 验收记录不是证明
+
+本稿实际运行 Rust 全目标 105 项测试，包括原有 65 项、用户新增 13 项、针对这些问题增加的 27 项。严格格式、Clippy 检查通过。恢复矩阵增加 40 个持久化前缀和 40 个部分页面落盘变体，还有逐帧损坏、短头、逻辑矛盾及 I/O 错误。随机测试固定种子便于复现，每轮都保留断言；增加种子和输入规模仍然有意义。
+
+结果只说明这些已执行测试场景全部通过，不是对 SQLite 所有语法、每种实际文件系统异常或并发协议的形式化证明。书及引擎仍为待独立复审的教学候选版本，不要直接使用真实业务数据试验故障注入。
+
+## 阶段源码实验（v3）
+
+以下是从**独立的教学源码标签 `v3-ch24-final`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+
+```bash
+git switch --detach v3-ch24-final
 cargo test --offline --locked --test chapter_24
 ```
 
@@ -704,4 +929,4 @@ fn end_to_end_sqlite_handoff() {
 }
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

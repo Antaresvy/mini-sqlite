@@ -5,6 +5,7 @@ import re
 import os
 import subprocess
 import tempfile
+import argparse
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -16,8 +17,12 @@ def out(*args, cwd=ROOT):
 
 def main():
     os.environ.setdefault("CARGO_BUILD_JOBS", "2")
-    tags = sorted(t for t in out("git", "tag", "--list", "v2-ch*").splitlines()
-                  if re.fullmatch(r"v2-ch\d\d-.+", t))
+    parser = argparse.ArgumentParser(description=__doc__)
+    default = "v3" if out("git", "tag", "--list", "v3-ch*") else "v2"
+    parser.add_argument("--edition", choices=("v2", "v3"), default=default)
+    edition = parser.parse_args().edition
+    tags = sorted(t for t in out("git", "tag", "--list", f"{edition}-ch*").splitlines()
+                  if re.fullmatch(rf"{edition}-ch\d\d-.+", t))
     assert [t[5:7] for t in tags] == [f"{i:02d}" for i in range(1, 25)], tags
     commits = [out("git", "rev-list", "-n1", tag) for tag in tags]
     assert len(set(commits)) == 24, "chapter tags not all distinct"

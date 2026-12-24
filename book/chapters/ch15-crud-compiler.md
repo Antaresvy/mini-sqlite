@@ -86,13 +86,26 @@ temporary transaction handle -> acquire writer
 因此，`exec_create_table` 选择**显式拒绝（Fail-fast）**需要隐式自动索引的列定义，引导用户使用 `INTEGER PRIMARY KEY` 或显式 `CREATE UNIQUE INDEX`。第三轮回归还确认：重复列名（含大小写变体）必须在分配根页之前拒绝；即使 `INTEGER PRIMARY KEY UNIQUE` 在官方 SQLite 中能建立额外索引，我们也不能在没有实现隐式索引的前提下接受它。下面代码中保守地拒绝所有列级 `UNIQUE`，包括 rowid 别名上的冗余声明：
 
 ```rust
-// src/database.rs
 fn exec_create_table(tx: &mut WriteTransaction, stmt: &CreateTableStmt) -> Result<()> {
+    if tx
+        .catalog
+        .indexes
+        .iter()
+        .any(|i| i.name.eq_ignore_ascii_case(&stmt.name))
+    {
+        return Err(Error::Schema(format!("index {} already exists", stmt.name)));
+    }
     if tx.catalog.find_table(&stmt.name).is_some() {
         if stmt.if_not_exists {
             return Ok(());
         }
         return Err(Error::Schema(format!("table {} already exists", stmt.name)));
+    }
+    if stmt.name.to_ascii_lowercase().starts_with("sqlite_") || stmt.columns.is_empty() {
+        return Err(Error::Schema(format!(
+            "invalid user table definition: {}",
+            stmt.name
+        )));
     }
     let mut seen_cols = HashSet::new();
     let pk_count = stmt.columns.iter().filter(|c| c.primary_key).count();
@@ -132,6 +145,16 @@ fn exec_create_table(tx: &mut WriteTransaction, stmt: &CreateTableStmt) -> Resul
 }
 ```
 
+#### 表与索引共用的名称空间
+
+如果先有 `CREATE TABLE t(a INTEGER); CREATE INDEX ix ON t(a);`，再执行 `CREATE TABLE IX(b INTEGER)`，官方 SQLite 会拒绝，因为已有索引叫 ix。旧版分别只检查表重名或索引重名，导致跨类型同名的 Schema 也能写入。v3 在分配根页之前验证另一类对象是否占用该名字，并对名称使用 ASCII 大小写不敏感比较。CREATE TABLE IF NOT EXISTS 只能跳过同名表，不能跳过同名索引；CREATE INDEX IF NOT EXISTS 同理。还要先查找目标表，因为 IF NOT EXISTS 不会令不存在的目标表变得有效。拒绝路径不分配页、不递增 schema_cookie。Catalog 重加载会独立再次检查表/索引是否共享名称或根页，防止外部错误目录绕过 DDL 前置检查。
+
+```bash
+cargo test --offline --locked --test schema_dml_regression table_and_index_names_share_one_case_insensitive_namespace
+```
+
+第三轮回归同时在官方 sqlite3 与 mini-sqlite 的临时库执行五个拒绝案例和两个合法 IF NOT EXISTS no-op，并互测完整性与 sqlite_schema 最终记录。
+
 ### 15.3.2 `CREATE INDEX` 与存量数据回填
 
 `exec_create_index` 除了把索引元信息写入 `sqlite_schema` 之外，还必须扫描基表的全部存量数据并回填到新建的 Index B-Tree 中。注意一个非常精妙的顺序细节：我们先把 `type='index'` 的目录项插入 `Page 1` 并立即调用 `tx.catalog = Catalog::load(tx)?`，随后从刚刚重新解析出的 `Catalog` 里取出 `idx_meta`。这样做可以确保 `CREATE INDEX` 时的列顺序（`ASC`/`DESC`）、唯一性标志（`UNIQUE`）与数据库重启后从 `sqlite_schema` 恢复出来的元数据**100% 同源**。
@@ -139,8 +162,15 @@ fn exec_create_table(tx: &mut WriteTransaction, stmt: &CreateTableStmt) -> Resul
 如果这是一条 `CREATE UNIQUE INDEX` 且存量数据中已经存在重复值，`index_btree_insert` 会立即返回 `Error::Constraint`，外层的 `StatementGuard` 会把刚刚分配的索引根页与 `sqlite_schema` 记录一并回滚：
 
 ```rust
-// src/database.rs
 fn exec_create_index(tx: &mut WriteTransaction, stmt: &CreateIndexStmt) -> Result<()> {
+    let table = tx
+        .catalog
+        .find_table(&stmt.table_name)
+        .ok_or_else(|| Error::Schema(format!("no such table: {}", stmt.table_name)))?
+        .clone();
+    if tx.catalog.find_table(&stmt.name).is_some() {
+        return Err(Error::Schema(format!("table {} already exists", stmt.name)));
+    }
     if tx
         .catalog
         .indexes
@@ -152,11 +182,20 @@ fn exec_create_index(tx: &mut WriteTransaction, stmt: &CreateIndexStmt) -> Resul
         }
         return Err(Error::Schema(format!("index {} already exists", stmt.name)));
     }
-    let table = tx
-        .catalog
-        .find_table(&stmt.table_name)
-        .ok_or_else(|| Error::Schema(format!("no such table: {}", stmt.table_name)))?
-        .clone();
+    if stmt.name.to_ascii_lowercase().starts_with("sqlite_") || stmt.columns.is_empty() {
+        return Err(Error::Schema(format!(
+            "invalid user index definition: {}",
+            stmt.name
+        )));
+    }
+    for (name, _) in &stmt.columns {
+        if table.find_column(name).is_none() {
+            return Err(Error::Schema(format!(
+                "no such column: {}.{name}",
+                table.name
+            )));
+        }
+    }
 
     let root = init_empty_index_root(tx)?;
     let schema_rowid = max_table_rowid(tx, PageId::ROOT)?
@@ -248,7 +287,6 @@ fn free_table_btree_recursive(
 而在 `exec_drop_table` 中，先依次回收并注销所有二级索引，再回收并注销主表，最后递增 `schema_cookie` 并重新加载 `Catalog`：
 
 ```rust
-// src/database.rs
 fn exec_drop_table(tx: &mut WriteTransaction, name: &str, if_exists: bool) -> Result<()> {
     let Some(table) = tx.catalog.find_table(name).cloned() else {
         if if_exists {
@@ -260,10 +298,20 @@ fn exec_drop_table(tx: &mut WriteTransaction, name: &str, if_exists: bool) -> Re
     let indexes: Vec<_> = tx.catalog.indexes_for_table(&table.name).cloned().collect();
     for ix in &indexes {
         free_index_btree(tx, ix.root_page)?;
-        table_btree_delete(tx, PageId::ROOT, ix.schema_rowid)?;
+        if !table_btree_delete(tx, PageId::ROOT, ix.schema_rowid)? {
+            return Err(Error::Corrupt(format!(
+                "missing schema row for index '{}'",
+                ix.name
+            )));
+        }
     }
     free_table_btree(tx, table.root_page)?;
-    table_btree_delete(tx, PageId::ROOT, table.schema_rowid)?;
+    if !table_btree_delete(tx, PageId::ROOT, table.schema_rowid)? {
+        return Err(Error::Corrupt(format!(
+            "missing schema row for table '{}'",
+            table.name
+        )));
+    }
     tx.header_mut().schema_cookie = tx.header().schema_cookie.wrapping_add(1);
     tx.catalog = Catalog::load(tx)?;
     Ok(())
@@ -304,11 +352,13 @@ fn exec_drop_table(tx: &mut WriteTransaction, name: &str, if_exists: bool) -> Re
 
 
 ```rust
-// src/vdbe/dml.rs（节选）
 pub enum DmlOpcode {
     InitInsertRow,
     EvalInsertValue {
         column: usize,
+        expr: BoundExpr,
+    },
+    EvalInsertDiscard {
         expr: BoundExpr,
     },
     ApplyInsertAffinity {
@@ -379,7 +429,6 @@ pub enum DmlOpcode {
 
 
 ```rust
-// src/vdbe/dml.rs（节选）
 Statement::Insert(ins) => {
     let target_cols = if let Some(ref names) = ins.columns {
         names
@@ -389,6 +438,15 @@ Statement::Insert(ins) => {
     } else {
         (0..table.columns.len()).collect()
     };
+    // SQLite uses the first occurrence of an ordinary target column,
+    // but the last supplied value for a rowid alias. Compare resolved
+    // column numbers, not spelling (column names are case insensitive).
+    let mut selected = vec![None; table.columns.len()];
+    for (pos, &column) in target_cols.iter().enumerate() {
+        if selected[column].is_none() || table.columns[column].is_rowid_alias {
+            selected[column] = Some(pos);
+        }
+    }
     for values in &ins.values {
         if values.len() != target_cols.len() {
             return Err(Error::Execution(
@@ -396,11 +454,13 @@ Statement::Insert(ins) => {
             ));
         }
         ops.push(DmlOpcode::InitInsertRow);
-        for (&column, expr) in target_cols.iter().zip(values) {
-            ops.push(DmlOpcode::EvalInsertValue {
-                column,
-                expr: bind_expr(&[], expr)?,
-            });
+        for (pos, (&column, expr)) in target_cols.iter().zip(values).enumerate() {
+            let expr = bind_expr(&[], expr)?;
+            if selected[column] == Some(pos) {
+                ops.push(DmlOpcode::EvalInsertValue { column, expr });
+            } else {
+                ops.push(DmlOpcode::EvalInsertDiscard { expr });
+            }
         }
         for column in 0..table.columns.len() {
             ops.push(DmlOpcode::ApplyInsertAffinity { column });
@@ -430,7 +490,7 @@ fn append_insert(ops: &mut Vec<DmlOpcode>, indexes: usize) {
 如果目标表有 $c$ 列、给出 $k$ 个目标值、有 $m$ 个二级索引，一组 VALUES 的静态指令数为
 
 - 初始化行：1 条；
-- 计算表达式：$k$ 条；
+- 计算表达式或丢弃重复表达式：$k$ 条；
 - 施加类型亲和性与非空检查：$c$ 条；
 - 决定 rowid：1 条；
 - 生成 Record 并写表：2 条；
@@ -439,6 +499,91 @@ fn append_insert(ops: &mut Vec<DmlOpcode>, indexes: usize) {
 合计 $4+k+c+m$ 条；若有 $n$ 组 VALUES，整个程序最后再加 1 条 `Halt`。例如 `n=1,c=2,k=2,m=1` 时就是 10 条。VALUES 的静态展开是为了便于教学和观察，并不是说大批量导入一定要复制 $n$ 份指令；真实产品可以把 VALUES 变成输入缓冲区，让一组指令反复读取下一行。当前代价是程序长度随 VALUES 数量线性增长。
 
 注意两个顺序：一是填充目标列的顺序由 SQL 列清单决定，应用亲和性的顺序由表的列定义决定；二是先写表再写索引。后者不是一个任意的性能选择，而是在生成新的 rowid、计算索引键和检查唯一性之间建立可追踪的先后关系。它并不意味着可以向外部会话暴露“表已经有了，但索引还未有”的中间状态，因为 VM 所有操作均位于事务写集合内部，且在语句结束前存在可回滚的保存点。
+
+### 15.4.2.1 同一 INSERT 里重复列名到底取哪一个？
+
+不能把目标列清单简单地转换为映射然后覆盖。例如下列 SQL 中，A 与 a 在 SQLite 中指同一列：
+
+```sql
+CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b TEXT);
+INSERT INTO t(A,a,ID,id,b,B)
+VALUES(2,NULL,NULL,99,'first','last'),
+      (4,5,1,77,'x','y');
+SELECT id,a,b FROM t ORDER BY id;
+```
+
+如果仅逐个发射 EvalInsertValue 到相同的列槽位，后写入的普通列将覆盖前一个。本例 a 最终变为 NULL，还会触发 NOT NULL 错误。但官方 SQLite 的真实行为是普通列采用第一个目标值。更有趣的是 rowid 别名 id 的多次指定采用最后一个；不能用统一的 first-wins 简化 rowid 特例。这不是常规教学 SQL 推荐写法，但数据库必须在实现已支持语法时给出确定语义，不能用字符串大小写或列出现顺序的偶然实现差异决定结果。
+
+我们在编译阶段按已绑定列序号建立 selected 表。首次遇到普通列时记下目标参数位置；若再次遇到它，则保留第一次位置；若它是 rowid 别名，则改为最新位置。这样第一个例子中的选择结果为：
+
+| 输入位置 | 名字 | 物理列号 | 是否写入行槽位 | 值 |
+| :--- | :--- | :--- | :--- | :--- |
+| 0 | A | 1 | 是 | 2 |
+| 1 | a | 1 | 否 | NULL |
+| 2 | ID | 0 | 否 | NULL |
+| 3 | id | 0 | 是 | 99 |
+| 4 | b | 2 | 是 | first |
+| 5 | B | 2 | 否 | last |
+
+注意我们仍会绑定每个 VALUES 表达式，不能因为其目标槽位最终不使用就忽略未知列或未知函数。为此新增真实指令 EvalInsertDiscard，对未被选择的表达式求值但不覆盖目标列。这样既保留指令级可观察性，也保证后续约束只检查最终被选择的值。被丢弃的表达式不能写进 Record，也不能改变自动 rowid 选择结果。
+
+可以复现实验：
+
+```bash
+lab2=$(mktemp -d)
+cargo run --offline --locked --quiet -- "$lab2/duplicate.db" \
+  "CREATE TABLE t(id INTEGER PRIMARY KEY,a INTEGER NOT NULL,b TEXT); EXPLAIN INSERT INTO t(A,a,ID,id,b,B) VALUES(2,NULL,NULL,99,'first','last');"
+```
+
+实际指令（完整 Debug 字面值）：
+
+```text
+plan
+-- DML Bytecode --
+Target table=t root=2
+addr  opcode
+0000  InitInsertRow
+0001  EvalInsertValue { column: 1, expr: Literal(Integer(2)) }
+0002  EvalInsertDiscard { expr: Literal(Null) }
+0003  EvalInsertDiscard { expr: Literal(Null) }
+0004  EvalInsertValue { column: 0, expr: Literal(Integer(99)) }
+0005  EvalInsertValue { column: 2, expr: Literal(Text("first")) }
+0006  EvalInsertDiscard { expr: Literal(Text("last")) }
+0007  ApplyInsertAffinity { column: 0 }
+0008  ApplyInsertAffinity { column: 1 }
+0009  ApplyInsertAffinity { column: 2 }
+0010  ResolveInsertRowid
+0011  MakeRecord
+0012  TableInsert
+0013  Halt
+```
+
+现在真正执行写入及官方互测：
+
+```bash
+cargo run --offline --locked --quiet -- "$lab2/duplicate.db" \
+  "INSERT INTO t(A,a,ID,id,b,B) VALUES(2,NULL,NULL,99,'first','last'),(4,5,1,77,'x','y'); SELECT id,a,b FROM t ORDER BY id;"
+sqlite3 "$lab2/duplicate.db" 'PRAGMA integrity_check; SELECT id,a,b FROM t ORDER BY id;'
+```
+
+实际结果如下：
+
+```text
+id|a|b
+77|4|x
+99|2|first
+ok
+77|4|x
+99|2|first
+```
+
+这里 NULL 未覆盖第一个普通列值，a 的 NOT NULL 约束正常通过；rowid 分别采用最后一个指定 id（99、77）。如果反过来令首次 a 为 NULL、第二个 a 为 1，则必须触发 NOT NULL 约束，而不是被后一个值悄悄填补。
+
+```bash
+cargo test --offline --locked --test schema_dml_regression duplicate_insert_target_matches_sqlite_for_columns_and_rowid_aliases
+```
+
+
 
 ### 15.4.3 解释器的 rowid、约束与 Record 寄存器
 
@@ -732,7 +877,6 @@ cargo run --offline --locked --quiet -- "$lab/write.db" \
 
 
 ```rust
-// src/vdbe/dml.rs（节选）
 DmlOpcode::NextStaged { jump_if_done } => {
     if let Some(row) = self.staged.pop_front() {
         *current = row;
@@ -751,11 +895,14 @@ DmlOpcode::TableInsert => {
     )?;
 }
 DmlOpcode::TableDelete => {
-    table_btree_delete(
-        tx,
-        table.root_page,
-        current.old.as_ref().expect("old row").0,
-    )?;
+    let rowid = current.old.as_ref().expect("old row").0;
+    if !table_btree_delete(tx, table.root_page, rowid)? {
+        return Err(Error::Corrupt(format!(
+            "missing table row {} in '{}'",
+            rowid.get(),
+            table.name
+        )));
+    }
 }
 DmlOpcode::IndexInsert { index } => {
     let ix = &indices[index];
@@ -769,12 +916,26 @@ DmlOpcode::IndexDelete { index } => {
     let (rid, values) = current.old.as_ref().expect("old row");
     let key = index_key(table, ix, *rid, values);
     let orders = ix.columns.iter().map(|col| col.order).collect::<Vec<_>>();
-    index_btree_delete(tx, ix.root_page, &key, *rid, &orders)?;
+    if !index_btree_delete(tx, ix.root_page, &key, *rid, &orders)? {
+        return Err(Error::Corrupt(format!(
+            "missing index entry for row {} in '{}'",
+            rid.get(),
+            ix.name
+        )));
+    }
 }
 ```
 
 
 设一张表有三个二级索引，UPDATE 的每个候选行需要执行三次 IndexDelete、一次 TableDelete、一次 MakeRecord、一次 TableInsert、三次 IndexInsert，共九条具体变更/编码操作；接着还存在 NextStaged 和 Goto 两条控制指令。即使两个索引键不受 SET 影响，当前实现仍删旧重插。生产实现可以通过比较 old/new index key 和 rowid 跳过完全相同的索引项，但要确保对所有索引排序规则和 NULL 唯一性语义都成立。这个教学实现选择更直接的形式。
+
+进一步注意每次删除操作的布尔结果。底层 `index_btree_delete` 和 `table_btree_delete` 返回 `Ok(false)` 表示目标键不存在。此处 VM 已根据旧行快照计算出必须存在的表行与索引键；对于正常库它们必须删除成功。不能把 false 当成成功继续，否则可能静默掩盖早已损坏的索引。v3 在该路径返回 `Error::Corrupt`，借助 StatementGuard 撤销同一语句已生效的所有表页和索引页变更。
+
+这个场景由另一项回归实际复现：用官方 SQLite 建表、插入两行并创建两个索引，故意改变测试副本的第二个索引键字节。随后试图 DELETE 整张表时，第一行处理可能已成功，第二行的一个索引项也已删除，但另一个期望键缺失。测试要求整个操作报错、两个原始表行保留、此前的正常索引仍可查询且主文件逐字节不变。
+
+```bash
+cargo test --offline --locked --test schema_dml_regression missing_expected_index_entry_aborts_all_changes_in_the_statement
+```
 
 请区别「一条 VM 指令」与「一次页写」。TableInsert 可能导致表叶分裂，分配新页并重写多层内节点；IndexDelete 也可能平衡树结构甚至释放 Overflow。我们这里只承诺逐条执行有意义的存储操作，不承诺每条指令只接触一页。实际磁盘持久化仍由外层事务提交决定。
 
@@ -1107,12 +1268,12 @@ ok
 3. **思考题（大表 `UPDATE` 的内存开销）**：目前 DML VM 将数据读入 `source: VecDeque`，再将所有匹配行的旧行与新行收集到内存 `staged: VecDeque<CurrentRow>` 中。如果一张 1000 万行的表执行全表 `UPDATE`，内存会发生什么？真实 SQLite 是如何借助**临时表（Ephemeral Table / Temp B-Tree）**在有限内存下解决万圣节问题的？
 4. **思考题（自增 `rowid` 溢出）**：当表中已经存在 `rowid = i64::MAX` 时，`RowId::next_after` 会返回 `None`。查阅 SQLite 官方文档，了解 SQLite 在遇到 `i64::MAX` 时如何尝试随机探测空闲 `rowid`，以及为什么 `AUTOINCREMENT` 与普通 `INTEGER PRIMARY KEY` 在此处的行为不同。
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch15-crud-compiler`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch15-crud-compiler`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch15-crud-compiler
+git switch --detach v3-ch15-crud-compiler
 cargo test --offline --locked --test chapter_15
 ```
 
@@ -1157,4 +1318,4 @@ fn compile_and_execute_mutations() {
 }
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

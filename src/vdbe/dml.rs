@@ -26,6 +26,9 @@ pub enum DmlOpcode {
         column: usize,
         expr: BoundExpr,
     },
+    EvalInsertDiscard {
+        expr: BoundExpr,
+    },
     ApplyInsertAffinity {
         column: usize,
     },
@@ -133,6 +136,15 @@ pub fn compile_dml(catalog: &Catalog, stmt: &Statement) -> Result<DmlProgram> {
             } else {
                 (0..table.columns.len()).collect()
             };
+            // SQLite uses the first occurrence of an ordinary target column,
+            // but the last supplied value for a rowid alias. Compare resolved
+            // column numbers, not spelling (column names are case insensitive).
+            let mut selected = vec![None; table.columns.len()];
+            for (pos, &column) in target_cols.iter().enumerate() {
+                if selected[column].is_none() || table.columns[column].is_rowid_alias {
+                    selected[column] = Some(pos);
+                }
+            }
             for values in &ins.values {
                 if values.len() != target_cols.len() {
                     return Err(Error::Execution(
@@ -140,11 +152,13 @@ pub fn compile_dml(catalog: &Catalog, stmt: &Statement) -> Result<DmlProgram> {
                     ));
                 }
                 ops.push(DmlOpcode::InitInsertRow);
-                for (&column, expr) in target_cols.iter().zip(values) {
-                    ops.push(DmlOpcode::EvalInsertValue {
-                        column,
-                        expr: bind_expr(&[], expr)?,
-                    });
+                for (pos, (&column, expr)) in target_cols.iter().zip(values).enumerate() {
+                    let expr = bind_expr(&[], expr)?;
+                    if selected[column] == Some(pos) {
+                        ops.push(DmlOpcode::EvalInsertValue { column, expr });
+                    } else {
+                        ops.push(DmlOpcode::EvalInsertDiscard { expr });
+                    }
                 }
                 for column in 0..table.columns.len() {
                     ops.push(DmlOpcode::ApplyInsertAffinity { column });
@@ -312,6 +326,9 @@ impl<'tx> DmlVm<'tx> {
             DmlOpcode::EvalInsertValue { column, expr } => {
                 current.new_values[column] = eval_expr(&expr, &Vec::new())?;
             }
+            DmlOpcode::EvalInsertDiscard { expr } => {
+                eval_expr(&expr, &Vec::new())?;
+            }
             DmlOpcode::ApplyInsertAffinity { column } => {
                 let col = &table.columns[column];
                 let value = &mut current.new_values[column];
@@ -389,11 +406,14 @@ impl<'tx> DmlVm<'tx> {
                 )?;
             }
             DmlOpcode::TableDelete => {
-                table_btree_delete(
-                    tx,
-                    table.root_page,
-                    current.old.as_ref().expect("old row").0,
-                )?;
+                let rowid = current.old.as_ref().expect("old row").0;
+                if !table_btree_delete(tx, table.root_page, rowid)? {
+                    return Err(Error::Corrupt(format!(
+                        "missing table row {} in '{}'",
+                        rowid.get(),
+                        table.name
+                    )));
+                }
             }
             DmlOpcode::IndexInsert { index } => {
                 let ix = &indices[index];
@@ -407,7 +427,13 @@ impl<'tx> DmlVm<'tx> {
                 let (rid, values) = current.old.as_ref().expect("old row");
                 let key = index_key(table, ix, *rid, values);
                 let orders = ix.columns.iter().map(|col| col.order).collect::<Vec<_>>();
-                index_btree_delete(tx, ix.root_page, &key, *rid, &orders)?;
+                if !index_btree_delete(tx, ix.root_page, &key, *rid, &orders)? {
+                    return Err(Error::Corrupt(format!(
+                        "missing index entry for row {} in '{}'",
+                        rid.get(),
+                        ix.name
+                    )));
+                }
             }
             DmlOpcode::Goto { target } => self.pc = target,
             DmlOpcode::Halt => {

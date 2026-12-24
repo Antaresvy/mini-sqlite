@@ -715,12 +715,25 @@ fn property_test_table_btree_against_btreemap_height_ge_3_and_root_shrink() {
 2. **Page 1 3996B 极限测试**：在 `sqlite_schema` 中连续创建足够多的表，迫使 `Page 1` 分裂成高度 2；然后删除其中一侧子页的所有表，使另一侧子页大小恰好落在 `3990B ~ 4050B` 之间，验证 `rebalance_table_child` 触发了“对半重分配”而不是硬塞进 `Page 1`，且官方 `sqlite3` 返回 `ok`。
 3. **思考题**：为什么 SQLite 默认的 `DELETE` 不自动收缩文件大小，而是需要用户显式执行 `VACUUM`？如果我们在事务提交时直接把尾部空闲页截断，为什么必须同步修改指向这些尾部页的所有 B-Tree 内部指针和溢出指针？
 
-## 阶段源码实验（v2）
+### 第四轮复盘：表树能缩根并不能证明索引树无残留
 
-以下是从**独立的教学源码标签 `v2-ch10-btree-delete-freelist`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+第 10 章处理的是 Table B+Tree。其内节点只有用于导航的 rowid 分隔键，所有表数据均存于叶子；后续第 16 章的 Index B-Tree 内节点则保有真实完整索引键。因此，在表树删除最后一条记录后，必须与相应索引维护在同一个原子语句中完成，不能只凭表行数为零判断文件健康。旧的索引删除算法在左子树最右叶被清空后，无法删除父页中的真实键；官方 SQLite 验收表行数为零但索引残留两项。修订版在合法的局部前驱、后继移动之外，对非根叶将空和超容量替换使用保守的同根页索引重建，将旧非根页回收给 Freelist，仅释放被删项自己的溢出链，保留幸存条目的溢出所有权。细节见第 16.5 节。
+
+用最终引擎实际验收：
 
 ```bash
-git switch --detach v2-ch10-btree-delete-freelist
+cargo test --offline --locked --test v3_review index_delete_all_including_pivots
+cargo test --offline --locked --test index_integrity_v3 multilevel_variable_length_index_mutations_and_root_shrink_match_sqlite
+```
+
+不仅检查本引擎的行数，还通过真实 SQLite 文件的 `integrity_check` 与 `dbstat` 验证两棵索引收缩至各自一个空根页、所有旧页均被正确回收。
+
+## 阶段源码实验（v3）
+
+以下是从**独立的教学源码标签 `v3-ch10-btree-delete-freelist`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+
+```bash
+git switch --detach v3-ch10-btree-delete-freelist
 cargo test --offline --locked --test chapter_10
 ```
 
@@ -749,4 +762,4 @@ fn insert_and_remove() {
 }
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

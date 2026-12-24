@@ -807,12 +807,12 @@ cargo run --offline --locked -- "$d/large-page.db" ".dbinfo"
 
 本章对应最初的 `ch02-header-types` 标签，当前配套工程的正确性修订也保留该思路。查阅源码时，可用 `git show ch02-header-types:src/format/header.rs` 对比历史快照；它用于理解演进，不替代本版最终工程的回归测试。下一章会把 100 字节的解释推广到 4096 字节的物理页管理：这意味着我们不再只有读文件头的一个函数，还需要持久化同步、页缓存，及提前建立的事务边界。
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch02-header-types`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch02-header-types`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch02-header-types
+git switch --detach v3-ch02-header-types
 cargo test --offline --locked --test chapter_02
 ```
 
@@ -833,4 +833,4 @@ fn header_and_page_id() {
 }
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

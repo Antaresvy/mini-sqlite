@@ -715,12 +715,12 @@ fn vdbe_vm_step_executes_real_bytecode_and_matches_explain() {
 3. **思考题（寄存器生命周期复用）**：目前 `Compiler::alloc_reg()` 只增不减（类似 SSA 虚拟寄存器分配）。如果一个复杂查询包含 20 层嵌套 `Filter`，会分配 20 个 `pred_reg`。请思考：在什么情况下可以安全复用同一个临时寄存器？为什么 `matched_reg`（JOIN 匹配标志）和 `counter_reg`（LIMIT 计数器）在循环内绝对不能被其他表达式覆盖？
 4. **思考题（错误中断与资源清理）**：如果 `Vm::step()` 在执行到第 50 行时，因为某条记录底层磁盘页损坏而返回 `Err(Error::Corrupt(...))`，此时 `Vm` 中已经打开的 `cursors` 和 `sorters` 会发生资源泄漏吗？请结合 Rust 的所有权与 `Drop` 机制给出分析。
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch14-vdbe-vm`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch14-vdbe-vm`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch14-vdbe-vm
+git switch --detach v3-ch14-vdbe-vm
 cargo test --offline --locked --test chapter_14
 ```
 
@@ -752,6 +752,32 @@ fn execute_bytecode() {
     assert_eq!(rows, vec![vec![Value::Integer(42)]]);
     assert_eq!(trace, vec![0, 1, 2, 3]);
 }
+
+#[test]
+fn arithmetic_extremes_match_sqlite() {
+    use mini_sqlite::sql::{ast::BinaryOp, binder::BoundExpr};
+    use mini_sqlite::vdbe::expr_eval::eval_expr;
+    let eval = |op, left, right| {
+        eval_expr(
+            &BoundExpr::Binary {
+                left: Box::new(BoundExpr::Literal(left)),
+                op,
+                right: Box::new(BoundExpr::Literal(right)),
+            },
+            &vec![],
+        )
+        .unwrap()
+    };
+    let n = Value::Integer(i64::MIN);
+    let m = Value::Integer(-1);
+    assert!(
+        matches!(eval(BinaryOp::Div,n.clone(),m.clone()),Value::Real(x) if x==9223372036854775808.0)
+    );
+    assert_eq!(eval(BinaryOp::Mod, n, m), Value::Integer(0));
+    assert!(
+        matches!(eval(BinaryOp::Mod,Value::Real(5.5),Value::Integer(2)),Value::Real(x) if x==1.0)
+    );
+}
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

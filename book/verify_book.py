@@ -57,6 +57,31 @@ def verify_tests(run: bool):
             subprocess.run(cmd, cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
 
 
+def verify_stage_snippets():
+    """The full Rust test printed in each chapter must be the actual tagged file."""
+    checked = []
+    for chapter in sorted(CHAPTERS_DIR.glob("*.md")):
+        match = re.match(r"ch(\d\d)-", chapter.name)
+        n = int(match.group(1)) if match else 0
+        if not 1 <= n <= 24:
+            continue
+        text = chapter.read_text()
+        stage = re.search(r"## 阶段源码实验（v[23]）[\s\S]+?git switch --detach (v[23]-ch\d\d-[-a-z0-9]+)[\s\S]+?```rust\n([\s\S]+?)\n```", text)
+        if not stage:
+            raise RuntimeError(f"{chapter.name} lacks a complete stage experiment")
+        tag, displayed = stage.groups()
+        assert tag[5:7] == f"{n:02d}", (chapter.name, tag)
+        source = subprocess.check_output(
+            ["git", "show", f"{tag}:tests/chapter_{n:02d}.rs"], cwd=ROOT, text=True
+        ).rstrip()
+        if displayed.rstrip() != source:
+            raise RuntimeError(f"{chapter.name}: printed test does not match {tag}")
+        checked.append(tag)
+    if len(set(checked)) != 24:
+        raise RuntimeError(f"Expected 24 independent stage tests, got {len(set(checked))}")
+    print(f"Chapter source listings: {len(checked)}/24 exact tagged test files")
+
+
 def verify_pdf():
     _, entries = render_chapters()
     pages = subprocess.check_output(["pdfinfo", str(OUT_PDF)], text=True)
@@ -79,5 +104,6 @@ if __name__ == "__main__":
     args.add_argument("--skip-pdf", action="store_true")
     opts = args.parse_args()
     verify_tests(opts.run)
+    verify_stage_snippets()
     if not opts.skip_pdf:
         verify_pdf()

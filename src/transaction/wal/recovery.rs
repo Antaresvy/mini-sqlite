@@ -1,4 +1,4 @@
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::storage::io::Storage;
 use crate::transaction::wal::format::{
     WAL_FRAME_HEADER_SIZE, WAL_FRAME_SIZE, WAL_HEADER_SIZE, WalFrameHeader, WalHeader, frame_offset,
@@ -8,24 +8,29 @@ use crate::types::PageId;
 
 /// Recover a `WalState` by scanning `-mini-wal`, validating cumulative CRC32 and salts,
 /// committing only frame prefixes ending at `db_pages_on_commit > 0`, and truncating any
-/// uncommitted or torn trailing bytes.
+/// validated uncommitted frames or incomplete trailing bytes. Any malformed
+/// *complete* frame (or full invalid header) is ambiguous: it may belong to a
+/// previously confirmed commit. Fail closed and preserve the original log.
 pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -> Result<()> {
     let wal_len = wal_storage.len()?;
-    if wal_len < WAL_HEADER_SIZE as u64 {
-        if wal_len > 0 {
-            wal_storage.set_len(0)?;
-            wal_storage.sync()?;
-        }
+    if wal_len == 0 {
         return Ok(());
+    }
+    if wal_len < WAL_HEADER_SIZE as u64 {
+        // A short header might be an interrupted first append, but it might
+        // equally be external truncation of previously committed history.
+        // The current format has no durable generation marker outside WAL
+        // to distinguish them, so preserve these ambiguous bytes.
+        return Err(Error::Corrupt(
+            "truncated nonempty WAL header; preserving log for diagnosis".into(),
+        ));
     }
 
     let mut hbuf = [0u8; WAL_HEADER_SIZE];
     wal_storage.read_at(0, &mut hbuf)?;
-    let Some(wh) = WalHeader::decode(&hbuf) else {
-        wal_storage.set_len(0)?;
-        wal_storage.sync()?;
-        return Ok(());
-    };
+    let wh = WalHeader::decode(&hbuf).ok_or_else(|| {
+        Error::Corrupt("invalid full WAL header; preserving log for diagnosis".into())
+    })?;
 
     state.generation = wh.generation;
     state.salt1 = wh.salt1;
@@ -43,11 +48,18 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
         wal_storage.read_at(off, &mut fbuf)?;
         let fhdr_arr: [u8; WAL_FRAME_HEADER_SIZE] =
             fbuf[..WAL_FRAME_HEADER_SIZE].try_into().unwrap();
-        let Ok(fhdr) = WalFrameHeader::decode(&fhdr_arr) else {
-            break;
+        let corrupt = |reason: &str| {
+            Error::Corrupt(format!(
+                "WAL frame {fno}: {reason}; preserving log for diagnosis"
+            ))
         };
+        let fhdr =
+            WalFrameHeader::decode(&fhdr_arr).map_err(|_| corrupt("invalid frame header"))?;
         if fhdr.salt1 != wh.salt1 || fhdr.salt2 != wh.salt2 {
-            break;
+            return Err(corrupt("generation salt mismatch"));
+        }
+        if fhdr_arr[20..24] != [0; 4] {
+            return Err(corrupt("nonzero reserved bytes"));
         }
         let page_slice = &fbuf[WAL_FRAME_HEADER_SIZE..];
         let expected_crc = WalFrameHeader::compute_cumulative_crc(
@@ -59,7 +71,7 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
             page_slice,
         );
         if fhdr.cumulative_crc != expected_crc {
-            break;
+            return Err(corrupt("cumulative CRC mismatch"));
         }
         prev_crc = expected_crc;
         pending.push((
@@ -73,6 +85,9 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
 
         if fhdr.db_pages_on_commit > 0 {
             let new_pages = fhdr.db_pages_on_commit;
+            if pending.iter().any(|(pid, _, _)| pid.get() > new_pages) {
+                return Err(corrupt("frame references page beyond commit page count"));
+            }
             for (pid, entry, _) in pending.drain(..) {
                 state.index.push(pid, entry);
             }

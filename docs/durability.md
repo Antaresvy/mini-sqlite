@@ -4,7 +4,7 @@
 
 - `write_at(offset, buf)`、`set_len(len)` 表示文件字节与长度的变化，不等于持久化确认。
 - `sync()` 对应 `File::sync_all()`。成功返回之前，不承诺所有修改已经落盘；失败时，实际介质可能已持久化部分甚至全部修改。
-- `FaultInjectionStorage` 显式维护 `volatile` 与 `durable` 两份镜像。成功 sync 工作于前者并复制到后者；模拟断电抛弃未同步变化。也支持指定字节范围的撕裂写，以及第 N 次 read/write/sync/set_len 调用失败。模型不代表真实磁盘的全部失效方式。
+- `FaultInjectionStorage` 显式维护 `volatile` 与 `durable` 两份镜像。成功 sync 工作于前者并复制到后者；模拟断电抛弃未同步变化。也支持指定字节范围的撕裂写，以及第 N 次 read/write/len/sync/set_len 调用失败。模型不代表真实磁盘的全部失效方式。
 
 ## 2. 连接级事务与 Rollback Journal 提交协议
 
@@ -30,6 +30,8 @@
 
 - 教学日志 `-mini-wal` 使用自有格式 `MSWAL001`，不兼容 SQLite 官方 WAL。32 字节文件头由 8 字节 magic、8 字节 generation、4 字节 page size、两个 4 字节 salt 和 4 字节头 CRC32 组成。每帧为 24 字节头加 4096 字节页；头中含 page id、提交后总页数、两个 salt、4 字节累积 CRC32 与保留区域。
 - `WalEngine::open()` 调用唯一恢复路径 `recover_wal_into_state`，直到最后一个有效提交边界。任何 read_at I/O 错误直接返回，不能把暂时读失败当作无效尾部截断。已恢复提交帧必须继续采用 WAL 模式，避免新事务绕过尚未回写的日志。
+- 非空短 WAL 头、完整坏头、任一完整帧的 header/salt/CRC/保留位/提交页号异常，全部返回 `Error::Corrupt` 并保留原日志字节（包括最后一整帧）。仅验证通过但没有提交标记的完整尾帧、合法前缀后的不足一整帧字节允许截断。首次 WAL 头写入中断与旧历史被外部截断不可区分，采取保守失败策略；同样无法检测恰好截断到有效提交边界的外部破坏。
+- 冷启动先扫描 WAL，后决定验证独立物理主库还是合并视图。若已有提交帧，物理主库可能因未完成 Checkpoint 而长度不足或末页不完整；需要验证每个缺失/不完整逻辑页都有已提交 WAL 版本，解析合并视图中的 Page 1 并核对逻辑页数，再加载 schema。不能仅因主库文件头宣称的页数大于物理页数就拒绝可恢复数据，也不能通过填零来容忍不可恢复的缺页。
 - 新提交先截去旧的未发布尾部，再追加帧。非末帧 `db_pages_on_commit == 0`，末帧携带提交后页数。必须先 `wal.sync()` 才向 `WalState` 发布批次，读者不会读取未发布的帧。
 - `WalState` 使用共享的 `WalIndex` 与 `SnapshotRegistry`。登记时原子捕获 read mark 和页数；登记后读根页出错则显式注销；已构建句柄由 RAII 注销。
 - Checkpoint 只允许回写最小活跃 read mark 及之前的已提交帧：`safe_limit = readers.min_read_mark().unwrap_or(committed_frame)`。对每页取指定范围内最新帧，调整文件长度后同步主库，成功才推进回写水位。旧读者仍在时不截断 WAL。
@@ -41,6 +43,8 @@
 ```bash
 cargo test --offline --locked --test crash_recovery
 cargo test --offline --locked --test durability_matrix
+cargo test --offline --locked --test v3_review wal_
+cargo test --offline --locked --test wal_recovery_extended -- --nocapture
 cargo test --offline --locked --test new_review
 cargo test --offline --locked --test concurrency
 cargo fmt --check
@@ -49,3 +53,7 @@ cargo test --offline --locked --all-targets
 ```
 
 第三轮补强：`durability_matrix.rs` 的 10 个测试包含 41 次独立故障边界执行（含无故障对照，Rollback Journal 24 次、WAL 提交 7 次、Checkpoint 10 次）及七个专项回归。断言事务原子性、已确认提交数据、读隔离、失败恢复后的封锁、失效快照注销与 WAL 索引不悬空。故障注入测试不是任意硬件断电的形式化证明；跨进程并发、生产级 SQLite 日志兼容、目录项持久化硬件验证、所有损坏输入的恢复策略仍属于明确局限。
+
+第四轮补强：`wal_recovery_extended.rs` 七个新测试族，覆盖增长 Checkpoint 每个写位置、长度调整/sync 失败后不同主库持久字节前缀或孤立页面片段，逐字段破坏每个完整 WAL 帧及非空短头，已写入但未获确认的 WAL 追加的部分持久化边界，读取/大小查询错误，物理缺页未被已提交 WAL 覆盖的拒绝路径，以及重算有效 CRC 仍出现 Page 1 原始页数和提交标记冲突的拒绝路径。第三轮精确复现的两项 WAL P0 测试仍原样保留于 `tests/v3_review.rs`。该模型不能证明任意磁盘故障下的可恢复性；模糊损坏情形保留原文件并报错，不声称自动修复。
+
+本轮独立运行：原始 WAL 审核 2/2，扩展测试 7/7（40 个持久字节前缀变体及 40 个页面片段变体通过），上一轮 durability_matrix 10/10、crash_recovery 4/4。

@@ -34,6 +34,9 @@ pub fn parse_statements(input: &str) -> Result<Vec<Statement>> {
             break;
         }
         stmts.push(parser.parse_stmt()?);
+        if !parser.at_eof() && !parser.eat(&Token::Semicolon) {
+            return Err(parser.syntax_err("expected ';' between statements"));
+        }
         while parser.eat(&Token::Semicolon) {}
     }
     Ok(stmts)
@@ -167,6 +170,219 @@ impl<'a> Parser<'a> {
         Ok(Statement::Pragma { name, value })
     }
 
+    /// DDL words not reserved by the shared SQL lexer. A quoted identifier such
+    /// as "constraint" is always a name, never a keyword.
+    fn at_ddl_word(&self, word: &str) -> bool {
+        let token = self.peek();
+        matches!(&token.token, Token::Ident(s) if s.eq_ignore_ascii_case(word))
+            && !matches!(
+                self.src.as_bytes().get(token.span.start),
+                Some(b'"' | b'`' | b'[')
+            )
+    }
+
+    fn eat_ddl_word(&mut self, word: &str) -> bool {
+        if self.at_ddl_word(word) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn optional_if_not_exists(&mut self) -> Result<bool> {
+        if !self.eat(&Token::If) {
+            return Ok(false);
+        }
+        self.expect(&Token::Not, "NOT")?;
+        self.expect(&Token::Exists, "EXISTS")?;
+        Ok(true)
+    }
+
+    fn at_unsupported_column_clause(&self) -> bool {
+        [
+            "CHECK",
+            "DEFAULT",
+            "REFERENCES",
+            "GENERATED",
+            "AUTOINCREMENT",
+            "FOREIGN",
+        ]
+        .iter()
+        .any(|word| self.at_ddl_word(word))
+            || matches!(self.peek_tok(), Token::As | Token::On)
+    }
+
+    fn parse_binary_collation(&mut self) -> Result<()> {
+        let collation = self.expect_ident()?;
+        if !collation.eq_ignore_ascii_case("BINARY") {
+            return Err(Error::UnsupportedFeature(format!(
+                "non-BINARY collation {collation}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn parse_declared_type(&mut self) -> Result<String> {
+        let mut type_parts = Vec::new();
+        while matches!(self.peek_tok(), Token::Ident(_))
+            && !self.at_ddl_word("CONSTRAINT")
+            && !self.at_ddl_word("COLLATE")
+            && !self.at_unsupported_column_clause()
+        {
+            type_parts.push(self.expect_ident()?);
+        }
+        let mut declared_type = type_parts.join(" ");
+        if !declared_type.is_empty() && self.eat(&Token::LParen) {
+            // SQLite type names may include one or two signed numeric parameters
+            // (e.g. DECIMAL(10,2)). They influence affinity text, not a CHECK.
+            declared_type.push('(');
+            for parameter in 0..2 {
+                if self.eat(&Token::Minus) {
+                    declared_type.push('-');
+                } else if self.eat(&Token::Plus) {
+                    declared_type.push('+');
+                }
+                let num = self.bump();
+                match num.token {
+                    Token::Integer(_) | Token::Float(_) => {
+                        declared_type.push_str(&self.src[num.span.start..num.span.end]);
+                    }
+                    _ => return Err(self.syntax_err("expected numeric type parameter")),
+                }
+                if parameter == 0 && self.eat(&Token::Comma) {
+                    declared_type.push(',');
+                } else {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen, "')' after type parameters")?;
+            declared_type.push(')');
+        }
+        Ok(declared_type)
+    }
+
+    fn parse_table_columns(&mut self) -> Result<Vec<ColumnDef>> {
+        let mut columns: Vec<ColumnDef> = Vec::new();
+        let mut primary_declared = false;
+        let mut table_primary: Option<String> = None;
+        loop {
+            let named_table_constraint = self.eat_ddl_word("CONSTRAINT");
+            if named_table_constraint {
+                self.expect_ident()?;
+            }
+            if self.eat(&Token::Primary) {
+                self.expect(&Token::Key, "KEY")?;
+                if primary_declared {
+                    return Err(self.syntax_err("table has more than one PRIMARY KEY"));
+                }
+                primary_declared = true;
+                self.expect(&Token::LParen, "'(' after table PRIMARY KEY")?;
+                let name = self.expect_ident()?;
+                // Unlike the column-level PRIMARY KEY DESC exception, a
+                // single-column table PRIMARY KEY(id DESC) can alias rowid.
+                if !self.eat(&Token::Desc) {
+                    self.eat(&Token::Asc);
+                }
+                if self.eat(&Token::Comma) {
+                    return Err(Error::UnsupportedFeature("composite PRIMARY KEY".into()));
+                }
+                self.expect(&Token::RParen, "')' after table PRIMARY KEY")?;
+                table_primary = Some(name);
+            } else {
+                if named_table_constraint
+                    || matches!(self.peek_tok(), Token::Unique)
+                    || self.at_ddl_word("CHECK")
+                    || self.at_ddl_word("FOREIGN")
+                {
+                    return Err(Error::UnsupportedFeature(
+                        "unsupported table constraint".into(),
+                    ));
+                }
+                if table_primary.is_some() {
+                    return Err(self.syntax_err("column definition after table constraint"));
+                }
+                let name = self.expect_ident()?;
+                if columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+                    return Err(Error::Schema(format!("duplicate column name: {name}")));
+                }
+                let declared_type = self.parse_declared_type()?;
+                let mut not_null = false;
+                let mut primary_key = false;
+                let mut unique = false;
+                while !matches!(self.peek_tok(), Token::Comma | Token::RParen | Token::Eof) {
+                    if self.eat_ddl_word("CONSTRAINT") {
+                        self.expect_ident()?;
+                    }
+                    if self.eat_ddl_word("COLLATE") {
+                        self.parse_binary_collation()?;
+                        continue;
+                    }
+                    match self.peek_tok() {
+                        Token::Primary => {
+                            self.bump();
+                            self.expect(&Token::Key, "KEY")?;
+                            if primary_declared {
+                                return Err(self.syntax_err("table has more than one PRIMARY KEY"));
+                            }
+                            if self.eat(&Token::Desc) {
+                                // SQLite's column-level INTEGER PRIMARY KEY DESC
+                                // needs an implicit index: do not misidentify it as a rowid alias.
+                                return Err(Error::UnsupportedFeature(
+                                    "column PRIMARY KEY DESC".into(),
+                                ));
+                            }
+                            self.eat(&Token::Asc);
+                            primary_declared = true;
+                            primary_key = true;
+                        }
+                        Token::Not => {
+                            self.bump();
+                            self.expect(&Token::Null, "NULL")?;
+                            not_null = true;
+                        }
+                        Token::Unique => {
+                            self.bump();
+                            unique = true;
+                        }
+                        Token::Null => {
+                            self.bump();
+                        }
+                        _ => {
+                            return Err(Error::UnsupportedFeature(format!(
+                                "unsupported column clause: {:?}",
+                                self.peek_tok()
+                            )));
+                        }
+                    }
+                }
+                columns.push(ColumnDef {
+                    name,
+                    declared_type,
+                    not_null,
+                    primary_key,
+                    unique,
+                });
+            }
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        if columns.is_empty() {
+            return Err(self.syntax_err("CREATE TABLE requires at least one column"));
+        }
+        if let Some(name) = table_primary {
+            let column = columns
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&name))
+                .ok_or_else(|| {
+                    Error::Schema(format!("PRIMARY KEY references unknown column {name}"))
+                })?;
+            column.primary_key = true;
+        }
+        Ok(columns)
+    }
+
     fn parse_create(&mut self) -> Result<Statement> {
         let start_byte = self.peek().span.start;
         self.expect(&Token::Create, "CREATE")?;
@@ -177,65 +393,10 @@ impl<'a> Parser<'a> {
                     return Err(self.syntax_err("UNIQUE cannot precede TABLE"));
                 }
                 self.bump();
-                let if_not_exists = if self.eat(&Token::If) {
-                    self.expect(&Token::Not, "NOT")?;
-                    self.expect(&Token::Exists, "EXISTS")?;
-                    true
-                } else {
-                    false
-                };
+                let if_not_exists = self.optional_if_not_exists()?;
                 let name = self.expect_ident()?;
                 self.expect(&Token::LParen, "'('")?;
-                let mut columns = Vec::new();
-                while !matches!(self.peek_tok(), Token::RParen | Token::Eof) {
-                    let col_name = self.expect_ident()?;
-                    let mut type_parts = Vec::new();
-                    let mut not_null = false;
-                    let mut primary_key = false;
-                    let mut col_unique = false;
-
-                    while !matches!(self.peek_tok(), Token::Comma | Token::RParen | Token::Eof) {
-                        match self.peek_tok() {
-                            Token::Primary => {
-                                self.bump();
-                                self.expect(&Token::Key, "KEY")?;
-                                primary_key = true;
-                            }
-                            Token::Not => {
-                                self.bump();
-                                self.expect(&Token::Null, "NULL")?;
-                                not_null = true;
-                            }
-                            Token::Unique => {
-                                self.bump();
-                                col_unique = true;
-                            }
-                            Token::Null => {
-                                self.bump();
-                            }
-                            Token::Ident(_) => {
-                                if let Token::Ident(t) = self.bump().token {
-                                    type_parts.push(t);
-                                }
-                            }
-                            other => {
-                                return Err(self.syntax_err(format!(
-                                    "unsupported column definition token: {other:?}"
-                                )));
-                            }
-                        }
-                    }
-                    columns.push(ColumnDef {
-                        name: col_name,
-                        declared_type: type_parts.join(" "),
-                        not_null,
-                        primary_key,
-                        unique: col_unique,
-                    });
-                    if !self.eat(&Token::Comma) {
-                        break;
-                    }
-                }
+                let columns = self.parse_table_columns()?;
                 let end_tok = self.expect(&Token::RParen, "')'")?;
                 let raw_sql = self.src[start_byte..end_tok.span.end].to_string();
                 Ok(Statement::CreateTable(CreateTableStmt {
@@ -247,20 +408,17 @@ impl<'a> Parser<'a> {
             }
             Token::Index => {
                 self.bump();
-                let if_not_exists = if self.eat(&Token::If) {
-                    self.expect(&Token::Not, "NOT")?;
-                    self.expect(&Token::Exists, "EXISTS")?;
-                    true
-                } else {
-                    false
-                };
+                let if_not_exists = self.optional_if_not_exists()?;
                 let name = self.expect_ident()?;
                 self.expect(&Token::On, "ON")?;
                 let table_name = self.expect_ident()?;
                 self.expect(&Token::LParen, "'('")?;
                 let mut columns = Vec::new();
-                while !matches!(self.peek_tok(), Token::RParen | Token::Eof) {
+                loop {
                     let col = self.expect_ident()?;
+                    if self.eat_ddl_word("COLLATE") {
+                        self.parse_binary_collation()?;
+                    }
                     let order = if self.eat(&Token::Desc) {
                         SortOrder::Desc
                     } else {
@@ -538,18 +696,37 @@ impl<'a> Parser<'a> {
             }
             Token::True => {
                 self.bump();
-                Expr::Literal(Value::Integer(1))
+                Expr::Boolean(true)
             }
             Token::False => {
                 self.bump();
-                Expr::Literal(Value::Integer(0))
+                Expr::Boolean(false)
+            }
+            Token::Plus => {
+                self.bump();
+                Expr::Unary {
+                    op: UnaryOp::Plus,
+                    expr: Box::new(self.parse_expr(70)?),
+                }
             }
             Token::Minus => {
                 self.bump();
-                let rhs = self.parse_expr(70)?;
-                Expr::Unary {
-                    op: UnaryOp::Neg,
-                    expr: Box::new(rhs),
+                // SQLite recognizes the exact decimal spelling of i64::MIN.
+                // A general Float token may round to the same value, so check
+                // the original token text before treating it as an INTEGER.
+                let span = self.peek().span;
+                if matches!(self.peek_tok(), Token::Float(_))
+                    && self.src[span.start..span.end].trim_start_matches('0')
+                        == "9223372036854775808"
+                {
+                    self.bump();
+                    Expr::Literal(Value::Integer(i64::MIN))
+                } else {
+                    let rhs = self.parse_expr(70)?;
+                    Expr::Unary {
+                        op: UnaryOp::Neg,
+                        expr: Box::new(rhs),
+                    }
                 }
             }
             Token::Not => {

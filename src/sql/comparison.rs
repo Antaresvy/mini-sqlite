@@ -54,13 +54,25 @@ pub fn cmp_int_real(i: i64, f: f64) -> Ordering {
 /// Total storage-class ordering required by SQLite B-Tree index keys, `ORDER BY`, and `GROUP BY`:
 /// `NULL < Numeric (exact Integer/Real mixed order) < Text (Collation) < Blob`.
 pub fn compare_storage_values(lhs: &Value, rhs: &Value, collation: Collation) -> Ordering {
+    // A public Value::Real may contain raw NaN even though normal constructors
+    // normalize it. Treat it as NULL, keeping the comparator transitive.
+    let lhs = if matches!(lhs, Value::Real(f) if f.is_nan()) {
+        &Value::Null
+    } else {
+        lhs
+    };
+    let rhs = if matches!(rhs, Value::Real(f) if f.is_nan()) {
+        &Value::Null
+    } else {
+        rhs
+    };
     match (lhs, rhs) {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => Ordering::Less,
         (_, Value::Null) => Ordering::Greater,
 
         (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
-        (Value::Real(a), Value::Real(b)) => a.total_cmp(b),
+        (Value::Real(a), Value::Real(b)) => a.partial_cmp(b).expect("NaN normalized above"),
         (Value::Integer(i), Value::Real(f)) => cmp_int_real(*i, *f),
         (Value::Real(f), Value::Integer(i)) => cmp_int_real(*i, *f).reverse(),
 
@@ -85,7 +97,11 @@ pub fn eval_sql_comparison(
     rhs_affinity: Option<TypeAffinity>,
     collation: Collation,
 ) -> TruthValue {
-    if lhs.is_null() || rhs.is_null() {
+    if lhs.is_null()
+        || rhs.is_null()
+        || matches!(lhs, Value::Real(f) if f.is_nan())
+        || matches!(rhs, Value::Real(f) if f.is_nan())
+    {
         return TruthValue::Unknown;
     }
 

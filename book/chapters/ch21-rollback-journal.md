@@ -715,12 +715,12 @@ fn rollback_journal_ignores_unsynced_torn_journal_header() {
 4. **为什么 `sync_parent_dir` 在首次创建 `-mini-journal` 时至关重要？**
    如果文件系统把新创建的 `-mini-journal` 的数据块落盘了，但父目录的 dentry（文件名到 inode 的映射）尚未落盘就断电，重启后 `open_sidecar` 会看到什么？
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch21-rollback-journal`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch21-rollback-journal`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch21-rollback-journal
+git switch --detach v3-ch21-rollback-journal
 cargo test --offline --locked --test chapter_21
 ```
 
@@ -734,4 +734,4 @@ fn no_hot_journal() {
 }
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

@@ -58,6 +58,45 @@ impl WalEngine {
         })
     }
 
+    /// Validate the recovered storage overlay BEFORE the normal standalone
+    /// Pager validates a physically incomplete main file. A checkpoint may
+    /// durably write Page 1 before extending the rest of the main database.
+    /// Only a committed WAL frame can supply a missing (or partial) page.
+    pub(crate) fn validate_recovered_overlay(&self) -> Result<()> {
+        let physical_pages = self.main_db.len()? / PAGE_SIZE as u64;
+        let (mark, pages) = {
+            let state = self.state.read();
+            let pages = state.db_pages_at_commit;
+            if state.committed_frame == 0 {
+                return Ok(());
+            }
+            if physical_pages < u64::from(pages) {
+                let first = PageId::new((physical_pages + 1) as u32).unwrap();
+                let last = PageId::new(pages).unwrap();
+                if !state.index.covers_range(first, last, state.committed_frame) {
+                    return Err(Error::Corrupt(format!(
+                        "recovered WAL does not cover missing main pages {}..={}",
+                        first.get(),
+                        last.get()
+                    )));
+                }
+            }
+            (state.committed_frame, pages)
+        };
+        let root = self.read_page_at_mark(PageId::ROOT, mark, pages)?;
+        // Do not normalize a zero declared page count here. Legacy standalone
+        // SQLite files can infer it from physical length, but mini-sqlite WAL
+        // commits carry an explicit count and a finalized Page 1 image.
+        let header = DatabaseHeader::parse(&root[..HEADER_SIZE])?;
+        if header.db_size_pages != pages {
+            return Err(Error::Corrupt(format!(
+                "recovered Page 1 declares {} pages but WAL commits {pages}",
+                header.db_size_pages
+            )));
+        }
+        Ok(())
+    }
+
     /// Begin an isolated MVCC read transaction, atomically registering its snapshot `read_mark`
     /// inside `WalState::readers` so concurrent Checkpoints cannot overwrite its required base pages.
     pub fn begin_read(&self) -> Result<WalReadSnapshot> {
@@ -119,6 +158,9 @@ impl WalEngine {
         let _wg = self.write_lock.lock();
         if dirty_pages.is_empty() {
             return Ok(self.state.read().committed_frame);
+        }
+        if new_db_pages == 0 || dirty_pages.keys().any(|pid| pid.get() > new_db_pages) {
+            return Err(Error::Corrupt("invalid WAL write set page count".into()));
         }
 
         let (generation, salt1, salt2, mut prev_crc, mut next_fno) = {

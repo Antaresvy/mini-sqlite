@@ -98,7 +98,7 @@ impl TypeAffinity {
 SQLite 规范定下了极其严格的四条准入条件，**缺一不可**：
 1. 列的声明类型去掉首尾空白后，大小写不敏感地**精确等于 `"INTEGER"`**（不能是 `INT`、`BIGINT`、`SMALLINT`、`UNSIGNED INTEGER`！）；
 2. 该列是表的**单列主键**（可以是列级 `id INTEGER PRIMARY KEY`，也可以是表级单列 `PRIMARY KEY (id)`，但**不能是复合主键** `PRIMARY KEY (id, name)`）；
-3. 不能显式指定降序主键 `INTEGER PRIMARY KEY DESC`（这是 SQLite 历史遗留 quirk：`PRIMARY KEY DESC` 不会成为 `rowid` 别名）；
+3. 不能使用列级 `INTEGER PRIMARY KEY DESC`（历史例外，不会成为 `rowid` 别名；表级 `PRIMARY KEY(id DESC)` 不受此例外影响）；
 4. 表不能带有 `WITHOUT ROWID` 选项。
 
 ### 磁盘存储上的天壤之别
@@ -199,8 +199,8 @@ pub struct IndexMeta {
 - 如果一张表带有 `AUTOINCREMENT`（会创建系统表 `sqlite_sequence`），静默写入但不更新 `sqlite_sequence` 同样会破坏官方 SQLite 的自增不变量。
 
 因此，`mini-sqlite` 在 `Catalog::load()` 中确立了**铁律级 Fail-Safe 边界**：将错误严格区分为两类——
-- **`Error::Corrupt`**：磁盘文件结构本身损坏（如列数不为 5、表 `rootpage == 0`、括号不匹配）；
-- **`Error::UnsupportedFeature`**：文件本身是合法的 SQLite 数据库，但使用了 `mini-sqlite` 当前子集之外的高级特性！
+- **`Error::Corrupt`**：磁盘文件结构本身损坏（如列数不为 5、表 `rootpage == 0`、根页越界或目录身份不一致）；
+- **`Error::UnsupportedFeature`**：使用了无法完整解析或解释的 SQLite DDL，或者使用了 `mini-sqlite` 当前子集之外的高级特性！
 
 下表汇总了 `Catalog::load()` 拦截的全部不支持特性：
 
@@ -227,7 +227,6 @@ pub struct IndexMeta {
 打开 `src/catalog/schema.rs`，看看 `Catalog::load()` 如何用清晰的两阶段流程从 Page 1 自举整个目录：
 
 ```rust
-// src/catalog/schema.rs
 impl Catalog {
     /// Load and validate `sqlite_schema` from `PageId::ROOT`.
     ///
@@ -237,6 +236,9 @@ impl Catalog {
     pub fn load(reader: &impl PageReader) -> Result<Self> {
         let rows = scan_table_all(reader, PageId::ROOT)?;
         let mut raw_entries = Vec::with_capacity(rows.len());
+        // SQLite tables and indexes have one case-insensitive namespace.
+        let mut object_names = HashSet::new();
+        let mut object_roots = HashSet::new();
 
         for (schema_rowid, cols) in rows {
             if cols.len() != 5 {
@@ -258,7 +260,17 @@ impl Catalog {
                 _ => return Err(Error::Corrupt("sqlite_schema.tbl_name must be TEXT".into())),
             };
             let root_page = match &cols[3] {
-                Value::Integer(n) if *n > 0 => PageId::new(*n as u32),
+                Value::Integer(n) if *n > 0 => {
+                    let n = u32::try_from(*n).map_err(|_| {
+                        Error::Corrupt(format!("sqlite_schema.rootpage out of range: {n}"))
+                    })?;
+                    if n <= PageId::ROOT.get() || n > reader.page_count() {
+                        return Err(Error::Corrupt(format!(
+                            "sqlite_schema.rootpage {n} outside the user page range"
+                        )));
+                    }
+                    PageId::new(n)
+                }
                 Value::Integer(0) | Value::Null => None,
                 other => {
                     return Err(Error::Corrupt(format!(
@@ -269,10 +281,31 @@ impl Catalog {
             let sql = match &cols[4] {
                 Value::Text(s) => Some(s.clone()),
                 Value::Null => None,
-                _ => return Err(Error::Corrupt("sqlite_schema.sql must be TEXT or NULL".into())),
+                _ => {
+                    return Err(Error::Corrupt(
+                        "sqlite_schema.sql must be TEXT or NULL".into(),
+                    ));
+                }
             };
 
             let kind = SchemaObjectKind::from_kind_str(kind_str)?;
+            if matches!(kind, SchemaObjectKind::Table | SchemaObjectKind::Index) {
+                if !object_names.insert(name.to_ascii_lowercase()) {
+                    return Err(Error::Corrupt(format!(
+                        "duplicate schema object name '{name}'"
+                    )));
+                }
+                if let Some(root) = root_page
+                    && !object_roots.insert(root)
+                {
+                    return Err(Error::Corrupt(format!("duplicate schema root {root}")));
+                }
+                if kind == SchemaObjectKind::Table && !name.eq_ignore_ascii_case(&tbl_name) {
+                    return Err(Error::Corrupt(format!(
+                        "table '{name}' has mismatched sqlite_schema.tbl_name '{tbl_name}'"
+                    )));
+                }
+            }
             raw_entries.push(SchemaRawEntry {
                 schema_rowid,
                 kind,
@@ -306,7 +339,7 @@ impl Catalog {
                             "AUTOINCREMENT (sqlite_sequence) is not supported".into(),
                         ));
                     }
-                    if entry.name.starts_with("sqlite_") {
+                    if entry.name.to_ascii_lowercase().starts_with("sqlite_") {
                         return Err(Error::UnsupportedFeature(format!(
                             "internal SQLite table '{}' is not supported",
                             entry.name
@@ -366,6 +399,22 @@ impl Catalog {
             indexes,
         })
     }
+
+    pub fn find_table(&self, name: &str) -> Option<&TableMeta> {
+        self.tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn indexes_for_table<'a>(
+        &'a self,
+        table_name: &'a str,
+    ) -> impl Iterator<Item = &'a IndexMeta> {
+        self.indexes
+            .iter()
+            .filter(move |ix| ix.table_name.eq_ignore_ascii_case(table_name))
+    }
+}
 ```
 
 > **🦀 Rust 惯用法与避坑：为什么索引要先收集进 `pending_indexes`，再在第二趟循环中解析？**
@@ -373,119 +422,217 @@ impl Catalog {
 
 ---
 
-## 8.6 解析 `sqlite_schema` 中的原始 DDL：词法切分与精确校验
+## 8.6 解析 `sqlite_schema` 中的 DDL：一个共享语法入口，而非两个近似的解析器
 
-细心的读者可能会问：我们现在才在第 8 章，完整的 SQL 词法分析器（第 11 章）和 Pratt 语法分析器（第 12 章）还没写呢，怎么解析 `sqlite_schema.sql` 里的 `CREATE TABLE` 和 `CREATE INDEX` 语句？
+第一版目录自举曾使用独立的文本切分器：手工寻找左括号和右括号、按顶层逗号拆列，再用大写字符串搜索约束词。它的优点是第 8 章的存储模块不用依赖稍后才详细讲解的 SQL Parser；然而生产中的一个关键约束却在这里被破坏了：**创建 DDL 的语法与重开数据库时解析 DDL 的语法必须完全一致**。
 
-这是一个非常好的架构分层问题！`sqlite_schema` 是**存储与目录层**的职责，它不应该反向依赖尚未诞生的 SQL 查询编译器。我们在 `src/catalog/schema.rs` 中编写了一个轻量级、零外部依赖的专用 DDL 解析器，重点攻克三个难点：
+审查时发现了这样一组实实在在的反例：
 
-### 难点 1：带嵌套括号与引号的顶层逗号切分
-
-考虑这样一个完全合法的 SQLite 建表语句：
 ```sql
-CREATE TABLE products(
-    "item,id" INTEGER PRIMARY KEY,
-    price DECIMAL(10, 2) NOT NULL,
-    note TEXT
-)
+CREATE TABLE t(a INTEGER);
+CREATE INDEX nonunique_idx ON t(a);
+INSERT INTO t VALUES(1),(1);
 ```
-如果傻傻地调用 `body.split(',')`，`"item,id"` 和 `DECIMAL(10, 2)` 都会被拦腰斩断！因此 `split_top_level_commas()` 同时追踪括号深度 `depth` 和 SQLite 支持的四种标识符/字符串引号（`'`、`"`、`` ` `` 以及 `[...]` 方括号）：
+
+旧目录解析器使用 `prefix_up.contains("UNIQUE")` 确定索引是否唯一。第二条 SQL 中，NONUNIQUE_IDX 虽然只是一个索引名字，却包含子串 UNIQUE，于是 `IndexMeta.unique` 被错误设为 true。官方 SQLite 接受两个相同索引键（它们有不同 rowid），旧实现却错误地拒绝了第二个插入。更糟的是，错误的元数据还可能影响索引创建回填、外部 SQLite 生成文件的重开与后续数据维护。
+
+再把这个反例稍微变化：
+
+```sql
+CREATE TABLE unique_table(a INTEGER);
+CREATE /* UNIQUE */ INDEX ordinary_idx ON unique_table(a);
+CREATE INDEX "UNIQUE" ON unique_table(a);
+CREATE INDEX "paren(index) UNIQUE" ON unique_table(a);
+```
+
+这四条 CREATE INDEX 都是普通索引，而不是唯一索引。关键字处在注释或标识符内部，不具有约束语义。若使用 `sql.find('(')`，最后一个索引名中的左括号又会让我们误以为已经进入列清单。因此 v3 把真实 token parser 提前引入目录层：第 11 至 12 章会系统解释它的词法分析与递归下降实现，本章先直接使用小而明确的解析接口。这是一次必要的教学顺序调整：存储仍然从字节开始，但目录不能依赖脆弱的第二套 SQL 文法。
+
+### 8.6.1 目录行的身份与根页约束
+
+从磁盘解码 row value 时看到 `rootpage` 是 `i64`，但页号结构 `PageId` 内部是 `u32`。这里千万不要写成 `PageId::new(n as u32)`。例如恶意或损坏记录中的 4294967298（$2^{32}+2$）会经截断变成 2，指向一个完全不同的真实用户页。我可能把错误目录的表写进另一张表的树，且这次错误未必会立即触发 I/O 越界。
+
+因此首先执行 `u32::try_from`，其次拒绝 Page 1 作为用户表或索引根页，最后检查上界 `reader.page_count()`。这里必须使用调用者事务视角的 PageReader，不能直接以主数据库文件当前长度为上界，否则 WAL 中已经提交的新页但尚未 Checkpoint 的合法页可能被误拒绝。
+
+目录扫描阶段还维护两个集合：ASCII 大小写折叠后的对象名称，已使用的表/索引根页。表与索引共享一个名称命名空间，共用一页作为根也不合法。表行的 `tbl_name` 必须与自己的 `name` 一致。目录列里的名称和 SQL 内部各自独立提供的名称还需要交叉比对，否则攻击者或损坏的记录可能诱导目录错误地把某个索引的写操作分派到另一个表。
+
+下表总结了 v3 的身份验证：
+
+| 目录风险 | 验证规则 | 失败后处理 |
+| :--- | :--- | :--- |
+| rootpage 超过 u32 | `u32::try_from(n)` | Corrupt |
+| 用户对象根页指向 Page 1 或当前视图外 | `1 < rootpage <= page_count()` | Corrupt |
+| 表/索引同名或大小写不同但实为同名 | `HashSet<String>` 保存小写名 | Corrupt |
+| 两个目录对象拥有同一根页 | `HashSet<PageId>` 检查重复 | Corrupt |
+| 表的 name 与 tbl_name 不匹配 | `eq_ignore_ascii_case` | Corrupt |
+| 列清单、对象类型或 SQL 身份不匹配 | 结构化 AST 与目录身份交叉校验 | 错误退出 |
+| 无法解释的 DDL 语法 | 不自动回退到猜测或忽略 | UnsupportedFeature 或 Corrupt |
+
+这些约束不仅是 CREATE TABLE 的输入校验，也是打开官方 SQLite 数据库时的保护性校验。对不受支持的合法 SQL 与损坏 DDL，有些语法错误只能保守地归类为 UnsupportedFeature；不能在没有完整 SQLite 语法覆盖的情况下假装总能区分两者。我们的可观察保证是：不从无法解释的文本构造可写目录，错误必须向上传播。
+
+### 8.6.2 一个入口解析有效 AST
+
+这里的 `parse_schema_statement` 直接调用 `src/sql/parser.rs` 的 `parse_one_statement`，要求单条完整语句：
 
 ```rust
-// src/catalog/schema.rs
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut result = Vec::new();
-    let mut depth = 0i32;
-    let mut in_quote: Option<char> = None;
-    let mut start = 0usize;
-
-    for (idx, ch) in s.char_indices() {
-        if let Some(q) = in_quote {
-            if ch == q {
-                in_quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' | '`' => in_quote = Some(ch),
-            '[' => in_quote = Some(']'),
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => {
-                result.push(&s[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    result.push(&s[start..]);
-    result
+fn parse_schema_statement(sql: &str, name: &str) -> Result<Statement> {
+    parse_one_statement(sql).map_err(|err| match err {
+        Error::UnsupportedFeature(_) => err,
+        Error::Schema(_) => Error::Corrupt(format!("invalid schema '{name}': {err}")),
+        _ => Error::UnsupportedFeature(format!("unsupported schema '{name}': {err}")),
+    })
 }
 ```
 
-### 难点 2：识别 `INTEGER PRIMARY KEY`、`PRIMARY KEY DESC` 与表级 `PRIMARY KEY (id)`
+它接受单个 SQL Statement，并且消费完整的语句内容。若末尾还有 `WHERE ...`（部分索引）、`STRICT`、`WITHOUT ROWID` 等未实现的子句，共享解析器不会只提取前缀成功就忽略尾部。这样，旧实现中的手工逗号切分与「是否包含某关键词」的片段式推测全部被替换。
 
-在 `parse_create_table_ddl()` 中，每一项切分完成后，我们先判断它是否是表级约束（以 `CONSTRAINT | PRIMARY | UNIQUE | CHECK | FOREIGN` 开头），再对列定义提取声明类型（遇到第一个列约束关键字前的所有 Token 拼起来，例如 `DOUBLE PRECISION`），最后精确判定 `is_rowid_alias`：
+引擎识别的数据结构来自 AST 而不是未验证的字符串。举例来说，`DECIMAL(10,2)` 是一个包含两个数值参数的声明类型，不是两个列定义。带引号的名称（例如 `"item,id"`）来自一个识别好的标识符 Token；内容里的逗号不参与列清单的语法定界。键字 UNIQUE 也只有出现在 CREATE 后的合法语法位置时，才会令 `CreateIndexStmt.unique = true`。
+
+这个统一接口的代价是 Parser 类型必须进入第 8 章的源码环境。相应的教学顺序是：先使用它处理目录，稍后第 11、12 章再学习如何从 lexer 和递归下降规则实现该接口。不要为了章节顺序上的便利，复制一份近似的 CREATE 规则。
+
+### 8.6.3 将 CREATE TABLE AST 转换为列元数据
+
+列 AST 的 `primary_key` 不能仅靠最后检查 bool 计数。比如 `a INTEGER PRIMARY KEY PRIMARY KEY` 只有一列，两次声明最终都会令同一个布尔值为 true；事后计算一共有几列 primary_key 根本发现不了重复声明。因此 parser 在读取每个 PRIMARY KEY token 时维护全表状态 `primary_declared`。重复出现时在 AST 完成前立刻报错。列级和表级 PRIMARY KEY 共用该状态，且表级单列 PRIMARY KEY 解析结束后还必须查找实际存在的目标列。
+
+目录读取 AST 后，再用与 DDL 执行对称的支持范围检查决定 rowid 别名。下面是一段完整的目录表转换函数：
 
 ```rust
-// src/catalog/schema.rs（节选核心列判定与表级主键回填逻辑）
-        let declared_type = tokens[1..1 + type_end].join(" ");
-        let affinity = TypeAffinity::from_declared_type(&declared_type);
-
-        let is_pk = upper_tokens
-            .windows(2)
-            .any(|w| w[0] == "PRIMARY" && w[1] == "KEY");
-        let is_pk_desc = upper_tokens
-            .windows(3)
-            .any(|w| w[0] == "PRIMARY" && w[1] == "KEY" && w[2] == "DESC");
-        let not_null = upper_tokens
-            .windows(2)
-            .any(|w| w[0] == "NOT" && w[1] == "NULL");
-        let unique = upper_tokens.iter().any(|t| t == "UNIQUE") || is_pk;
-
-        // Per SQLite spec: ONLY exact `INTEGER PRIMARY KEY` (not `INT PRIMARY KEY` or `PRIMARY KEY DESC`) aliases `rowid`.
-        let is_exact_integer = declared_type.trim().eq_ignore_ascii_case("INTEGER");
-        let is_rowid_alias = is_pk && is_exact_integer && !is_pk_desc;
-
-        columns.push(ColumnMeta {
-            name: col_name,
-            declared_type,
-            affinity,
-            not_null,
-            primary_key: is_pk,
-            is_rowid_alias,
-            unique,
-        });
-    }
-
-    // Apply table-level single-column `PRIMARY KEY (id)`: if declared type is exact `INTEGER`, it also aliases `rowid`!
-    if table_pk_cols.len() == 1 {
-        let pk_name = &table_pk_cols[0];
-        if let Some(col) = columns
-            .iter_mut()
-            .find(|c| c.name.eq_ignore_ascii_case(pk_name))
-        {
-            col.primary_key = true;
-            col.unique = true;
-            if col.declared_type.trim().eq_ignore_ascii_case("INTEGER") {
-                col.is_rowid_alias = true;
-            }
-        }
-    } else if table_pk_cols.len() > 1 {
-        return Err(Error::UnsupportedFeature(format!(
-            "composite PRIMARY KEY on table '{expected_name}' is not supported"
+pub fn parse_create_table_ddl(
+    expected_name: &str,
+    root_page: PageId,
+    sql: &str,
+    schema_rowid: RowId,
+) -> Result<TableMeta> {
+    let Statement::CreateTable(stmt) = parse_schema_statement(sql, expected_name)? else {
+        return Err(Error::Corrupt(format!(
+            "schema '{expected_name}' is not CREATE TABLE"
+        )));
+    };
+    if !stmt.name.eq_ignore_ascii_case(expected_name) {
+        return Err(Error::Corrupt(format!(
+            "CREATE TABLE name '{}' does not match schema '{expected_name}'",
+            stmt.name
         )));
     }
+    let mut columns = Vec::with_capacity(stmt.columns.len());
+    for col in stmt.columns {
+        let is_rowid_alias =
+            col.primary_key && col.declared_type.trim().eq_ignore_ascii_case("INTEGER");
+        if col.unique || (col.primary_key && !is_rowid_alias) {
+            return Err(Error::UnsupportedFeature(format!(
+                "implicit autoindex for '{}.{}' is not supported",
+                expected_name, col.name
+            )));
+        }
+        let affinity = TypeAffinity::from_declared_type(&col.declared_type);
+        columns.push(ColumnMeta {
+            name: col.name,
+            declared_type: col.declared_type,
+            affinity,
+            not_null: col.not_null,
+            primary_key: col.primary_key,
+            is_rowid_alias,
+            unique: col.primary_key,
+        });
+    }
+    let rowid_alias_col = columns.iter().position(|c| c.is_rowid_alias);
+    Ok(TableMeta {
+        name: expected_name.to_string(),
+        root_page,
+        sql: sql.to_string(),
+        columns,
+        rowid_alias_col,
+        schema_rowid,
+    })
+}
 ```
 
-> **🦀 Rust 惯用法与避坑：`slice::windows(2)` 与 `windows(3)` 匹配多词 SQL 关键字**
-> 相比手动维护游标索引 `if i + 1 < len && tokens[i] == "PRIMARY" && tokens[i+1] == "KEY"`，使用标准库的 `upper_tokens.windows(2).any(|w| w[0] == "PRIMARY" && w[1] == "KEY")` 不仅彻底消除了越界风险，而且读起来就像自然语言规范一样清晰！如果切片长度小于 2，`windows(2)` 会安全地返回一个空迭代器，`any()` 直接得 `false`。
+列级 `INTEGER PRIMARY KEY DESC` 是 SQLite 的历史例外：它不是 rowid 别名，需隐式索引，本实现明确拒绝。表级 `PRIMARY KEY(id DESC)` 则不同，只要 id 的声明类型为精确 INTEGER，仍可为 rowid 别名；表级单列定义由 parser 折叠进对应 ColumnDef。普通 `INTEGER PRIMARY KEY ASC` 同样支持。对于复合主键、未知列引用或多次主键声明，我们不会产出一个不完整的 TableMeta。
 
-### 难点 3：索引 DDL 解析与 `ASC` / `DESC` 排序方向
+`ColumnDef.unique` 表示用户明确的列级 UNIQUE，`ColumnMeta.unique` 表示已经验证过的逻辑唯一性（在本子集里只可能是 rowid 主键列）。不应把所有 PRIMARY KEY 在 AST 中直接设成 `unique=true`，否则 DDL 保护层会把合法 rowid 别名也当成需要禁用的隐式索引。
 
-在 `parse_create_index_ddl()` 中，我们除了检查并拒绝部分索引（尾部含 `WHERE`）、表达式索引（含 `(`、`+`、`-`）和非 `BINARY` 排序规则外，还会把每个索引列名绑定到目标表的 `table_col_idx: usize` 以及排序方向 `SortOrder::Asc` / `SortOrder::Desc`。这样在第 16 章实现 Index B-Tree 时，比较索引键就能直接用整数下标访问列值，无需在热路径上反复做字符串表查找！
+### 8.6.4 CREATE INDEX AST 转换与索引列解析
+
+```rust
+pub fn parse_create_index_ddl(
+    expected_name: &str,
+    table: &TableMeta,
+    root_page: PageId,
+    sql: &str,
+    schema_rowid: RowId,
+) -> Result<IndexMeta> {
+    let Statement::CreateIndex(stmt) = parse_schema_statement(sql, expected_name)? else {
+        return Err(Error::Corrupt(format!(
+            "schema '{expected_name}' is not CREATE INDEX"
+        )));
+    };
+    if !stmt.name.eq_ignore_ascii_case(expected_name)
+        || !stmt.table_name.eq_ignore_ascii_case(&table.name)
+    {
+        return Err(Error::Corrupt(format!(
+            "CREATE INDEX identity mismatch for '{expected_name}' on '{}'",
+            table.name
+        )));
+    }
+    let columns = stmt
+        .columns
+        .into_iter()
+        .map(|(col_name, order)| {
+            let (table_col_idx, _) = table.find_column(&col_name).ok_or_else(|| {
+                Error::Corrupt(format!(
+                    "index '{expected_name}' references unknown column '{col_name}' on '{}'",
+                    table.name
+                ))
+            })?;
+            Ok(IndexColumnMeta {
+                col_name,
+                table_col_idx,
+                order,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(IndexMeta {
+        name: expected_name.to_string(),
+        table_name: table.name.clone(),
+        root_page,
+        unique: stmt.unique,
+        columns,
+        sql: sql.to_string(),
+        schema_rowid,
+    })
+}
+```
+
+注意两个检查：第一，Schema 行的 name 与实际 AST 中 index name 必须一致；第二，Schema 行的 tbl_name 已用于找到 TableMeta，AST 中 `table_name` 也必须匹配。这样无法通过篡改两套来源中的一个，让程序错误地使用另外一张表的列序号。
+
+索引列的 `table_col_idx` 已映射到 Catalog 中的实际列号，而排序方向由 AST 的 `SortOrder` 提供。二级索引查找无需在运行期重复字符串解析。当前只支持普通列索引，包括 BINARY 排序规则与 ASC/DESC；非 BINARY collation、表达式索引和部分索引属于明确拒绝的子集。
+
+### 8.6.5 再次尝试普通索引反例
+
+在最终版本仓库根目录，使用临时数据库执行以下命令：
+
+```bash
+lab=$(mktemp -d)
+sqlite3 "$lab/test.db" \
+  'CREATE TABLE unique_table(a INTEGER); CREATE INDEX nonunique_idx ON unique_table(a); INSERT INTO unique_table VALUES(1),(1);'
+cargo run --offline --locked --quiet -- "$lab/test.db" \
+  'INSERT INTO unique_table VALUES(1); SELECT a FROM unique_table ORDER BY a;'
+sqlite3 "$lab/test.db" 'PRAGMA integrity_check; SELECT a FROM unique_table;'
+```
+
+官方 SQLite 预期读取三条相同普通索引值，`PRAGMA integrity_check` 返回 ok；mini-sqlite 默认显示一个列标题 a，之后三行均为 1。这项实验证明目录中普通索引不会被名称改变唯一性。反过来把声明改成真正的 CREATE UNIQUE INDEX，再插入重复非 NULL 键，应当报错。
+
+同样可直接运行阶段回归：
+
+```bash
+cargo test --offline --locked --test schema_dml_regression index_type_is_parsed_from_header_tokens_not_name_or_comment
+cargo test --offline --locked --test schema_dml_regression table_level_integer_primary_key_stays_a_rowid_alias_after_reopening
+cargo test --offline --locked --test schema_dml_regression catalog_refuses_malformed_or_uninterpreted_schema_without_mutating_files
+```
+
+最后一个测试使用官方 sqlite3 的 writable_schema 修改**测试生成的临时副本**，故意造出错误目录：名字错位、重复根页、越界页号、错误主键声明或不支持的表达式。随后检验打开/写操作失败，原文件字节完全不变。这类故障注入不能在正常业务数据库上执行。它把「Fail-Safe」从抽象愿景变成了可以重复观察的行为。
 
 ---
+
 
 ## 8.7 端到端追踪：官方 `sqlite3` 目录自举全流程
 
@@ -631,16 +778,16 @@ mod tests {
    - `CREATE TABLE t(x INT) STRICT;`
    - `CREATE TABLE t(a INT); CREATE INDEX ix ON t(a) WHERE a > 10;`
 3. **验证表级单列 `PRIMARY KEY (id)` 识别**：
-   用 `parse_create_table_ddl()` 解析 `CREATE TABLE orders(title TEXT, order_id INTEGER, PRIMARY KEY (order_id))`，断言 `orders.rowid_alias_col == Some(1)` 且 `orders.columns[1].is_rowid_alias == true`；再将 `INTEGER` 改为 `INT`，断言 `rowid_alias_col == None`。
+   用 `parse_create_table_ddl()` 解析 `CREATE TABLE orders(title TEXT, order_id INTEGER, PRIMARY KEY (order_id))`，断言 `orders.rowid_alias_col == Some(1)` 且 `orders.columns[1].is_rowid_alias == true`；再将 `INTEGER` 改为 `INT`，断言返回 `Error::UnsupportedFeature`（需要隐式索引，不能按 rowid 表假装支持）。
 4. **动手把官方库里的任意表打印成漂亮表格**：
    结合第 7 章和第 8 章，写一个小工具函数：给定任意官方 `sqlite3` 文件路径，调用 `Catalog::load()` 列出所有表，然后对每张表调用 `scan_table_all()`，当 `table.rowid_alias_col == Some(idx)` 时把 `rowid` 填回 `cols[idx]`，打印出与 `sqlite3 .mode box` 一模一样的表头与行数据！
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch08-sqlite-schema`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch08-sqlite-schema`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch08-sqlite-schema
+git switch --detach v3-ch08-sqlite-schema
 cargo test --offline --locked --test chapter_08
 ```
 
@@ -667,6 +814,16 @@ fn load_named_schema() {
     let p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
     assert_eq!(Catalog::load(&p).unwrap().tables[0].name, "people");
 }
+
+#[test]
+fn ordinary_index_name_does_not_imply_unique() {
+    let f = NamedTempFile::new().unwrap();
+    assert!(Command::new("sqlite3").arg(f.path()).arg("CREATE TABLE t(a INTEGER); CREATE INDEX nonunique_idx ON t(a); INSERT INTO t VALUES(1),(1)").status().unwrap().success());
+    let p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let catalog = Catalog::load(&p).unwrap();
+    assert_eq!(catalog.indexes[0].name, "nonunique_idx");
+    assert!(!catalog.indexes[0].unique);
+}
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

@@ -682,12 +682,12 @@ fn partition_table_interior(children: &[PageId], keys: &[RowId]) -> Result<Inter
 4. **压力测试：随机乱序插入 1000 行并交给 `sqlite3 PRAGMA integrity_check`**：
    用伪随机顺序（例如 `(i * 7919) % 1000`）向临时文件插入 1000 条长度在 10 字节到 5000 字节之间随机波动的记录，提交后调用系统 `sqlite3` 执行 `PRAGMA integrity_check;`，验证返回 `ok` 且全表扫描结果与 `BTreeMap` 参考模型完全一致！
 
-## 阶段源码实验（v2）
+## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v2-ch09-btree-insert`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立的教学源码标签 `v3-ch09-btree-insert`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v2-ch09-btree-insert
+git switch --detach v3-ch09-btree-insert
 cargo test --offline --locked --test chapter_09
 ```
 
@@ -724,4 +724,4 @@ fn n_way_split() {
 }
 ```
 
-可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。

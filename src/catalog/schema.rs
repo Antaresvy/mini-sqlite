@@ -1,6 +1,9 @@
-use crate::catalog::index::{IndexColumnMeta, IndexMeta, SortOrder};
+use std::collections::HashSet;
+
+use crate::catalog::index::{IndexColumnMeta, IndexMeta};
 use crate::catalog::table::{ColumnMeta, TableMeta, TypeAffinity};
 use crate::error::{Error, Result};
+use crate::sql::{Statement, parse_one_statement};
 use crate::storage::btree::table::scan_table_all;
 use crate::storage::pager::PageReader;
 use crate::types::{PageId, RowId, Value};
@@ -54,6 +57,9 @@ impl Catalog {
     pub fn load(reader: &impl PageReader) -> Result<Self> {
         let rows = scan_table_all(reader, PageId::ROOT)?;
         let mut raw_entries = Vec::with_capacity(rows.len());
+        // SQLite tables and indexes have one case-insensitive namespace.
+        let mut object_names = HashSet::new();
+        let mut object_roots = HashSet::new();
 
         for (schema_rowid, cols) in rows {
             if cols.len() != 5 {
@@ -75,7 +81,17 @@ impl Catalog {
                 _ => return Err(Error::Corrupt("sqlite_schema.tbl_name must be TEXT".into())),
             };
             let root_page = match &cols[3] {
-                Value::Integer(n) if *n > 0 => PageId::new(*n as u32),
+                Value::Integer(n) if *n > 0 => {
+                    let n = u32::try_from(*n).map_err(|_| {
+                        Error::Corrupt(format!("sqlite_schema.rootpage out of range: {n}"))
+                    })?;
+                    if n <= PageId::ROOT.get() || n > reader.page_count() {
+                        return Err(Error::Corrupt(format!(
+                            "sqlite_schema.rootpage {n} outside the user page range"
+                        )));
+                    }
+                    PageId::new(n)
+                }
                 Value::Integer(0) | Value::Null => None,
                 other => {
                     return Err(Error::Corrupt(format!(
@@ -94,6 +110,23 @@ impl Catalog {
             };
 
             let kind = SchemaObjectKind::from_kind_str(kind_str)?;
+            if matches!(kind, SchemaObjectKind::Table | SchemaObjectKind::Index) {
+                if !object_names.insert(name.to_ascii_lowercase()) {
+                    return Err(Error::Corrupt(format!(
+                        "duplicate schema object name '{name}'"
+                    )));
+                }
+                if let Some(root) = root_page
+                    && !object_roots.insert(root)
+                {
+                    return Err(Error::Corrupt(format!("duplicate schema root {root}")));
+                }
+                if kind == SchemaObjectKind::Table && !name.eq_ignore_ascii_case(&tbl_name) {
+                    return Err(Error::Corrupt(format!(
+                        "table '{name}' has mismatched sqlite_schema.tbl_name '{tbl_name}'"
+                    )));
+                }
+            }
             raw_entries.push(SchemaRawEntry {
                 schema_rowid,
                 kind,
@@ -127,7 +160,7 @@ impl Catalog {
                             "AUTOINCREMENT (sqlite_sequence) is not supported".into(),
                         ));
                     }
-                    if entry.name.starts_with("sqlite_") {
+                    if entry.name.to_ascii_lowercase().starts_with("sqlite_") {
                         return Err(Error::UnsupportedFeature(format!(
                             "internal SQLite table '{}' is not supported",
                             entry.name
@@ -204,215 +237,56 @@ impl Catalog {
     }
 }
 
-/// Parse `CREATE TABLE ...` stored in `sqlite_schema`, validating unsupported SQLite DDL clauses.
+/// Parse a stored schema statement through the same token parser used for DDL
+/// execution. Unknown schema syntax is unsupported, never silently ignored.
+fn parse_schema_statement(sql: &str, name: &str) -> Result<Statement> {
+    parse_one_statement(sql).map_err(|err| match err {
+        Error::UnsupportedFeature(_) => err,
+        Error::Schema(_) => Error::Corrupt(format!("invalid schema '{name}': {err}")),
+        _ => Error::UnsupportedFeature(format!("unsupported schema '{name}': {err}")),
+    })
+}
+
+/// Parse a stored CREATE TABLE, checking identity and the supported constraints.
 pub fn parse_create_table_ddl(
     expected_name: &str,
     root_page: PageId,
     sql: &str,
     schema_rowid: RowId,
 ) -> Result<TableMeta> {
-    let upper = sql.to_ascii_uppercase();
-    if upper.contains("VIRTUAL") && upper.find("VIRTUAL") < upper.find('(') {
-        return Err(Error::UnsupportedFeature(format!(
-            "virtual table '{expected_name}' is not supported"
-        )));
-    }
-
-    let open_paren = sql.find('(').ok_or_else(|| {
-        Error::Corrupt(format!(
-            "malformed CREATE TABLE SQL for '{expected_name}': {sql}"
-        ))
-    })?;
-    let close_paren = sql.rfind(')').ok_or_else(|| {
-        Error::Corrupt(format!(
-            "malformed CREATE TABLE SQL for '{expected_name}': {sql}"
-        ))
-    })?;
-    if close_paren <= open_paren {
+    let Statement::CreateTable(stmt) = parse_schema_statement(sql, expected_name)? else {
         return Err(Error::Corrupt(format!(
-            "mismatched parentheses in CREATE TABLE '{expected_name}'"
+            "schema '{expected_name}' is not CREATE TABLE"
+        )));
+    };
+    if !stmt.name.eq_ignore_ascii_case(expected_name) {
+        return Err(Error::Corrupt(format!(
+            "CREATE TABLE name '{}' does not match schema '{expected_name}'",
+            stmt.name
         )));
     }
-
-    let trailer = sql[close_paren + 1..].to_ascii_uppercase();
-    if trailer.contains("WITHOUT") && trailer.contains("ROWID") {
-        return Err(Error::UnsupportedFeature(format!(
-            "WITHOUT ROWID table '{expected_name}' is not supported"
-        )));
-    }
-    if trailer.contains("STRICT") {
-        return Err(Error::UnsupportedFeature(format!(
-            "STRICT table '{expected_name}' is not supported"
-        )));
-    }
-
-    let body = &sql[open_paren + 1..close_paren];
-    let items = split_top_level_commas(body);
-    let mut columns = Vec::new();
-    let mut table_pk_cols: Vec<String> = Vec::new();
-
-    for raw_item in items {
-        let item = raw_item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        let tokens = tokenize_ddl_item(item);
-        if tokens.is_empty() {
-            continue;
-        }
-        let first_up = tokens[0].to_ascii_uppercase();
-        if matches!(
-            first_up.as_str(),
-            "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "CHECK" | "FOREIGN"
-        ) {
-            let joined_up = tokens
-                .iter()
-                .map(|t| t.to_ascii_uppercase())
-                .collect::<Vec<_>>();
-            if joined_up
-                .iter()
-                .any(|t| t == "FOREIGN" || t == "REFERENCES")
-            {
-                return Err(Error::UnsupportedFeature(format!(
-                    "FOREIGN KEY constraint on table '{expected_name}' is not supported"
-                )));
-            }
-            if joined_up.iter().any(|t| t == "CHECK") {
-                return Err(Error::UnsupportedFeature(format!(
-                    "CHECK constraint on table '{expected_name}' is not supported"
-                )));
-            }
-            if let Some(pk_pos) = joined_up.iter().position(|t| t == "PRIMARY") {
-                // Extract parenthesized PK column list from item
-                if let (Some(lp), Some(rp)) = (item.find('('), item.rfind(')'))
-                    && rp > lp
-                {
-                    for c in split_top_level_commas(&item[lp + 1..rp]) {
-                        table_pk_cols.push(unquote_ident(c.trim()));
-                    }
-                } else {
-                    let _ = pk_pos;
-                }
-            }
-            continue;
-        }
-
-        let col_name = unquote_ident(&tokens[0]);
-        let upper_tokens: Vec<String> =
-            tokens[1..].iter().map(|t| t.to_ascii_uppercase()).collect();
-
-        if upper_tokens.iter().any(|t| t == "AUTOINCREMENT") {
+    let mut columns = Vec::with_capacity(stmt.columns.len());
+    for col in stmt.columns {
+        let is_rowid_alias =
+            col.primary_key && col.declared_type.trim().eq_ignore_ascii_case("INTEGER");
+        if col.unique || (col.primary_key && !is_rowid_alias) {
             return Err(Error::UnsupportedFeature(format!(
-                "AUTOINCREMENT on '{expected_name}.{col_name}' is not supported"
+                "implicit autoindex for '{}.{}' is not supported",
+                expected_name, col.name
             )));
         }
-        if upper_tokens.iter().any(|t| t == "REFERENCES") {
-            return Err(Error::UnsupportedFeature(format!(
-                "FOREIGN KEY REFERENCES on '{expected_name}.{col_name}' is not supported"
-            )));
-        }
-        if upper_tokens.iter().any(|t| t == "CHECK") {
-            return Err(Error::UnsupportedFeature(format!(
-                "column CHECK constraint on '{expected_name}.{col_name}' is not supported"
-            )));
-        }
-        if upper_tokens.iter().any(|t| t == "DEFAULT") {
-            return Err(Error::UnsupportedFeature(format!(
-                "column DEFAULT value on '{expected_name}.{col_name}' is not supported"
-            )));
-        }
-        if upper_tokens.iter().any(|t| t == "GENERATED" || t == "AS") {
-            return Err(Error::UnsupportedFeature(format!(
-                "generated column '{expected_name}.{col_name}' is not supported"
-            )));
-        }
-        if upper_tokens.iter().any(|t| t == "COLLATE") {
-            let pos = upper_tokens.iter().position(|t| t == "COLLATE").unwrap();
-            if upper_tokens.get(pos + 1).map(String::as_str) != Some("BINARY") {
-                return Err(Error::UnsupportedFeature(format!(
-                    "non-BINARY COLLATE on '{expected_name}.{col_name}' is not supported"
-                )));
-            }
-        }
-
-        // Declared type consists of tokens before any column constraint keyword.
-        let mut type_end = 0usize;
-        while type_end < upper_tokens.len() {
-            if matches!(
-                upper_tokens[type_end].as_str(),
-                "PRIMARY"
-                    | "NOT"
-                    | "NULL"
-                    | "UNIQUE"
-                    | "CHECK"
-                    | "DEFAULT"
-                    | "COLLATE"
-                    | "REFERENCES"
-                    | "CONSTRAINT"
-                    | "GENERATED"
-                    | "AS"
-            ) {
-                break;
-            }
-            type_end += 1;
-        }
-        let declared_type = tokens[1..1 + type_end].join(" ");
-        let affinity = TypeAffinity::from_declared_type(&declared_type);
-
-        let is_pk = upper_tokens
-            .windows(2)
-            .any(|w| w[0] == "PRIMARY" && w[1] == "KEY");
-        let is_pk_desc = upper_tokens
-            .windows(3)
-            .any(|w| w[0] == "PRIMARY" && w[1] == "KEY" && w[2] == "DESC");
-        let not_null = upper_tokens
-            .windows(2)
-            .any(|w| w[0] == "NOT" && w[1] == "NULL");
-        let unique = upper_tokens.iter().any(|t| t == "UNIQUE") || is_pk;
-
-        // Per SQLite spec: ONLY exact `INTEGER PRIMARY KEY` (not `INT PRIMARY KEY` or `PRIMARY KEY DESC`) aliases `rowid`.
-        let is_exact_integer = declared_type.trim().eq_ignore_ascii_case("INTEGER");
-        let is_rowid_alias = is_pk && is_exact_integer && !is_pk_desc;
-
+        let affinity = TypeAffinity::from_declared_type(&col.declared_type);
         columns.push(ColumnMeta {
-            name: col_name,
-            declared_type,
+            name: col.name,
+            declared_type: col.declared_type,
             affinity,
-            not_null,
-            primary_key: is_pk,
+            not_null: col.not_null,
+            primary_key: col.primary_key,
             is_rowid_alias,
-            unique,
+            unique: col.primary_key,
         });
     }
-
-    // Apply table-level single-column `PRIMARY KEY (id)`: if declared type is exact `INTEGER`, it also aliases `rowid`!
-    if table_pk_cols.len() == 1 {
-        let pk_name = &table_pk_cols[0];
-        if let Some(col) = columns
-            .iter_mut()
-            .find(|c| c.name.eq_ignore_ascii_case(pk_name))
-        {
-            col.primary_key = true;
-            col.unique = true;
-            if col.declared_type.trim().eq_ignore_ascii_case("INTEGER") {
-                col.is_rowid_alias = true;
-            }
-        }
-    } else if table_pk_cols.len() > 1 {
-        return Err(Error::UnsupportedFeature(format!(
-            "composite PRIMARY KEY on table '{expected_name}' is not supported"
-        )));
-    }
-
-    let pk_count = columns.iter().filter(|c| c.primary_key).count();
-    if pk_count > 1 {
-        for c in &mut columns {
-            c.is_rowid_alias = false;
-        }
-    }
-
     let rowid_alias_col = columns.iter().position(|c| c.is_rowid_alias);
-
     Ok(TableMeta {
         name: expected_name.to_string(),
         root_page,
@@ -423,6 +297,9 @@ pub fn parse_create_table_ddl(
     })
 }
 
+/// Parse a stored CREATE [UNIQUE] INDEX. In particular, only the UNIQUE
+/// keyword immediately after CREATE determines uniqueness, not substrings
+/// in table/index names or comments.
 pub fn parse_create_index_ddl(
     expected_name: &str,
     table: &TableMeta,
@@ -430,159 +307,45 @@ pub fn parse_create_index_ddl(
     sql: &str,
     schema_rowid: RowId,
 ) -> Result<IndexMeta> {
-    let open_paren = sql.find('(').ok_or_else(|| {
-        Error::Corrupt(format!("malformed CREATE INDEX SQL for '{expected_name}'"))
-    })?;
-    let close_paren = sql.rfind(')').ok_or_else(|| {
-        Error::Corrupt(format!("malformed CREATE INDEX SQL for '{expected_name}'"))
-    })?;
-    let prefix_up = sql[..open_paren].to_ascii_uppercase();
-    let unique = prefix_up.contains("UNIQUE");
-
-    let trailer_up = sql[close_paren + 1..].to_ascii_uppercase();
-    if trailer_up.contains("WHERE") {
-        return Err(Error::UnsupportedFeature(format!(
-            "partial index '{expected_name}' (WITH WHERE clause) is not supported"
+    let Statement::CreateIndex(stmt) = parse_schema_statement(sql, expected_name)? else {
+        return Err(Error::Corrupt(format!(
+            "schema '{expected_name}' is not CREATE INDEX"
+        )));
+    };
+    if !stmt.name.eq_ignore_ascii_case(expected_name)
+        || !stmt.table_name.eq_ignore_ascii_case(&table.name)
+    {
+        return Err(Error::Corrupt(format!(
+            "CREATE INDEX identity mismatch for '{expected_name}' on '{}'",
+            table.name
         )));
     }
-
-    let inside = &sql[open_paren + 1..close_paren];
-    let parts = split_top_level_commas(inside);
-    let mut columns = Vec::with_capacity(parts.len());
-
-    for raw in parts {
-        let trimmed = raw.trim();
-        if trimmed.contains('(') || trimmed.contains('+') || trimmed.contains('-') {
-            return Err(Error::UnsupportedFeature(format!(
-                "expression index '{expected_name}' is not supported"
-            )));
-        }
-        let toks = tokenize_ddl_item(trimmed);
-        if toks.is_empty() {
-            return Err(Error::Corrupt(format!(
-                "empty column in CREATE INDEX '{expected_name}'"
-            )));
-        }
-        if toks.iter().any(|t| t.eq_ignore_ascii_case("COLLATE")) {
-            let pos = toks
-                .iter()
-                .position(|t| t.eq_ignore_ascii_case("COLLATE"))
-                .unwrap();
-            if toks.get(pos + 1).map(|s| s.to_ascii_uppercase()).as_deref() != Some("BINARY") {
-                return Err(Error::UnsupportedFeature(format!(
-                    "non-BINARY collation on index '{expected_name}' is not supported"
-                )));
-            }
-        }
-        let col_name = unquote_ident(&toks[0]);
-        let mut order = SortOrder::Asc;
-        for t in &toks[1..] {
-            if t.eq_ignore_ascii_case("DESC") {
-                order = SortOrder::Desc;
-            } else if t.eq_ignore_ascii_case("ASC") {
-                order = SortOrder::Asc;
-            }
-        }
-        let (table_col_idx, _) = table.find_column(&col_name).ok_or_else(|| {
-            Error::Corrupt(format!(
-                "index '{expected_name}' references unknown column '{col_name}' on '{}'",
-                table.name
-            ))
-        })?;
-        columns.push(IndexColumnMeta {
-            col_name,
-            table_col_idx,
-            order,
-        });
-    }
-
+    let columns = stmt
+        .columns
+        .into_iter()
+        .map(|(col_name, order)| {
+            let (table_col_idx, _) = table.find_column(&col_name).ok_or_else(|| {
+                Error::Corrupt(format!(
+                    "index '{expected_name}' references unknown column '{col_name}' on '{}'",
+                    table.name
+                ))
+            })?;
+            Ok(IndexColumnMeta {
+                col_name,
+                table_col_idx,
+                order,
+            })
+        })
+        .collect::<Result<_>>()?;
     Ok(IndexMeta {
         name: expected_name.to_string(),
         table_name: table.name.clone(),
         root_page,
-        unique,
+        unique: stmt.unique,
         columns,
         sql: sql.to_string(),
         schema_rowid,
     })
-}
-
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut result = Vec::new();
-    let mut depth = 0i32;
-    let mut in_quote: Option<char> = None;
-    let mut start = 0usize;
-
-    for (idx, ch) in s.char_indices() {
-        if let Some(q) = in_quote {
-            if ch == q {
-                in_quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' | '`' => in_quote = Some(ch),
-            '[' => in_quote = Some(']'),
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => {
-                result.push(&s[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    result.push(&s[start..]);
-    result
-}
-
-fn tokenize_ddl_item(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut chars = s.chars().peekable();
-    while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
-            continue;
-        }
-        if matches!(ch, '"' | '\'' | '`' | '[') {
-            let end_q = if ch == '[' { ']' } else { ch };
-            let mut tok = String::new();
-            tok.push(chars.next().unwrap());
-            for c in chars.by_ref() {
-                tok.push(c);
-                if c == end_q {
-                    break;
-                }
-            }
-            out.push(tok);
-        } else if matches!(ch, '(' | ')') {
-            out.push(chars.next().unwrap().to_string());
-        } else {
-            let mut tok = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() || matches!(c, '(' | ')') {
-                    break;
-                }
-                tok.push(chars.next().unwrap());
-            }
-            out.push(tok);
-        }
-    }
-    out
-}
-
-pub fn unquote_ident(raw: &str) -> String {
-    let s = raw.trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"'))
-            || (s.starts_with('`') && s.ends_with('`'))
-            || (s.starts_with('[') && s.ends_with(']'))
-            || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
 }
 
 #[cfg(test)]

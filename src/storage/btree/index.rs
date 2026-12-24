@@ -110,6 +110,11 @@ impl IndexBtreeCursor {
         key_prefix: &[Value],
         inclusive: bool,
     ) -> Result<bool> {
+        if key_prefix.len() > self.orders.len() {
+            return Err(Error::Execution(
+                "index seek prefix exceeds indexed columns".into(),
+            ));
+        }
         self.stack.clear();
         self.visited_pages.clear();
         self.exhausted = false;
@@ -139,7 +144,10 @@ impl IndexBtreeCursor {
                     _ => unreachable!(),
                 };
                 let (vals, _) = decode_index_key(&payload)?;
-                let prefix_len = key_prefix.len().min(vals.len());
+                if vals.len() != self.orders.len() {
+                    return Err(Error::Corrupt("index key arity mismatch in seek".into()));
+                }
+                let prefix_len = key_prefix.len();
                 let ord = compare_index_key_slices(
                     &vals[..prefix_len],
                     key_prefix,
@@ -404,7 +412,7 @@ enum IndexInsertOutcome {
 /// Insert a composite index record `[col_0, ..., col_{k-1}, rowid]` into the Index B-Tree.
 ///
 /// Correctly handles SQLite's rule that promoted keys are **moved** into `0x02` interior nodes
-/// (never duplicated in children) and supports variable-length multi-way (`K >= 2`) splits.
+/// (never duplicated in children) and chooses a byte-balanced two-way split.
 pub fn index_btree_insert(
     tx: &mut impl PageWriter,
     root_page: PageId,
@@ -413,13 +421,49 @@ pub fn index_btree_insert(
     orders: &[SortOrder],
     unique: bool,
 ) -> Result<()> {
-    let mut full_key = Vec::with_capacity(cols.len() + 1);
-    full_key.extend_from_slice(cols);
+    if cols.len() != orders.len() {
+        return Err(Error::Corrupt(
+            "index key arity disagrees with index metadata".into(),
+        ));
+    }
+
+    // UNIQUE compares only indexed columns, not rowid. Lower-bound search
+    // across the whole B-Tree visits an interior pivot as well as its leaves.
+    // Do this before allocating any overflow pages for the new record.
+    if unique && has_no_nulls(cols) {
+        let mut cursor = IndexBtreeCursor::new(root_page, orders.to_vec());
+        if cursor.seek_prefix(tx, cols, true)? {
+            let (existing, _) = cursor.current_entry(tx)?;
+            if existing.len() != cols.len() {
+                return Err(Error::Corrupt("index key arity mismatch".into()));
+            }
+            if compare_index_key_slices(&existing, cols, orders, Collation::Binary)
+                == Ordering::Equal
+            {
+                return Err(Error::Constraint(
+                    "UNIQUE constraint failed on index".into(),
+                ));
+            }
+        }
+    }
+
+    let mut full_key = cols.to_vec();
     full_key.push(Value::Integer(rowid.get()));
     let encoded_payload = encode_record(&full_key)?;
     let new_leaf_body = encode_index_leaf_cell(tx, &encoded_payload)?;
+    insert_raw_entry(tx, root_page, &full_key, &new_leaf_body, orders)
+}
 
-    match index_insert_recursive(tx, root_page, &full_key, &new_leaf_body, orders, unique, 0)? {
+// Insert an already encoded leaf body. Used by the structural rebuild path;
+// ownership of its existing overflow chain moves with the body.
+fn insert_raw_entry(
+    tx: &mut impl PageWriter,
+    root_page: PageId,
+    full_key: &[Value],
+    new_leaf_body: &Bytes,
+    orders: &[SortOrder],
+) -> Result<()> {
+    match index_insert_recursive(tx, root_page, full_key, new_leaf_body, orders, 0)? {
         IndexInsertOutcome::FitInPlace => Ok(()),
         IndexInsertOutcome::Split(split) => {
             let int_cells: Vec<Bytes> = split
@@ -447,7 +491,6 @@ fn index_insert_recursive(
     full_key: &[Value],
     new_leaf_body: &Bytes,
     orders: &[SortOrder],
-    unique: bool,
     depth: usize,
 ) -> Result<IndexInsertOutcome> {
     if depth >= MAX_BTREE_DEPTH {
@@ -467,43 +510,24 @@ fn index_insert_recursive(
                 let c = IndexLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
                 let payload = c.read_full_payload(tx)?;
                 let decoded = decode_record(&payload)?;
+                if decoded.len() != full_key.len()
+                    || !matches!(decoded.last(), Some(Value::Integer(_)))
+                {
+                    return Err(Error::Corrupt("invalid existing leaf index key".into()));
+                }
                 entries.push((decoded, Bytes::copy_from_slice(c.raw_cell)));
             }
 
             let pos = entries.partition_point(|(k, _)| {
                 compare_index_key_slices(k, full_key, orders, Collation::Binary) == Ordering::Less
             });
-            if unique && pos < entries.len() {
-                let existing = &entries[pos].0;
-                let prefix_len = full_key.len() - 1;
-                if has_no_nulls(&full_key[..prefix_len])
-                    && compare_index_key_slices(
-                        &existing[..prefix_len],
-                        &full_key[..prefix_len],
-                        orders,
-                        Collation::Binary,
-                    ) == Ordering::Equal
-                {
-                    return Err(Error::Constraint(
-                        "UNIQUE constraint failed on index".into(),
-                    ));
-                }
-            }
-            if pos > 0 && unique {
-                let existing = &entries[pos - 1].0;
-                let prefix_len = full_key.len() - 1;
-                if has_no_nulls(&full_key[..prefix_len])
-                    && compare_index_key_slices(
-                        &existing[..prefix_len],
-                        &full_key[..prefix_len],
-                        orders,
-                        Collation::Binary,
-                    ) == Ordering::Equal
-                {
-                    return Err(Error::Constraint(
-                        "UNIQUE constraint failed on index".into(),
-                    ));
-                }
+            if pos < entries.len()
+                && compare_index_key_slices(&entries[pos].0, full_key, orders, Collation::Binary)
+                    == Ordering::Equal
+            {
+                return Err(Error::Corrupt(
+                    "duplicate full index key (including rowid)".into(),
+                ));
             }
 
             entries.insert(pos, (full_key.to_vec(), new_leaf_body.clone()));
@@ -554,6 +578,11 @@ fn index_insert_recursive(
                 let c = IndexInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
                 let payload = c.read_full_payload(tx)?;
                 let decoded = decode_record(&payload)?;
+                if decoded.len() != full_key.len()
+                    || !matches!(decoded.last(), Some(Value::Integer(_)))
+                {
+                    return Err(Error::Corrupt("invalid existing interior index key".into()));
+                }
                 children.push(c.left_child);
                 leaf_bodies.push(Bytes::copy_from_slice(c.leaf_body));
                 decoded_keys.push(decoded);
@@ -563,20 +592,17 @@ fn index_insert_recursive(
             let child_idx = decoded_keys.partition_point(|k| {
                 compare_index_key_slices(k, full_key, orders, Collation::Binary) == Ordering::Less
             });
-            if unique && child_idx < decoded_keys.len() {
-                let prefix_len = full_key.len() - 1;
-                if has_no_nulls(&full_key[..prefix_len])
-                    && compare_index_key_slices(
-                        &decoded_keys[child_idx][..prefix_len],
-                        &full_key[..prefix_len],
-                        orders,
-                        Collation::Binary,
-                    ) == Ordering::Equal
-                {
-                    return Err(Error::Constraint(
-                        "UNIQUE constraint failed on index".into(),
-                    ));
-                }
+            if child_idx < decoded_keys.len()
+                && compare_index_key_slices(
+                    &decoded_keys[child_idx],
+                    full_key,
+                    orders,
+                    Collation::Binary,
+                ) == Ordering::Equal
+            {
+                return Err(Error::Corrupt(
+                    "duplicate full index key (including rowid)".into(),
+                ));
             }
 
             let target_child = children[child_idx];
@@ -586,7 +612,6 @@ fn index_insert_recursive(
                 full_key,
                 new_leaf_body,
                 orders,
-                unique,
                 depth + 1,
             )? {
                 IndexInsertOutcome::FitInPlace => Ok(IndexInsertOutcome::FitInPlace),
@@ -614,7 +639,7 @@ fn index_insert_recursive(
 
                     // Split interior node promoting middle leaf body upward without duplication.
                     let is_root = depth == 0;
-                    let mid = leaf_bodies.len() / 2;
+                    let mid = choose_split_pivot(&leaf_bodies, BtreePageType::IndexInterior)?;
                     let promoted = vec![leaf_bodies[mid].clone()];
                     let l_bodies = &leaf_bodies[..mid];
                     let l_ch = &children[..=mid];
@@ -665,61 +690,356 @@ fn index_insert_recursive(
     }
 }
 
-/// Partition an overflowing list of `IndexLeaf` cells into `K >= 2` leaf groups plus `K - 1`
-/// **moved** pivot cells promoted up to the parent `0x02` interior node.
+/// Choose a byte-balanced promoted entry, never leaving an empty child.
+/// Local index payload is bounded (~1/4 of a page); insertion introduces
+/// one new entry. Search every possible pivot instead of assuming the median
+/// by entry count will fit both variable-width child pages.
+fn choose_split_pivot(bodies: &[Bytes], page_type: BtreePageType) -> Result<usize> {
+    let ptr_bytes = if page_type == BtreePageType::IndexInterior {
+        4
+    } else {
+        0
+    };
+    let capacity = crate::storage::io::PAGE_SIZE - page_type.header_size();
+    let cost = |body: &Bytes| 2 + cell_slot_footprint(body.len() + ptr_bytes);
+    let total: usize = bodies.iter().map(cost).sum();
+    let mut left = 0usize;
+    let mut best: Option<(usize, usize)> = None;
+    for (i, body) in bodies.iter().enumerate() {
+        let pivot_cost = cost(body);
+        let right = total - left - pivot_cost;
+        if i > 0 && i + 1 < bodies.len() && left <= capacity && right <= capacity {
+            let imbalance = left.abs_diff(right);
+            if best.is_none_or(|(old, _)| imbalance < old) {
+                best = Some((imbalance, i));
+            }
+        }
+        left += pivot_cost;
+    }
+    best.map(|(_, i)| i)
+        .ok_or_else(|| Error::Corrupt("no legal byte-balanced index split".into()))
+}
+
 fn partition_index_leaf_promote(cells: &[Bytes]) -> Result<(Vec<Vec<Bytes>>, Vec<Bytes>)> {
-    let max_cap = crate::storage::io::PAGE_SIZE - BtreePageType::IndexLeaf.header_size();
-    if cells.len() >= 3 {
-        let mid = cells.len() / 2;
-        let left = &cells[..mid];
-        let right = &cells[mid + 1..];
-        let l_cost: usize = left.iter().map(|b| 2 + cell_slot_footprint(b.len())).sum();
-        let r_cost: usize = right.iter().map(|b| 2 + cell_slot_footprint(b.len())).sum();
-        if l_cost <= max_cap && r_cost <= max_cap {
-            return Ok((
-                vec![left.to_vec(), right.to_vec()],
-                vec![cells[mid].clone()],
+    let mid = choose_split_pivot(cells, BtreePageType::IndexLeaf)?;
+    Ok((
+        vec![cells[..mid].to_vec(), cells[mid + 1..].to_vec()],
+        vec![cells[mid].clone()],
+    ))
+}
+
+struct RawIndexEntry {
+    key: Vec<Value>,
+    body: Bytes,
+    overflow: Option<PageId>,
+}
+
+fn read_raw_entry(
+    reader: &impl PageReader,
+    page_type: BtreePageType,
+    slice: &[u8],
+) -> Result<RawIndexEntry> {
+    let (payload, body, overflow) = match page_type {
+        BtreePageType::IndexLeaf => {
+            let c = IndexLeafCellRef::parse(slice)?;
+            (
+                c.read_full_payload(reader)?,
+                Bytes::copy_from_slice(c.raw_cell),
+                c.first_overflow,
+            )
+        }
+        BtreePageType::IndexInterior => {
+            let c = IndexInteriorCellRef::parse(slice)?;
+            (
+                c.read_full_payload(reader)?,
+                Bytes::copy_from_slice(c.leaf_body),
+                c.first_overflow,
+            )
+        }
+        _ => return Err(Error::Corrupt("invalid index page type".into())),
+    };
+    let key = decode_record(&payload)?;
+    if !matches!(key.last(), Some(Value::Integer(_))) {
+        return Err(Error::Corrupt("invalid rowid in index record".into()));
+    }
+    Ok(RawIndexEntry {
+        key,
+        body,
+        overflow,
+    })
+}
+
+fn write_index_leaf(
+    tx: &mut impl PageWriter,
+    page: PageId,
+    entries: &[RawIndexEntry],
+) -> Result<()> {
+    let bodies = entries.iter().map(|e| e.body.clone()).collect::<Vec<_>>();
+    crate::storage::btree::balance::write_compacted_with_page1_guard(
+        tx,
+        page,
+        BtreePageType::IndexLeaf,
+        None,
+        &bodies,
+    )
+}
+
+enum DeleteOutcome {
+    Missing,
+    Done,
+    Rebuild,
+}
+
+// Find the smallest/largest *leaf* entry of a subtree. A move may only
+// remove a cell from a leaf with >1 entries, so it cannot create an empty
+// non-root child. Otherwise the caller can try the other side or rebuild.
+fn movable_extreme(
+    tx: &impl PageReader,
+    start: PageId,
+    largest: bool,
+    ancestors: &HashSet<PageId>,
+) -> Result<Option<(PageId, Vec<RawIndexEntry>, usize)>> {
+    let mut page = start;
+    let mut seen = ancestors.clone();
+    loop {
+        if seen.len() >= MAX_BTREE_DEPTH || !seen.insert(page) {
+            return Err(Error::Corrupt("index cycle/depth during deletion".into()));
+        }
+        let buf = tx.read_page(page)?;
+        let view = parse_index_page(page, &buf)?;
+        let count = view.cell_count();
+        if view.page_type() == BtreePageType::IndexLeaf {
+            if count < 2 {
+                return Ok(None);
+            }
+            let mut entries = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                entries.push(read_raw_entry(
+                    tx,
+                    view.page_type(),
+                    view.cell_slice_from_offset(i)?,
+                )?);
+            }
+            let idx = if largest { entries.len() - 1 } else { 0 };
+            return Ok(Some((page, entries, idx)));
+        }
+        page = if largest || count == 0 {
+            view.right_most_child().unwrap()
+        } else {
+            IndexInteriorCellRef::parse(view.cell_slice_from_offset(0)?)?.left_child
+        };
+    }
+}
+
+fn index_delete_local(
+    tx: &mut impl PageWriter,
+    root: PageId,
+    target: &[Value],
+    orders: &[SortOrder],
+) -> Result<DeleteOutcome> {
+    let mut page = root;
+    let mut ancestors = HashSet::new();
+    loop {
+        if ancestors.len() >= MAX_BTREE_DEPTH || !ancestors.insert(page) {
+            return Err(Error::Corrupt("index cycle/depth while deleting".into()));
+        }
+        let buf = tx.read_page(page)?;
+        let view = parse_index_page(page, &buf)?;
+        let mut entries = Vec::with_capacity(view.cell_count() as usize);
+        for i in 0..view.cell_count() {
+            let entry = read_raw_entry(tx, view.page_type(), view.cell_slice_from_offset(i)?)?;
+            if entry.key.len() != target.len() {
+                return Err(Error::Corrupt("index key arity mismatch".into()));
+            }
+            entries.push(entry);
+        }
+        let i = entries.partition_point(|e| {
+            compare_index_key_slices(&e.key, target, orders, Collation::Binary) == Ordering::Less
+        });
+        let found = i < entries.len()
+            && compare_index_key_slices(&entries[i].key, target, orders, Collation::Binary)
+                == Ordering::Equal;
+        if view.page_type() == BtreePageType::IndexLeaf {
+            if !found {
+                return Ok(DeleteOutcome::Missing);
+            }
+            if page != root && entries.len() == 1 {
+                // No empty leaf may remain attached to a parent.
+                return Ok(DeleteOutcome::Rebuild);
+            }
+            let removed = entries.remove(i);
+            write_index_leaf(tx, page, &entries)?;
+            free_overflow_chain(tx, removed.overflow)?;
+            return Ok(DeleteOutcome::Done);
+        }
+
+        let mut children = Vec::with_capacity(entries.len() + 1);
+        for j in 0..view.cell_count() {
+            children.push(IndexInteriorCellRef::parse(view.cell_slice_from_offset(j)?)?.left_child);
+        }
+        children.push(view.right_most_child().unwrap());
+        if !found {
+            page = children[i];
+            continue;
+        }
+
+        // Interior cells are real entries, not separator copies. Prefer
+        // the predecessor, then successor. Only move if the source leaf
+        // remains occupied AND the new parent cell list fits in bytes.
+        for (child, largest) in [(children[i], true), (children[i + 1], false)] {
+            let Some((leaf, mut source, k)) = movable_extreme(tx, child, largest, &ancestors)?
+            else {
+                continue;
+            };
+            let candidate = &source[k];
+            if candidate.key.len() != target.len() {
+                return Err(Error::Corrupt(
+                    "index replacement key arity mismatch".into(),
+                ));
+            }
+            let order = compare_index_key_slices(&candidate.key, target, orders, Collation::Binary);
+            if order
+                != if largest {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            {
+                return Err(Error::Corrupt("index replacement key out of order".into()));
+            }
+            let cells = entries
+                .iter()
+                .enumerate()
+                .map(|(j, e)| {
+                    encode_index_interior_cell(
+                        children[j],
+                        if j == i { &candidate.body } else { &e.body },
+                    )
+                })
+                .collect::<Vec<_>>();
+            if !cells_fit_in_page(page, BtreePageType::IndexInterior, &cells) {
+                continue;
+            }
+            // No fall-back after mutation: any write/free failure is an
+            // error, rolled back by the encompassing StatementGuard.
+            let _moved = source.remove(k);
+            write_index_leaf(tx, leaf, &source)?;
+            crate::storage::btree::balance::write_compacted_with_page1_guard(
+                tx,
+                page,
+                BtreePageType::IndexInterior,
+                children.last().copied(),
+                &cells,
+            )?;
+            free_overflow_chain(tx, entries[i].overflow)?;
+            return Ok(DeleteOutcome::Done);
+        }
+        // Both replacements unavailable (or too large) / an emptied
+        // predecessor/successor leaf would require rebalancing. The
+        // conservative teaching engine rebuilds the remaining index in
+        // the same statement, preserving the catalog's root page.
+        return Ok(DeleteOutcome::Rebuild);
+    }
+}
+
+fn collect_raw_index(
+    tx: &impl PageReader,
+    page: PageId,
+    depth: usize,
+    pages: &mut HashSet<PageId>,
+    entries: &mut Vec<RawIndexEntry>,
+) -> Result<()> {
+    if depth >= MAX_BTREE_DEPTH || !pages.insert(page) {
+        return Err(Error::Corrupt(
+            "duplicate/cyclic page during index rebuild".into(),
+        ));
+    }
+    let buf = tx.read_page(page)?;
+    let view = parse_index_page(page, &buf)?;
+    for i in 0..view.cell_count() {
+        let slice = view.cell_slice_from_offset(i)?;
+        if view.page_type() == BtreePageType::IndexInterior {
+            let child = IndexInteriorCellRef::parse(slice)?.left_child;
+            collect_raw_index(tx, child, depth + 1, pages, entries)?;
+        }
+        entries.push(read_raw_entry(tx, view.page_type(), slice)?);
+    }
+    if let Some(child) = view.right_most_child() {
+        collect_raw_index(tx, child, depth + 1, pages, entries)?;
+    }
+    Ok(())
+}
+
+fn rebuild_without_entry(
+    tx: &mut impl PageWriter,
+    root: PageId,
+    target: &[Value],
+    orders: &[SortOrder],
+) -> Result<bool> {
+    let mut pages = HashSet::new();
+    let mut entries = Vec::new();
+    collect_raw_index(tx, root, 0, &mut pages, &mut entries)?;
+
+    // Validate all full keys and all overflow chain ownership before freeing
+    // a page. Moving raw bodies keeps surviving overflow pages allocated.
+    if entries.iter().any(|e| e.key.len() != target.len())
+        || entries.windows(2).any(|w| {
+            compare_index_key_slices(&w[0].key, &w[1].key, orders, Collation::Binary)
+                != Ordering::Less
+        })
+    {
+        return Err(Error::Corrupt(
+            "invalid key arity/order during index rebuild".into(),
+        ));
+    }
+    let mut all_occupied = pages.clone();
+    for entry in &entries {
+        let mut cur = entry.overflow;
+        while let Some(pid) = cur {
+            if !all_occupied.insert(pid) {
+                return Err(Error::Corrupt("shared/cyclic index overflow page".into()));
+            }
+            let page = tx.read_page(pid)?;
+            cur = PageId::from_be_bytes_opt(page[..4].try_into().unwrap());
+        }
+    }
+    let pos = entries.partition_point(|e| {
+        compare_index_key_slices(&e.key, target, orders, Collation::Binary) == Ordering::Less
+    });
+    if pos == entries.len()
+        || compare_index_key_slices(&entries[pos].key, target, orders, Collation::Binary)
+            != Ordering::Equal
+    {
+        return Ok(false);
+    }
+    let removed = entries.remove(pos);
+    // Deterministic page recycling (and hence deterministic physical layout).
+    for page in crate::storage::freelist::collect_freelist_pages(tx)? {
+        if all_occupied.contains(&page) {
+            return Err(Error::Corrupt(
+                "index tree or overflow page on freelist".into(),
             ));
         }
     }
-
-    // Variable-length multi-way fallback: `[g0], promoted[0], [g1], promoted[1], [g2], ...`
-    let mut groups: Vec<Vec<Bytes>> = Vec::new();
-    let mut promoted: Vec<Bytes> = Vec::new();
-    let mut cur: Vec<Bytes> = Vec::new();
-    let mut cur_cost = 0usize;
-
-    for (idx, cell) in cells.iter().enumerate() {
-        let cost = 2 + cell_slot_footprint(cell.len());
-        if !cur.is_empty() && cur_cost + cost > max_cap {
-            groups.push(std::mem::take(&mut cur));
-            cur_cost = 0;
-            if idx + 1 < cells.len() {
-                promoted.push(cell.clone());
-                continue;
-            }
-        }
-        cur.push(cell.clone());
-        cur_cost += cost;
+    let mut obsolete = pages.into_iter().filter(|p| *p != root).collect::<Vec<_>>();
+    obsolete.sort();
+    for page in obsolete {
+        free_page(tx, page)?;
     }
-    if !cur.is_empty() {
-        groups.push(cur);
+    free_overflow_chain(tx, removed.overflow)?;
+    write_index_leaf(tx, root, &[])?;
+    for entry in entries {
+        insert_raw_entry(tx, root, &entry.key, &entry.body, orders)?;
     }
-    if groups.len() != promoted.len() + 1 {
-        // Ensure strict invariant: `groups.len() == promoted.len() + 1`
-        while promoted.len() + 1 > groups.len() {
-            let p = promoted.pop().unwrap();
-            groups.push(vec![p]);
-        }
-    }
-    Ok((groups, promoted))
+    Ok(true)
 }
 
-/// Delete a composite index entry `[col_0, ..., col_{k-1}, rowid]` from the Index B-Tree.
-///
-/// Handles the critical SQLite Index B-Tree case where the deleted entry resides inside an
-/// **`0x02` interior node**: extracts the maximum predecessor entry from `left_child`'s
-/// rightmost leaf, replaces the interior slot with it, and removes the predecessor from the leaf!
+/// Delete a full index entry. Ordinary leaf edits and safe interior pivot
+/// replacement are local. When an empty non-root leaf or oversized replacement
+/// needs structural rebalancing, rebuild with the same root page, release all
+/// obsolete tree pages, and preserve surviving overflow chains. The fallback is
+/// O(n log n), intentionally simpler than SQLite's production sibling balancing.
+/// Callers MUST wrap this mutation in a statement savepoint.
 pub fn index_btree_delete(
     tx: &mut impl PageWriter,
     root_page: PageId,
@@ -727,195 +1047,15 @@ pub fn index_btree_delete(
     rowid: RowId,
     orders: &[SortOrder],
 ) -> Result<bool> {
-    let mut full_key = Vec::with_capacity(cols.len() + 1);
-    full_key.extend_from_slice(cols);
+    if cols.len() != orders.len() {
+        return Err(Error::Corrupt("index delete key arity mismatch".into()));
+    }
+    let mut full_key = cols.to_vec();
     full_key.push(Value::Integer(rowid.get()));
-
-    let removed = index_delete_recursive(tx, root_page, &full_key, orders, 0)?;
-    if !removed {
-        return Ok(false);
-    }
-
-    // Collapse empty root interior node if it shrank to 0 cells.
-    let root_buf = tx.read_page(root_page)?;
-    let root_view = parse_index_page(root_page, &root_buf)?;
-    if root_view.page_type() == BtreePageType::IndexInterior && root_view.cell_count() == 0 {
-        let child = root_view.right_most_child().unwrap();
-        let child_buf = tx.read_page(child)?;
-        let child_view = parse_index_page(child, &child_buf)?;
-        let mut raw_cells = Vec::with_capacity(child_view.cell_count() as usize);
-        for i in 0..child_view.cell_count() {
-            let slice = child_view.cell_slice_from_offset(i)?;
-            let raw = match child_view.page_type() {
-                BtreePageType::IndexLeaf => IndexLeafCellRef::parse(slice)?.raw_cell,
-                BtreePageType::IndexInterior => IndexInteriorCellRef::parse(slice)?.raw_cell,
-                _ => unreachable!(),
-            };
-            raw_cells.push(Bytes::copy_from_slice(raw));
-        }
-        if cells_fit_in_page(root_page, child_view.page_type(), &raw_cells) {
-            crate::storage::btree::balance::write_compacted_with_page1_guard(
-                tx,
-                root_page,
-                child_view.page_type(),
-                child_view.right_most_child(),
-                &raw_cells,
-            )?;
-            free_page(tx, child)?;
-        }
-    }
-
-    Ok(true)
-}
-
-fn index_delete_recursive(
-    tx: &mut impl PageWriter,
-    page_id: PageId,
-    target_key: &[Value],
-    orders: &[SortOrder],
-    depth: usize,
-) -> Result<bool> {
-    if depth >= MAX_BTREE_DEPTH {
-        return Err(Error::Corrupt(
-            "Index B-Tree depth exceeded on delete".into(),
-        ));
-    }
-    let page_arc = tx.read_page(page_id)?;
-    let view = parse_index_page(page_id, &page_arc)?;
-
-    match view.page_type() {
-        BtreePageType::IndexLeaf => {
-            let mut entries = Vec::with_capacity(view.cell_count() as usize);
-            for i in 0..view.cell_count() {
-                let c = IndexLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                let payload = c.read_full_payload(tx)?;
-                let decoded = decode_record(&payload)?;
-                entries.push((
-                    decoded,
-                    Bytes::copy_from_slice(c.raw_cell),
-                    c.first_overflow,
-                ));
-            }
-            let Some(pos) = entries.iter().position(|(k, _, _)| {
-                compare_index_key_slices(k, target_key, orders, Collation::Binary)
-                    == Ordering::Equal
-            }) else {
-                return Ok(false);
-            };
-            let (_, _, old_ovf) = entries.remove(pos);
-            free_overflow_chain(tx, old_ovf)?;
-            let remaining: Vec<Bytes> = entries.into_iter().map(|(_, b, _)| b).collect();
-            crate::storage::btree::balance::write_compacted_with_page1_guard(
-                tx,
-                page_id,
-                BtreePageType::IndexLeaf,
-                None,
-                &remaining,
-            )?;
-            Ok(true)
-        }
-        BtreePageType::IndexInterior => {
-            let count = view.cell_count() as usize;
-            let mut children = Vec::with_capacity(count + 1);
-            let mut leaf_bodies = Vec::with_capacity(count);
-            let mut ovf_ptrs = Vec::with_capacity(count);
-            let mut keys = Vec::with_capacity(count);
-
-            for i in 0..view.cell_count() {
-                let c = IndexInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                let payload = c.read_full_payload(tx)?;
-                let decoded = decode_record(&payload)?;
-                children.push(c.left_child);
-                leaf_bodies.push(Bytes::copy_from_slice(c.leaf_body));
-                ovf_ptrs.push(c.first_overflow);
-                keys.push(decoded);
-            }
-            children.push(view.right_most_child().unwrap());
-
-            let idx = keys.partition_point(|k| {
-                compare_index_key_slices(k, target_key, orders, Collation::Binary) == Ordering::Less
-            });
-
-            if idx < keys.len()
-                && compare_index_key_slices(&keys[idx], target_key, orders, Collation::Binary)
-                    == Ordering::Equal
-            {
-                // Target lives directly inside THIS `0x02` interior node!
-                // Replace with rightmost predecessor from `children[idx]`.
-                let Some((pred_body, _pred_key)) =
-                    pop_rightmost_entry(tx, children[idx], depth + 1)?
-                else {
-                    return Ok(false);
-                };
-                free_overflow_chain(tx, ovf_ptrs[idx])?;
-                leaf_bodies[idx] = pred_body;
-
-                let int_cells: Vec<Bytes> = children[..leaf_bodies.len()]
-                    .iter()
-                    .zip(leaf_bodies.iter())
-                    .map(|(&ch, b)| encode_index_interior_cell(ch, b))
-                    .collect();
-                let rmc = *children.last().unwrap();
-                if cells_fit_in_page(page_id, BtreePageType::IndexInterior, &int_cells) {
-                    crate::storage::btree::balance::write_compacted_with_page1_guard(
-                        tx,
-                        page_id,
-                        BtreePageType::IndexInterior,
-                        Some(rmc),
-                        &int_cells,
-                    )?;
-                }
-                return Ok(true);
-            }
-
-            index_delete_recursive(tx, children[idx], target_key, orders, depth + 1)
-        }
-        _ => unreachable!(),
-    }
-}
-
-fn pop_rightmost_entry(
-    tx: &mut impl PageWriter,
-    page_id: PageId,
-    depth: usize,
-) -> Result<Option<(Bytes, Vec<Value>)>> {
-    if depth >= MAX_BTREE_DEPTH {
-        return Err(Error::Corrupt(
-            "Index B-Tree cycle in pop_rightmost_entry".into(),
-        ));
-    }
-    let page_arc = tx.read_page(page_id)?;
-    let view = parse_index_page(page_id, &page_arc)?;
-    match view.page_type() {
-        BtreePageType::IndexLeaf => {
-            if view.cell_count() == 0 {
-                return Ok(None);
-            }
-            let last_idx = view.cell_count() - 1;
-            let last_cell = IndexLeafCellRef::parse(view.cell_slice_from_offset(last_idx)?)?;
-            let payload = last_cell.read_full_payload(tx)?;
-            let decoded = decode_record(&payload)?;
-            let body = Bytes::copy_from_slice(last_cell.raw_cell);
-
-            let mut remaining = Vec::with_capacity(last_idx as usize);
-            for i in 0..last_idx {
-                let c = IndexLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                remaining.push(Bytes::copy_from_slice(c.raw_cell));
-            }
-            crate::storage::btree::balance::write_compacted_with_page1_guard(
-                tx,
-                page_id,
-                BtreePageType::IndexLeaf,
-                None,
-                &remaining,
-            )?;
-            Ok(Some((body, decoded)))
-        }
-        BtreePageType::IndexInterior => {
-            let rmc = view.right_most_child().unwrap();
-            pop_rightmost_entry(tx, rmc, depth + 1)
-        }
-        _ => unreachable!(),
+    match index_delete_local(tx, root_page, &full_key, orders)? {
+        DeleteOutcome::Missing => Ok(false),
+        DeleteOutcome::Done => Ok(true),
+        DeleteOutcome::Rebuild => rebuild_without_entry(tx, root_page, &full_key, orders),
     }
 }
 

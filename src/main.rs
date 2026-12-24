@@ -22,7 +22,10 @@ fn main() -> anyhow::Result<()> {
         )
         .get_matches();
 
-    let db_path = matches.get_one::<String>("db").map(PathBuf::from);
+    let db_path = matches
+        .get_one::<String>("db")
+        .filter(|path| path.as_str() != ":memory:")
+        .map(PathBuf::from);
     let db = match &db_path {
         Some(p) => Database::open(p)?,
         None => Database::open_in_memory()?,
