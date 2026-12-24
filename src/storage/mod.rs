@@ -1,3 +1,4 @@
+pub mod btree;
 pub mod cache;
 pub mod freelist;
 pub mod io;
