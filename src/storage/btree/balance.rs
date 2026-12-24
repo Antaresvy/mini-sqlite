@@ -452,7 +452,7 @@ fn delete_recursive(
             }
 
             // Rebalance `child_pid` if it became empty or underfull (< 35% full).
-            rebalance_table_child(tx, page_id, &mut children, &mut keys, child_idx)?;
+            rebalance_table_child(tx, &mut children, &mut keys, child_idx)?;
 
             let int_cells: Vec<Bytes> = children[..keys.len()]
                 .iter()
@@ -476,10 +476,11 @@ fn delete_recursive(
 /// Rebalance `children[child_idx]` after a deletion so:
 /// 1. Empty or sparse leaves merge with an adjacent sibling and return freed pages to Freelist.
 /// 2. Non-root interior pages NEVER remain with 0 cells (`SQLite PRAGMA integrity_check` invariant!).
-/// 3. `PageId::ROOT` (`Page 1`) only merges its last two children if the merged result fits inside `Page 1` (3996B).
+/// 3. Page 1 may retain a zero-key (virtual) interior root and its single
+///    nonempty child when the child fits an ordinary page but not Page 1.
+///    The later root-collapse step alone decides whether that child fits Page 1.
 fn rebalance_table_child(
     tx: &mut impl PageWriter,
-    parent_id: PageId,
     children: &mut Vec<PageId>,
     keys: &mut Vec<RowId>,
     child_idx: usize,
@@ -521,15 +522,10 @@ fn rebalance_table_child(
             let right_cells = extract_leaf_raw_cells(&right_view)?;
             merged.extend(right_cells.iter().cloned());
 
-            // Guard for Page 1: if merging the last 2 children of Page 1, ensure the merged leaf can collapse into Page 1!
-            let collapsing_into_page1 = parent_id.is_root_page() && children.len() == 2;
-            let capacity_target = if collapsing_into_page1 {
-                PageId::ROOT
-            } else {
-                left_pid
-            };
-
-            if cells_fit_in_page(capacity_target, BtreePageType::TableLeaf, &merged) {
+            // Merging children and collapsing the root are separate
+            // operations. A virtual Page 1 root may keep one ordinary
+            // child, even when the 100-byte header prevents collapse.
+            if cells_fit_in_page(left_pid, BtreePageType::TableLeaf, &merged) {
                 write_compacted_with_page1_guard(
                     tx,
                     left_pid,
@@ -547,35 +543,11 @@ fn rebalance_table_child(
                     keys[left_idx] = max_k;
                 }
             } else if child_cells.is_empty() {
-                // `child_pid` had 0 cells, yet `collapsing_into_page1` prevented merging into Page 1 because sibling > 3988B:
-                // redistribute half of sibling's cells so neither leaf is empty!
-                let all_keyed: Vec<(RowId, Bytes)> = merged
-                    .into_iter()
-                    .map(|b| {
-                        let c = TableLeafCellRef::parse(&b).unwrap();
-                        (c.rowid, b)
-                    })
-                    .collect();
-                let split = partition_table_leaf_cells(&all_keyed)?;
-                if split.len() == 2 {
-                    let l_raw: Vec<Bytes> = split[0].iter().map(|(_, b)| b.clone()).collect();
-                    let r_raw: Vec<Bytes> = split[1].iter().map(|(_, b)| b.clone()).collect();
-                    write_compacted_with_page1_guard(
-                        tx,
-                        left_pid,
-                        BtreePageType::TableLeaf,
-                        None,
-                        &l_raw,
-                    )?;
-                    write_compacted_with_page1_guard(
-                        tx,
-                        right_pid,
-                        BtreePageType::TableLeaf,
-                        None,
-                        &r_raw,
-                    )?;
-                    keys[left_idx] = split[0].last().unwrap().0;
-                }
+                // On valid input all sibling cells already fit an ordinary
+                // page, so merging an empty child cannot overflow.
+                return Err(Error::Corrupt(
+                    "empty table leaf cannot merge with sibling".into(),
+                ));
             }
             Ok(())
         }
@@ -614,14 +586,9 @@ fn rebalance_table_child(
                 .zip(l_keys.iter())
                 .map(|(&ch, &k)| encode_table_interior_cell(ch, k))
                 .collect();
-            let collapsing_into_page1 = parent_id.is_root_page() && children.len() == 2;
-            let cap_target = if collapsing_into_page1 {
-                PageId::ROOT
-            } else {
-                left_pid
-            };
-
-            if cells_fit_in_page(cap_target, BtreePageType::TableInterior, &merged_cells) {
+            // As for leaves, capacity is that of the surviving child;
+            // Page 1's smaller capacity matters only when collapsing root.
+            if cells_fit_in_page(left_pid, BtreePageType::TableInterior, &merged_cells) {
                 write_compacted_with_page1_guard(
                     tx,
                     left_pid,

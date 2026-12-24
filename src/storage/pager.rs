@@ -81,9 +81,11 @@ impl Pager {
         let mut page1 = [0u8; PAGE_SIZE];
         storage.read_at(0, &mut page1)?;
         let mut header = DatabaseHeader::parse(&page1[..HEADER_SIZE])?;
-        let physical_pages = (file_len / (PAGE_SIZE as u64)) as u32;
-        // Older SQLite versions sometimes left bytes 28..32 zero and derived page count from file size.
-        if header.db_size_pages == 0 {
+        let physical_pages = u32::try_from(file_len / PAGE_SIZE as u64)
+            .map_err(|_| Error::Corrupt("main page count exceeds u32".into()))?;
+        // An absent or stale in-header size is not authoritative. SQLite
+        // derives the size from physical length in either case.
+        if !header.has_valid_db_size() {
             header.db_size_pages = physical_pages;
         } else if header.db_size_pages > physical_pages {
             return Err(Error::Corrupt(format!(
@@ -121,9 +123,20 @@ impl Pager {
         let mut page1 = [0u8; PAGE_SIZE];
         self.storage.read_at(0, &mut page1)?;
         let mut hdr = DatabaseHeader::parse(&page1[..HEADER_SIZE])?;
-        let phys = (len / (PAGE_SIZE as u64)) as u32;
-        if hdr.db_size_pages == 0 {
+        if len % PAGE_SIZE as u64 != 0 {
+            return Err(Error::Corrupt(format!(
+                "file size {len} is not a multiple of {PAGE_SIZE}-byte page size"
+            )));
+        }
+        let phys = u32::try_from(len / PAGE_SIZE as u64)
+            .map_err(|_| Error::Corrupt("main page count exceeds u32".into()))?;
+        if !hdr.has_valid_db_size() {
             hdr.db_size_pages = phys;
+        } else if hdr.db_size_pages > phys {
+            return Err(Error::Corrupt(format!(
+                "header declares {} pages, but file only holds {} pages",
+                hdr.db_size_pages, phys
+            )));
         }
         self.header = hdr;
         self.main_cache.clear();

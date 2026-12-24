@@ -50,6 +50,12 @@ pub struct DatabaseHeader {
 }
 
 impl DatabaseHeader {
+    /// SQLite trusts the stored page count only when it is nonzero and its
+    /// version-valid-for field equals the file change counter.
+    pub fn has_valid_db_size(&self) -> bool {
+        self.db_size_pages != 0 && self.version_valid_for == self.change_counter
+    }
+
     pub fn new_default(db_size_pages: u32) -> Self {
         Self {
             page_size: SUPPORTED_PAGE_SIZE,

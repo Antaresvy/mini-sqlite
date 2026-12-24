@@ -20,7 +20,7 @@ use crate::types::{PageId, RowId, Value};
 /// 1. `sqlite_schema` readability & Catalog invariants
 /// 2. Freelist chain validity & absence of cycles
 /// 3. Exhaustive page ownership (orphan detection + duplicate page ref short-circuit guard)
-/// 4. Table B+Tree rowid monotonicity, Index B-Tree ordering/shape, full key/rowid bijection,
+/// 4. Table B+Tree rowid bounds/shape, Index B-Tree ordering/shape, full key/rowid bijection,
 ///    and independent UNIQUE prefix verification of both index entries and table-derived keys.
 pub fn run_integrity_check(reader: &impl PageReader) -> Result<Vec<String>> {
     let mut problems = Vec::new();
@@ -32,7 +32,8 @@ pub fn run_integrity_check(reader: &impl PageReader) -> Result<Vec<String>> {
         reader,
         PageId::ROOT,
         "sqlite_schema",
-        0,
+        TableBounds::default(),
+        &mut None,
         &mut owners,
         &mut problems,
     )?;
@@ -51,7 +52,15 @@ pub fn run_integrity_check(reader: &impl PageReader) -> Result<Vec<String>> {
     let catalog = Catalog::load(reader)?;
     for tbl in &catalog.tables {
         let tag = format!("table '{}'", tbl.name);
-        walk_table_pages(reader, tbl.root_page, &tag, 0, &mut owners, &mut problems)?;
+        walk_table_pages(
+            reader,
+            tbl.root_page,
+            &tag,
+            TableBounds::default(),
+            &mut None,
+            &mut owners,
+            &mut problems,
+        )?;
         let table_rows = scan_table_all(reader, tbl.root_page)?
             .into_iter()
             .map(|(rid, values)| Ok((rid, tbl.materialize_row(values)?)))
@@ -233,14 +242,41 @@ fn walk_overflow_pages(
     Ok(())
 }
 
+/// Bounds inherited from all ancestors. Table dividers route rowids
+/// `<= key` to the left and `> key` to the right. A divider need not
+/// equal the surviving left subtree's maximum after deletion.
+#[derive(Clone, Copy, Default)]
+struct TableBounds {
+    depth: usize,
+    lower_exclusive: Option<RowId>,
+    upper_inclusive: Option<RowId>,
+}
+
+impl TableBounds {
+    fn contains(self, rowid: RowId) -> bool {
+        self.lower_exclusive.is_none_or(|lower| rowid > lower)
+            && self.upper_inclusive.is_none_or(|upper| rowid <= upper)
+    }
+
+    fn child(self, lower_exclusive: Option<RowId>, upper_inclusive: Option<RowId>) -> Self {
+        Self {
+            depth: self.depth + 1,
+            lower_exclusive,
+            upper_inclusive,
+        }
+    }
+}
+
 fn walk_table_pages(
     reader: &impl PageReader,
     pid: PageId,
     owner: &str,
-    depth: usize,
+    bounds: TableBounds,
+    leaf_depth: &mut Option<usize>,
     owners: &mut BTreeMap<u32, String>,
     problems: &mut Vec<String>,
 ) -> Result<()> {
+    let depth = bounds.depth;
     if depth >= MAX_BTREE_DEPTH {
         problems.push(format!("Table B-Tree depth exceeded at {pid} in {owner}"));
         return Ok(());
@@ -250,8 +286,23 @@ fn walk_table_pages(
     }
     let buf = reader.read_page(pid)?;
     let view = parse_table_page(pid, &buf)?;
+    // Empty root leaves are legitimate. Page 1 alone may also be a
+    // zero-key interior virtual root, because its 100-byte database
+    // header leaves less space than its ordinary-page child.
+    if view.cell_count() == 0
+        && (depth > 0 || (view.page_type().is_interior() && !pid.is_root_page()))
+    {
+        problems.push(format!("invalid empty table page {pid} in {owner}"));
+    }
     match view.page_type() {
         BtreePageType::TableLeaf => {
+            if let Some(expected_depth) = *leaf_depth {
+                if depth != expected_depth {
+                    problems.push(format!("unbalanced table leaf at {pid} in {owner}"));
+                }
+            } else {
+                *leaf_depth = Some(depth);
+            }
             let mut prev_rowid = None;
             for i in 0..view.cell_count() {
                 let c = TableLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
@@ -260,20 +311,43 @@ fn walk_table_pages(
                 {
                     problems.push(format!("out-of-order rowid on {pid} in {owner}"));
                 }
+                if !bounds.contains(c.rowid) {
+                    problems.push(format!(
+                        "rowid {} outside table separator bounds on {pid} in {owner}",
+                        c.rowid
+                    ));
+                }
                 prev_rowid = Some(c.rowid);
                 walk_overflow_pages(reader, c.first_overflow, owner, owners, problems)?;
             }
         }
         BtreePageType::TableInterior => {
+            let mut lower = bounds.lower_exclusive;
             for i in 0..view.cell_count() {
                 let c = TableInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                walk_table_pages(reader, c.left_child, owner, depth + 1, owners, problems)?;
+                if !bounds.contains(c.key) || lower.is_some_and(|l| c.key <= l) {
+                    problems.push(format!(
+                        "out-of-order or out-of-bounds table separator {} on {pid} in {owner}",
+                        c.key
+                    ));
+                }
+                walk_table_pages(
+                    reader,
+                    c.left_child,
+                    owner,
+                    bounds.child(lower, Some(c.key)),
+                    leaf_depth,
+                    owners,
+                    problems,
+                )?;
+                lower = Some(c.key);
             }
             walk_table_pages(
                 reader,
                 view.right_most_child().unwrap(),
                 owner,
-                depth + 1,
+                bounds.child(lower, bounds.upper_inclusive),
+                leaf_depth,
                 owners,
                 problems,
             )?;

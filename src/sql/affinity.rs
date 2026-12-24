@@ -29,6 +29,10 @@ pub fn apply_affinity(val: &Value, affinity: TypeAffinity) -> Value {
 
         TypeAffinity::Numeric | TypeAffinity::Integer => match val {
             Value::Integer(_) | Value::Null | Value::Blob(_) => val.clone(),
+            // An already numeric REAL can be stored as the minimum i64.
+            // Text-to-numeric affinity below uses a different SQLite path:
+            // a decimal/exponent string at this boundary remains REAL.
+            Value::Real(f) if *f == i64::MIN as f64 => Value::Integer(i64::MIN),
             Value::Real(f) => real_to_exact_int_if_whole(*f).unwrap_or_else(|| Value::from_f64(*f)),
             Value::Text(s) => parse_numeric_text(s).unwrap_or_else(|| val.clone()),
         },
@@ -49,7 +53,8 @@ fn real_to_exact_int_if_whole(f: f64) -> Option<Value> {
     if !f.is_finite() || f.fract() != 0.0 {
         return None;
     }
-    // Check exact `i64` bounds `[-2^63, 2^63)` (`2^63_f64 == 9223372036854775808.0` overflows i64!)
+    // SQLite's text-to-numeric conversion excludes both endpoints. The
+    // storage-affinity caller handles the exact -2^63 REAL separately.
     if f > -9_223_372_036_854_775_808.0 && f < 9_223_372_036_854_775_808.0 {
         Some(Value::Integer(f as i64))
     } else {

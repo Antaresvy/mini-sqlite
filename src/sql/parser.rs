@@ -712,13 +712,14 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Expr::Literal(Value::Null)
             }
-            Token::True => {
+            // TRUE/FALSE are identifiers, except that a bare spelling
+            // may fall back to a boolean literal during name resolution.
+            Token::Ident(name)
+                if (name.eq_ignore_ascii_case("true") || name.eq_ignore_ascii_case("false"))
+                    && !matches!(self.peek_ahead(1), Token::Dot | Token::LParen) =>
+            {
                 self.bump();
-                Expr::Boolean(true)
-            }
-            Token::False => {
-                self.bump();
-                Expr::Boolean(false)
+                Expr::Boolean(name.eq_ignore_ascii_case("true"))
             }
             Token::Plus => {
                 self.bump();

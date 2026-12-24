@@ -318,8 +318,13 @@ fn bind_result_term(
     }
     // SQLite ORDER BY prefers a plain output alias over an equally named
     // input column. GROUP BY/HAVING resolve input columns first.
+    let unqualified_name = match expr {
+        Expr::Column { table: None, name } => Some(name.as_str()),
+        Expr::Boolean(v) => Some(if *v { "true" } else { "false" }),
+        _ => None,
+    };
     if clause == "ORDER BY"
-        && let Expr::Column { table: None, name } = expr
+        && let Some(name) = unqualified_name
         && let Some((_, aliased)) = aliases
             .iter()
             .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
@@ -336,7 +341,28 @@ fn bind_expr_with_aliases(
 ) -> Result<BoundExpr> {
     match expr {
         Expr::Literal(v) => Ok(BoundExpr::Literal(v.clone())),
-        Expr::Boolean(v) => Ok(BoundExpr::Literal(Value::Integer(i64::from(*v)))),
+        Expr::Boolean(v) => {
+            let name = if *v { "true" } else { "false" };
+            // Actual columns or result aliases take precedence over these
+            // contextual literals. Use normal name resolution to preserve
+            // ambiguity errors and the usual input-column/alias precedence.
+            if tables.iter().any(|bt| bt.meta.find_column(name).is_some())
+                || aliases
+                    .iter()
+                    .any(|(alias, _)| alias.eq_ignore_ascii_case(name))
+            {
+                bind_expr_with_aliases(
+                    tables,
+                    &Expr::Column {
+                        table: None,
+                        name: name.into(),
+                    },
+                    aliases,
+                )
+            } else {
+                Ok(BoundExpr::Literal(Value::Integer(i64::from(*v))))
+            }
+        }
         Expr::Column { table, name } => {
             let matching_tables = || {
                 tables.iter().filter(|bt| {

@@ -41,8 +41,6 @@ fn keywords_cannot_be_emitted_as_unquoted_schema_identifiers() {
         "current_date",
         "foreign",
         "group",
-        "true",
-        "false",
     ];
     // Some of SQLite's 147 keywords are contextually accepted by the official
     // grammar. This intentionally smaller grammar requires quoting all of them.

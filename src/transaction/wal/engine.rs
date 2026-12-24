@@ -386,7 +386,12 @@ impl WalEngine {
     fn read_header_at_mark(&self, mark: FrameNo, db_pages: u32) -> Result<DatabaseHeader> {
         let page1 = self.read_page_at_mark(PageId::ROOT, mark, db_pages)?;
         let mut hdr = DatabaseHeader::parse(&page1[..HEADER_SIZE])?;
-        if hdr.db_size_pages == 0 {
+        // For the standalone base image, Pager::open already determined
+        // the physical page count when the header count was absent or stale.
+        // Re-parsing the original bytes must not reintroduce the stale size
+        // into a write transaction. A committed WAL is validated separately
+        // against its explicit commit count, without legacy normalization.
+        if hdr.db_size_pages == 0 || (mark == 0 && !hdr.has_valid_db_size()) {
             hdr.db_size_pages = db_pages;
         }
         Ok(hdr)
