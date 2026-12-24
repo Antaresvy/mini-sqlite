@@ -37,3 +37,10 @@
 - 双引号、反引号和方括号引用名称；双引号和反引号内部以双写闭符号表示一个实际字符，方括号在第一次右方括号结束。单引号仅用于字符串。引用名称中的 Unicode 通过 UTF-8 字符解码，原始 SQL Span 保留合法引用与转义。
 - DDL 与 Catalog 共用同一 token parser，使用解码后的对象名验证目录身份；拒绝 NUL 字节和未完整解析的 SQL，防止生成官方 SQLite 无法重开的 Schema。
 - 本子集不宣称完整 SQLite 上下文关键字回退或所有标识符、类型与约束语法均受支持；回归测试使用官方 sqlite3 验证可接受与拒绝路径后的真实完整性。
+
+## v5 比较、转换和语法
+
+- `TableMeta::materialize_row` 根据 REAL 列定义还原物理整数，确保 `5.0 / 2` 仍得 2.5。`comparison_key` 对数字文本使用数值规则，保留已有整数和浮点数。`apply_affinity` 负责目标列写入。
+- 以本机 SQLite 3.55.0 为 REAL 转 TEXT 的差分基准。科学计数法和舍入会改变 TEXT 唯一索引的键。格式化实现参考 [SQLite 浮点转换](https://github.com/sqlite/sqlite/blob/master/src/util.c) 和 [SQLite 格式输出](https://github.com/sqlite/sqlite/blob/master/src/printf.c)。引擎本身无需链接 SQLite。
+- 从低到高依次为 OR、AND、NOT、相等与 LIKE/IS NULL、大小比较、加减、乘除和取模、拼接、一元正负号。
+- `PRAGMA journal_mode=DELETE` 与 `PRAGMA journal_mode(WAL)` 均可执行。`wal_checkpoint` 支持 PASSIVE 与 TRUNCATE，省略参数采用 PASSIVE，其他模式显式报错。

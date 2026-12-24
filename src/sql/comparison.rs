@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use crate::catalog::{SortOrder, TypeAffinity};
-use crate::sql::affinity::apply_affinity;
+use crate::sql::affinity::comparison_key;
 use crate::sql::collation::Collation;
 use crate::sql::truth::TruthValue;
 use crate::types::Value;
@@ -141,16 +141,16 @@ fn apply_comparison_affinities(
         |a: Option<TypeAffinity>| matches!(a, None | Some(TypeAffinity::Text | TypeAffinity::Blob));
 
     if is_num(lhs_aff) && is_non_num(rhs_aff) {
-        return (lhs.clone(), apply_affinity(rhs, lhs_aff.unwrap()));
+        return (lhs.clone(), comparison_key(rhs, lhs_aff.unwrap()));
     }
     if is_num(rhs_aff) && is_non_num(lhs_aff) {
-        return (apply_affinity(lhs, rhs_aff.unwrap()), rhs.clone());
+        return (comparison_key(lhs, rhs_aff.unwrap()), rhs.clone());
     }
     if lhs_aff == Some(TypeAffinity::Text) && rhs_aff.is_none() {
-        return (lhs.clone(), apply_affinity(rhs, TypeAffinity::Text));
+        return (lhs.clone(), comparison_key(rhs, TypeAffinity::Text));
     }
     if rhs_aff == Some(TypeAffinity::Text) && lhs_aff.is_none() {
-        return (apply_affinity(lhs, TypeAffinity::Text), rhs.clone());
+        return (comparison_key(lhs, TypeAffinity::Text), rhs.clone());
     }
     (lhs.clone(), rhs.clone())
 }

@@ -646,7 +646,7 @@ cargo test --offline --locked --test schema_dml_regression index_type_is_parsed_
 
 为什么表达式不用纯递归下降（为每个优先级写一个 `parse_or` → `parse_and` → `parse_cmp` → `parse_concat` → `parse_add` → `parse_mul` → `parse_unary` → `parse_primary`）？
 
-纯递归下降每增加一个优先级，就多一层嵌套调用栈；哪怕解析一个简单的字面量 `42`，也要连续穿越 8 层函数调用。而 Vaughan Pratt 在 1973 年提出的 **Pratt Parsing（绑定力解析）** 只用**一个函数 `parse_expr(min_bp: u8)` + 一张绑定力查找表**，就彻底统一了所有运算符的优先级和结合性！
+纯递归下降每增加一个优先级，就多一层嵌套调用栈；哪怕解析一个简单的字面量 `42`，也要连续穿越多层函数调用。而 Vaughan Pratt 在 1973 年提出的 **Pratt Parsing（绑定力解析）** 只用**一个函数 `parse_expr(min_bp: u8)` + 一张绑定力查找表**，就彻底统一了所有运算符的优先级和结合性！
 
 ### 绑定力（Binding Power）直觉模型
 
@@ -667,14 +667,31 @@ cargo test --offline --locked --test schema_dml_regression index_type_is_parsed_
 | 1（最低） | `OR` | 中缀 | 10 | 11 | 左结合 |
 | 2 | `AND` | 中缀 | 20 | 21 | 左结合 |
 | 3 | `NOT` | 一元前缀 | — | **25** | 右结合（高于 `AND`，低于比较与 `IS NULL`） |
-| 4 | `=`, `!=`/`<>`, `<`, `<=`, `>`, `>=`, `LIKE` | 中缀 | 30 | 31 | 左结合 |
-| 4 | `IS [NOT] NULL` | **后缀** | **30** | — | 后缀（高于 `NOT`，同级于比较） |
-| 5 | `\|\|` (`Concat`) | 中缀 | 40 | 41 | 左结合 |
-| 6 | `+`, `-` | 中缀 | 50 | 51 | 左结合 |
-| 7 | `*`, `/`, `%` | 中缀 | 60 | 61 | 左结合 |
-| 8（最高） | `+x`, `-x` (一元运算符 `Plus` / `Neg`) | 一元前缀 | — | **70** | 右结合（高于 `* / %`） |
+| 4 | `=`、`!=`、`<>`、`LIKE` | 中缀 | 30 | 31 | 左结合 |
+| 4 | `IS [NOT] NULL` | 后缀 | 30 | — | 与相等比较同层 |
+| 5 | `<`、`<=`、`>`、`>=` | 中缀 | 40 | 41 | 左结合 |
+| 6 | `+`、`-` | 中缀 | 50 | 51 | 左结合 |
+| 7 | `*`、`/`、`%` | 中缀 | 60 | 61 | 左结合 |
+| 8 | `\|\|`（Concat） | 中缀 | 65 | 66 | 左结合 |
+| 9（最高） | `+x`、`-x` | 一元前缀 | — | 70 | 右结合 |
 
-请重点欣赏表里两个精妙的数值设计：
+### 先画出树，再决定一行能否删除
+
+```text
+x = y < z                  1 + 2 || 3
+     =                          +
+    / \                        / \
+   x   <                      1   ||
+      / \                        /  \
+     y   z                      2    3
+```
+
+让 `x`、`y`、`z` 都等于 2。解析等号右侧时，最低绑定力为 31，`<` 的左绑定力 40 足够高，因而先算 `2 < 2` 得到 0。外层 `2 = 0` 为假，DELETE 保留这一行。若两个运算符设成同级，则得到 `(2 = 2) < 2`，错误地删除这行。
+
+右图中，连接先生成文本 `'23'`，加法随后把它转换为数值 23，结果为 24。调换优先级会产生文本 `'33'`。在最终版本运行 `cargo test --offline --locked --test v5_boundaries generated_precedence_matrix_matches_sqlite`，可以对照 169 个双运算符表达式。
+
+再看一元运算符的绑定力。
+
 1. **`NOT` 的右绑定力是 `25`，`IS [NOT] NULL` 的左绑定力是 `30`**：
    解析 `NOT x IS NULL` 时，`NOT` 以 `min_bp = 25` 递归解析右操作数；读到 `x` 后，紧接着遇到 `IS`，由于 `min_bp (25) <= 30`，内层会先吃掉 `IS NULL` 构成 `IsNull(x)`，再交回给外层 `NOT`，最终得到 **`Not(IsNull(x))`**——与 12.1 节官方 `sqlite3` 的 `SELECT NOT NULL IS NULL;` 返回 `0` 完全一致！
    而解析 `NOT a AND b` 时，`AND` 的 `l_bp = 20 < 25`，所以 `NOT` 只绑定 `a`，得到 **`(NOT a) AND b`**！
@@ -834,12 +851,12 @@ fn infix_binding_power(tok: &Token) -> Option<(BinaryOp, u8, u8)> {
         Token::And => Some((BinaryOp::And, 20, 21)),
         Token::Eq => Some((BinaryOp::Eq, 30, 31)),
         Token::Ne => Some((BinaryOp::Ne, 30, 31)),
-        Token::Lt => Some((BinaryOp::Lt, 30, 31)),
-        Token::Le => Some((BinaryOp::Le, 30, 31)),
-        Token::Gt => Some((BinaryOp::Gt, 30, 31)),
-        Token::Ge => Some((BinaryOp::Ge, 30, 31)),
+        Token::Lt => Some((BinaryOp::Lt, 40, 41)),
+        Token::Le => Some((BinaryOp::Le, 40, 41)),
+        Token::Gt => Some((BinaryOp::Gt, 40, 41)),
+        Token::Ge => Some((BinaryOp::Ge, 40, 41)),
         Token::Like => Some((BinaryOp::Like, 30, 31)),
-        Token::Concat => Some((BinaryOp::Concat, 40, 41)),
+        Token::Concat => Some((BinaryOp::Concat, 65, 66)),
         Token::Plus => Some((BinaryOp::Add, 50, 51)),
         Token::Minus => Some((BinaryOp::Sub, 50, 51)),
         Token::Star => Some((BinaryOp::Mul, 60, 61)),
@@ -965,12 +982,16 @@ fn parser_precedence_and_raw_sql_capture() {
 2. **支持 `IN (v1, v2, ...)` 与 `NOT IN (...)`**：在 `parse_expr` 的后缀循环中，参考 `IS [NOT] NULL` 的实现，添加对 `IN` 列表表达式的解析。
 3. **支持一元正号 `+x`**：目前 `parse_expr` 支持一元 `-x`（`bp = 70`），请补充一元 `+x` 的解析，并在 SQLite 中思考：`SELECT +'42';` 在 SQLite 里是原样返回字符串还是做数值转换？（提示：先用官方 `sqlite3` 验证！）
 
-## 阶段源码实验（v4）
+### PRAGMA 参数的上下文
 
-以下是从**独立教学标签 `v4-ch12-pratt-parser`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+`DELETE` 在普通语句中是关键字。在 `PRAGMA journal_mode=DELETE` 中，它是模式名称。只在这个参数位置接受该关键字，既能切回回滚日志，也保留了对未引用保留名的限制。括号形式同样适用。用 `PRAGMA wal_checkpoint(PASSIVE)` 进行被动回写，再用 `PRAGMA wal_checkpoint(TRUNCATE)` 请求清空日志。拼错检查点模式会返回错误。
+
+## 阶段源码实验（v5）
+
+以下是从**独立教学标签 `v5-ch12-pratt-parser`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch12-pratt-parser
+git switch --detach v5-ch12-pratt-parser
 cargo test --offline --locked --test chapter_12
 ```
 
@@ -1003,6 +1024,30 @@ fn ddl_accepts_quoted_but_rejects_bare_reserved_identifiers() {
         Statement::CreateIndex(_)
     ));
 }
+
+#[test]
+fn comparison_before_equality() {
+    use mini_sqlite::sql::{BinaryOp, Expr};
+    let Statement::Delete(delete) = parse_one_statement("DELETE FROM t WHERE x=y<z").unwrap()
+    else {
+        panic!("expected DELETE")
+    };
+    let Some(Expr::Binary {
+        op: BinaryOp::Eq,
+        right,
+        ..
+    }) = delete.filter
+    else {
+        panic!("expected equality at the root")
+    };
+    assert!(matches!(
+        *right,
+        Expr::Binary {
+            op: BinaryOp::Lt,
+            ..
+        }
+    ));
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

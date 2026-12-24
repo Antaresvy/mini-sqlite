@@ -123,6 +123,14 @@ def render_chapters():
             extensions=["fenced_code", "tables"],
             output_format="html5",
         )
+        # Python-Markdown retains the table delimiter escape inside code
+        # spans. Print the actual SQL/Rust operator without touching listings.
+        converted = re.sub(
+            r"<td\b[^>]*>.*?</td>",
+            lambda cell: cell.group().replace(r"\|", "|"),
+            converted,
+            flags=re.S,
+        )
         # Apply syntax highlighting to fenced code blocks
         converted = re.sub(
             r'<pre><code(?:\s+class="language-([^"]+)")?>(.*?)</code></pre>',

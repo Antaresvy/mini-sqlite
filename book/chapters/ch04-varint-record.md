@@ -764,6 +764,10 @@ for h in ("000000", "7fffff", "800000", "f85ee0", "ffffff"):
 
 输出 0、8388607、-8388608、-500000、-1。每个值都处于适合测试的边界或具有代表性的负整数。TEXT 验证 std::str::from_utf8，非法字节返回错误；BLOB 则直接复制，不做这种转换。若为让非法 TEXT 看起来正常而偷偷使用 replacement 字符，写回时可能丢失原始信息。第 2 章的文件头验证已经明确 UTF-8 边界：UTF-16 不能被简单强制当作 UTF-8 读取。
 
+### 读回 REAL 列中的整数编码
+
+用官方 SQLite 建一张只有 `a REAL` 的表，插入 `5.0`。紧凑编码可以把它写成一字节整数。`decode_record` 只看字节，因此可能返回 `Integer(5)`。第 8 章拿到列定义之后，`TableMeta::materialize_row` 会把 REAL 列中的整数恢复成 `Real(5.0)`。测试 `a/2` 时，前者执行整数除法得到 2，后者才得到 2.5。把转换放在行物化阶段，就能保留普通整数列的精度。
+
 ## 4.12 RowId 与 Record 字段不可混为一谈
 
 Table Leaf Cell 先包含 payload length、rowid，再包含 Record。rowid 单独使用 SQLite Varint；Record 的 INTEGER 字段按 serial type 使用规定长度的补码。不要拿 Record 中一个整数的 Body 替代 rowid 的 Varint bytes。
@@ -880,12 +884,12 @@ cargo run --offline --locked -- "$d/record.db" \
 
 下一章要解决“怎样将变长记录放入固定 4096 字节的 PageBuf，且能够有序查找、插入、删除及回收页内碎片”。现在我们无需重新发明记录格式，每个 Cell 可以携带已经编码好的 payload；只要 Cell 层保证正确切分和重组，Record 解码器便有了清晰、可独立验证的职责。这种先构建最小正确组件再逐层组装的节奏，正是 Tokio 实战式教程所倡导的学习方式。
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch04-varint-record`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch04-varint-record`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch04-varint-record
+git switch --detach v5-ch04-varint-record
 cargo test --offline --locked --test chapter_04
 ```
 
@@ -915,4 +919,4 @@ fn record_roundtrip() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

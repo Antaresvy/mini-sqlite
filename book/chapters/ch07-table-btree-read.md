@@ -781,12 +781,12 @@ mod tests {
 4. **思考题**：
    在第 7.8 节的测试里，我们是通过 `scan_table_all(&pager, PageId::ROOT)` 读出 `sqlite_schema` 的第 0 行、再硬编码取 `cols[3]` 才拿到了 `items` 表的 `rootpage`。如果数据库里有几十张表、索引、视图和触发器，我们怎么知道每张表有哪些列、每列是什么类型亲和度、哪一列是 `rowid` 别名？答案就在第 8 章——**`sqlite_schema` 自举与 Catalog 元数据引擎**！
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch07-table-btree-read`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch07-table-btree-read`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch07-table-btree-read
+git switch --detach v5-ch07-table-btree-read
 cargo test --offline --locked --test chapter_07
 ```
 
@@ -830,4 +830,4 @@ fn allocate_after_max_rowid_finds_positive_gap() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

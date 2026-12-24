@@ -807,12 +807,12 @@ cargo test --offline --locked --test identifier_regression quoted_keywords_and_e
 2. **双引号标识符内部的 `""` 转义**：本版已实现，请研究如何保留原始 Span 的完整边界，并在无转义时尝试零拷贝、需要转义时构造独立字符串。
 3. **支持十六进制整数字面量 `0x1A`**：SQLite 3.8.6+ 支持 `0x` / `0X` 前缀的十六进制整数（如 `SELECT 0xFF;` 返回 `255`）。如何在不破坏普通数字扫描的前提下，将其加入到数值字面量分支中？
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch11-lexer`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch11-lexer`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch11-lexer
+git switch --detach v5-ch11-lexer
 cargo test --offline --locked --test chapter_11
 ```
 
@@ -843,4 +843,4 @@ fn lexer_distinguishes_quoted_identifiers_from_reserved_words() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

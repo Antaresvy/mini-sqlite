@@ -222,7 +222,7 @@ impl TypeAffinity {
 
 举几个有趣的例子验证这 5 条规则：`VARCHAR(255)` 含 `"CHAR"` → `Text`；`POINT` 含 `"INT"` → `Integer`；`FLOATING POINT` 因为第 1 步先匹配 `"INT"` → 竟然是 **`Integer`**（官方 SQLite 确实如此！）；`DECIMAL(10,2)` 和 `BOOLEAN` 前 4 步均不命中 → `Numeric`。
 
-当向某列插入值或在比较表达式中施加亲和性时，`src/sql/affinity.rs` 中的 `apply_affinity` 执行**无损优先转换**（转换失败时原样保留原值，绝不报错也绝不静默截断）：
+写入新列值时，`apply_affinity` 按目标列决定存储类型。查询比较与索引定位使用下面单独的 `comparison_key`。
 
 ```rust
 pub fn apply_affinity(val: &Value, affinity: TypeAffinity) -> Value {
@@ -427,14 +427,32 @@ cargo test --offline --locked --test numeric_v3 signed_zero_and_raw_nan_do_not_b
 
 **比较器不变量**：REAL 的 -0.0 与 +0.0 数值相同，亦与 INTEGER 0 相同；若 REAL/REAL 使用 `total_cmp`，但 INTEGER/REAL 使用数学比较，会产生不传递的等价关系，破坏索引查找、唯一约束和分组。应在统一入口归一化原始 NaN 后使用 `partial_cmp`，使所有零的表示共享一个等价类。
 
+### 先保住比较器的输入
+
+将 `9007199254740992.0` 写入 REAL 列，再用整数 `9007199254740993` 查找。若先把后者转成 f64，两个输入已经相等，再精确的比较器也无法复原原整数。这里让已有数字保持原类型，仅对数字文本尝试解析，交给 `cmp_int_real` 完成异类数值比较。
+
+```rust
+pub fn comparison_key(val: &Value, affinity: TypeAffinity) -> Value {
+    match affinity {
+        TypeAffinity::Real | TypeAffinity::Integer | TypeAffinity::Numeric => match val {
+            Value::Text(s) => parse_numeric_text(s).unwrap_or_else(|| val.clone()),
+            _ => val.clone(),
+        },
+        _ => apply_affinity(val, affinity),
+    }
+}
+```
+
+交换谓词左右两侧，再给这一列建索引，命中的行应保持一致。这个例子也解释了为什么第 17 章的索引范围端点要复用同一函数。
+
 ### 比较表达式亲和性转换矩阵
 
 在二元比较 `lhs <op> rhs` 中，并不是无脑对两边都施加亲和性，而是遵循 SQLite 官方文档的对称三规则（`apply_comparison_affinities`）：
 
 | 左操作数亲和性 `lhs_aff` | 右操作数亲和性 `rhs_aff` | 施加的转换动作 | 典型案例 |
 | :--- | :--- | :--- | :--- |
-| `INTEGER` / `REAL` / `NUMERIC` | `None` / `TEXT` / `BLOB` | 对 `rhs` 施加 `lhs_aff` | `v_int = '1'` → `'1'` 转为 `1` → **`TRUE`** |
-| `None` / `TEXT` / `BLOB` | `INTEGER` / `REAL` / `NUMERIC` | 对 `lhs` 施加 `rhs_aff` | `'1' = v_int` → `'1'` 转为 `1` → **`TRUE`** |
+| `INTEGER` / `REAL` / `NUMERIC` | `None` / `TEXT` / `BLOB` | 按数值规则解析右侧文本，保留已有整数 | `v_int = '1'` → `'1'` 转为 `1` → **`TRUE`** |
+| `None` / `TEXT` / `BLOB` | `INTEGER` / `REAL` / `NUMERIC` | 按数值规则解析左侧文本，保留已有整数 | `'1' = v_int` → `'1'` 转为 `1` → **`TRUE`** |
 | `TEXT` | `None` | 对 `rhs` 施加 `Text` | `v_text = 1` → `1` 转为 `'1'` → **`TRUE`** |
 | `None` | `TEXT` | 对 `lhs` 施加 `Text` | `1 = v_text` → `1` 转为 `'1'` → **`TRUE`** |
 | 其余所有组合（含 `None` vs `None`） | 其余所有组合 | **不转换**，直接按存储类比较 | 字面量 `1 = '1'` → `Integer < Text` → **`FALSE`** |
@@ -918,12 +936,12 @@ mod tests {
 2. **支持 `SELECT` 别名在 `ORDER BY` 中引用**：目前 `bind_select` 仅在表作用域 `tables` 中解析 `ORDER BY` 表达式。尝试扩展 `bind_select`，使 `SELECT a + b AS total FROM t ORDER BY total DESC;` 也能正确绑定到投影列的表达式。
 3. **思考题**：SQLite 中 `SELECT '10' < 2;` 与 `SELECT '10' < '2';` 各自返回什么？为什么当列 `c` 声明为 `TEXT` 且存有 `'10'` 时，`WHERE c < 2` 和 `WHERE '10' < 2` 的结果竟然相反？用本章的比较亲和性转换矩阵推演一遍，再用官方 `sqlite3` 验证你的推演！
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch13-binder-3vl`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch13-binder-3vl`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch13-binder-3vl
+git switch --detach v5-ch13-binder-3vl
 cargo test --offline --locked --test chapter_13
 ```
 
@@ -947,4 +965,4 @@ fn null_logic_and_exact_comparison() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

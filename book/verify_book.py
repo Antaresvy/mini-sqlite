@@ -66,7 +66,7 @@ def verify_stage_snippets():
         if not 1 <= n <= 24:
             continue
         text = chapter.read_text()
-        stage = re.search(r"## 阶段源码实验（v[234]）[\s\S]+?git switch --detach (v[234]-ch\d\d-[-a-z0-9]+)[\s\S]+?```rust\n([\s\S]+?)\n```", text)
+        stage = re.search(r"## 阶段源码实验（v5）[\s\S]+?git switch --detach (v5-ch\d\d-[-a-z0-9]+)[\s\S]+?```rust\n([\s\S]+?)\n```", text)
         if not stage:
             raise RuntimeError(f"{chapter.name} lacks a complete stage experiment")
         tag, displayed = stage.groups()
@@ -95,6 +95,14 @@ def verify_pdf():
     ordered = [int(actual[a]) for _, a, _ in entries]
     if ordered != sorted(ordered):
         raise RuntimeError("PDF TOC destinations out of chapter order")
+    # The printed TOC can be stale even if every named destination exists.
+    toc = subprocess.check_output(["pdftotext", "-layout", "-f", "2", "-l",
+                                   str(ordered[0] - 1), str(OUT_PDF), "-"], text=True)
+    printed = [int(m.group(1)) for line in toc.splitlines()
+               if (m := re.search(r"\s+(\d{2,3})\s*$", line))]
+    if printed != ordered:
+        raise RuntimeError("Printed TOC page numbers disagree with named destinations")
+    print(f"Printed TOC: {len(printed)} page numbers match")
     print(f"PDF: {count} pages, {len(actual)}/{len(entries)} named destinations")
 
 

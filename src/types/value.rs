@@ -74,13 +74,7 @@ impl Value {
         match self {
             Self::Null => "NULL".to_string(),
             Self::Integer(i) => i.to_string(),
-            Self::Real(f) => {
-                if f.fract() == 0.0 && f.abs() < 1e15 {
-                    format!("{f:.1}")
-                } else {
-                    format!("{f}")
-                }
-            }
+            Self::Real(f) => super::real_text::format_real(*f),
             Self::Text(s) => s.clone(),
             Self::Blob(b) => {
                 let mut out = String::with_capacity(b.len() * 2 + 3);

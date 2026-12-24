@@ -335,7 +335,7 @@ fn match_index_bound(
     }
     // Apply column type affinity to normalize the search literal BEFORE index lookup!
     // Otherwise `WHERE v = '0'` on `v INTEGER` seeks Text("0") instead of Integer(0) and misses rows!
-    let normalized = crate::sql::affinity::apply_affinity(lit, col.affinity);
+    let normalized = crate::sql::affinity::comparison_key(lit, col.affinity);
     match eff_op {
         BinaryOp::Eq => Some(IndexRangeBound::Eq(normalized)),
         BinaryOp::Ge => Some(IndexRangeBound::Range {

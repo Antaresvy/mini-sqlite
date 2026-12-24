@@ -88,6 +88,15 @@ impl TableMeta {
             }
         }
         values.resize(self.columns.len(), Value::Null);
+        // Integral REALs may use a smaller integer serial type on disk.
+        // Restore their SQL type before expressions (especially division).
+        for (col, value) in self.columns.iter().zip(&mut values) {
+            if col.affinity == TypeAffinity::Real
+                && let Value::Integer(i) = value
+            {
+                *value = Value::from_f64(*i as f64);
+            }
+        }
         Ok(values)
     }
 

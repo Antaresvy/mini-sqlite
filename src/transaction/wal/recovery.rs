@@ -14,7 +14,9 @@ use crate::types::PageId;
 pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -> Result<()> {
     let wal_len = wal_storage.len()?;
     if wal_len == 0 {
-        return Ok(());
+        // A previous TRUNCATE may have succeeded only in the OS cache. Before
+        // another protocol can commit, make the observed empty WAL durable.
+        return wal_storage.sync();
     }
     if wal_len < WAL_HEADER_SIZE as u64 {
         // A short header might be an interrupted first append, but it might
@@ -102,7 +104,13 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
         }
     }
 
-    let valid_len = (WAL_HEADER_SIZE as u64) + valid_tail_frames * (WAL_FRAME_SIZE as u64);
+    // A validated header without a commit owns no pages. Leaving it behind
+    // would create two nonempty logs on the next interrupted rollback commit.
+    let valid_len = if valid_tail_frames == 0 {
+        0
+    } else {
+        frame_offset(valid_tail_frames + 1)
+    };
     if wal_len > valid_len {
         wal_storage.set_len(valid_len)?;
         wal_storage.sync()?;

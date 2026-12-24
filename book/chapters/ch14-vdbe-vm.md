@@ -783,12 +783,12 @@ fn vdbe_vm_step_executes_real_bytecode_and_matches_explain() {
 3. **思考题（寄存器生命周期复用）**：目前 `Compiler::alloc_reg()` 只增不减（类似 SSA 虚拟寄存器分配）。如果一个复杂查询包含 20 层嵌套 `Filter`，会分配 20 个 `pred_reg`。请思考：在什么情况下可以安全复用同一个临时寄存器？为什么 `matched_reg`（JOIN 匹配标志）和 `counter_reg`（LIMIT 计数器）在循环内绝对不能被其他表达式覆盖？
 4. **思考题（错误中断与资源清理）**：如果 `Vm::step()` 在执行到第 50 行时，因为某条记录底层磁盘页损坏而返回 `Err(Error::Corrupt(...))`，此时 `Vm` 中已经打开的 `cursors` 和 `sorters` 会发生资源泄漏吗？请结合 Rust 的所有权与 `Drop` 机制给出分析。
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch14-vdbe-vm`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch14-vdbe-vm`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch14-vdbe-vm
+git switch --detach v5-ch14-vdbe-vm
 cargo test --offline --locked --test chapter_14
 ```
 
@@ -848,4 +848,4 @@ fn arithmetic_extremes_match_sqlite() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

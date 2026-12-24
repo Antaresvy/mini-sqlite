@@ -545,12 +545,12 @@ fn format_hex_dump_alignment_and_ascii_sanitization() {
 
 下一章，我们将正式把显微镜对准 Page 1 最前面的 100 个字节，用 Rust 强类型系统把 `PageId(NonZeroU32)`、`RowId`、`Value` 与 `DatabaseHeader` 锻造成坚不可摧的类型基石。
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch01-hex-repl`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch01-hex-repl`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch01-hex-repl
+git switch --detach v5-ch01-hex-repl
 cargo test --offline --locked --test chapter_01
 ```
 
@@ -569,4 +569,4 @@ fn read_second_page_and_reject_zero() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

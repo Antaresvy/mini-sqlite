@@ -13,7 +13,7 @@
 | **主 `.db` 文件在 `COMMIT` 时** | 必须被原地随机覆写 | **纹丝不动！**（稍后由 Checkpoint 异步批量回写） |
 | **写日志的内容** | 写**修改前**的原始页（Undo Log） | 写**修改后**的新脏页（Redo Log） |
 | **写盘 I/O 模式** | 日志顺序写 + 主库大量**随机写** | **帧顺序追加写（Append-Only）**到 `-mini-wal` 末尾 |
-| **单次提交 `fsync` 次数** | 3 次（日志体、日志头、主库，清日志还需 1 次） | **仅 1 次 `wal.sync()`！** |
+| **单次提交 `fsync` 次数** | 4 次（日志体、日志头、主库、日志失效） | **仅 1 次 `wal.sync()`！** |
 | **并发读写模型** | 写主库时所有读事务必须阻塞 | **读不阻塞写、写不阻塞读**（为第 23 章 MVCC 奠基） |
 
 WAL 的核心哲学极其优雅，一句话就能概括：**“永远不要在提交的临界路径上原地覆写主库，而是把修改后的新页封装成帧（Frame），顺序追加到 `-mini-wal` 日志末尾，并只用最后一帧上的一个非零标记来原子宣告提交！”**
@@ -301,7 +301,9 @@ pub fn frame_offset(frame_no: u64) -> u64 {
 pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -> Result<()> {
     let wal_len = wal_storage.len()?;
     if wal_len == 0 {
-        return Ok(());
+        // A previous TRUNCATE may have succeeded only in the OS cache. Before
+        // another protocol can commit, make the observed empty WAL durable.
+        return wal_storage.sync();
     }
     if wal_len < WAL_HEADER_SIZE as u64 {
         // A short header might be an interrupted first append, but it might
@@ -389,7 +391,13 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
         }
     }
 
-    let valid_len = (WAL_HEADER_SIZE as u64) + valid_tail_frames * (WAL_FRAME_SIZE as u64);
+    // A validated header without a commit owns no pages. Leaving it behind
+    // would create two nonempty logs on the next interrupted rollback commit.
+    let valid_len = if valid_tail_frames == 0 {
+        0
+    } else {
+        frame_offset(valid_tail_frames + 1)
+    };
     if wal_len > valid_len {
         wal_storage.set_len(valid_len)?;
         wal_storage.sync()?;
@@ -398,11 +406,18 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
 }
 ```
 
+### 为什么零字节也要同步
+
+设主库初始值为 0，WAL 已确认提交 1。交接将 1 写回主库并截断 WAL，最后一次同步却报错。若在断电前立即重开，内核缓存显示长度为零，介质上仍可能留着旧帧。此时用回滚日志提交 2，一旦断电，旧帧就会重新盖住 2。
+
+因此打开时连空 WAL 也要执行 `sync()`。同步失败就停止打开。还有一个易混淆的情形，第一次追加仅写出合法的 32 字节头。扫描确认没有提交帧后要把该头一起清掉并同步，否则回滚模式下一次崩溃会留下两个非空日志。完整坏帧与无法判定先后的双日志继续保留并报错。
+
 看看 `pending` 缓冲区如何优雅地处理各种崩溃尾部形态：
 
 | 磁盘上的 WAL 尾部异常形态 | 扫描器判定逻辑 | 恢复后文件与索引结果 |
 | :--- | :--- | :--- |
-| 文件长度为 `0B` | 无日志 | 正常采用主库 |
+| 文件长度为 `0B` | 上次截断可能未同步 | 同步空 WAL 成功后才能使用主库 |
+| 只有合法头或已验证但无提交的帧 | 没有已提交页 | 清零长度并同步，避免下次启动时出现两套非空日志 |
 | 非空且不足 32B 的头 | 无法区分首次追加撕裂与历史日志被截短 | `Error::Corrupt`，保留原字节 |
 | 完整 32B 文件头魔数或 CRC 损坏 | `WalHeader::decode(&hbuf) == None` | `Error::Corrupt`，保留原字节 |
 | 链上合法未提交尾帧（`db_pages_on_commit == 0`） | 留在 `pending` 中，末尾没有后续有效提交边界 | 截断回上一个提交边界 |
@@ -812,12 +827,12 @@ fn wal_recovery_truncates_uncommitted_and_torn_trailing_frames() {
 4. **Group Commit（组提交）构想**：
    目前 `WalEngine::commit_pages` 每次提交调一次 `wal_storage.sync()`。在高并发多线程写入场景下，如果在 `write_lock` 排队等待的 5 个写事务把各自的帧连续写入 `-mini-wal` 后，合并成**一次** `wal_storage.sync()` 再一起返回成功，写吞吐量（TPS）能提升多少？实现 Group Commit 时，`db_pages_on_commit` 应该打在哪些帧上？
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch22-wal-format`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch22-wal-format`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch22-wal-format
+git switch --detach v5-ch22-wal-format
 cargo test --offline --locked --test chapter_22
 ```
 
@@ -840,4 +855,4 @@ fn decode_checksummed_header() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

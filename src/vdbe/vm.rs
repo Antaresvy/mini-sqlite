@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use crate::error::{Error, Result};
 use crate::planner::physical::PhysicalPlan;
-use crate::sql::affinity::apply_affinity;
+use crate::sql::affinity::comparison_key;
 use crate::sql::binder::BoundExpr;
 use crate::sql::collation::Collation;
 use crate::sql::comparison::compare_storage_values;
@@ -334,7 +334,7 @@ impl<'r, R: PageReader> Vm<'r, R> {
                 }
                 Opcode::ApplyAffinity { reg, affinity } => {
                     let v = self.registers.get(reg).clone();
-                    self.registers.set(reg, apply_affinity(&v, affinity));
+                    self.registers.set(reg, comparison_key(&v, affinity));
                 }
                 Opcode::EvalExpr {
                     expr,

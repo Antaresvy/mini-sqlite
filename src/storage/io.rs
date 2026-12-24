@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -60,6 +60,20 @@ impl FileStorage {
             return Err(Error::Io(err));
         }
 
+        // flock identifies the inode, while log names use paths. Resolve
+        // symlinks and verify that the name still refers to the locked file.
+        let path = path.canonicalize()?;
+        let locked = file.metadata()?;
+        let named = path.metadata()?;
+        if (locked.dev(), locked.ino()) != (named.dev(), named.ino()) {
+            return Err(Error::DatabaseLocked);
+        }
+        if locked.nlink() != 1 {
+            return Err(Error::UnsupportedFeature(
+                "multiple hard links would permit independent recovery logs".into(),
+            ));
+        }
+        Self::reject_external_sqlite_sidecars(&path)?;
         Ok(Self {
             file,
             path,

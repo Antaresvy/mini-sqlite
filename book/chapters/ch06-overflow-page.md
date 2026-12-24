@@ -590,12 +590,12 @@ mod tests {
 4. **用官方 `sqlite3` 探测多跳溢出链**：
    用 `sqlite3` 插入一条 `zeroblob(20000)` 的记录，计算它需要多少个溢出页，然后用 `xxd` 顺着每页前 4 字节的 `next_overflow` 页号手动“跳”完整条链表，确认最后一页的前 4 字节恰好是 `00 00 00 00`。
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch06-overflow-page`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch06-overflow-page`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch06-overflow-page
+git switch --detach v5-ch06-overflow-page
 cargo test --offline --locked --test chapter_06
 ```
 
@@ -630,4 +630,4 @@ fn read_only_overflow_reader() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

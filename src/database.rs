@@ -144,8 +144,20 @@ impl Database {
     /// Open or create a file-backed database (acquiring OS `flock`, rejecting external SQLite journals,
     /// and recovering any leftover `-mini-journal` or `-mini-wal`).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let db_path = path.as_ref().to_path_buf();
-        let main_db: Arc<dyn Storage> = Arc::new(FileStorage::open_main_db(&db_path)?);
+        let requested = path.as_ref();
+        let file = FileStorage::open_main_db(requested)?;
+        let db_path = file.path().to_owned();
+        // Older versions may have written logs beside the symlink instead.
+        // Never silently ignore such a log or guess which history is newer.
+        if requested.symlink_metadata()?.is_symlink() {
+            for suffix in ["-mini-journal", "-mini-wal"] {
+                let alias = sidecar_path(requested, suffix);
+                if alias.try_exists()? && alias.metadata()?.len() != 0 {
+                    return Err(Error::ExternalJournalPresent(alias.display().to_string()));
+                }
+            }
+        }
+        let main_db: Arc<dyn Storage> = Arc::new(file);
         let j_path = sidecar_path(&db_path, "-mini-journal");
         let w_path = sidecar_path(&db_path, "-mini-wal");
         let journal_storage: Arc<dyn Storage> = Arc::new(FileStorage::open_sidecar(&j_path)?);
@@ -575,7 +587,12 @@ impl Database {
             "wal_checkpoint" => {
                 let mode = match value.map(|s| s.to_ascii_uppercase()).as_deref() {
                     Some("TRUNCATE") => CheckpointMode::Truncate,
-                    _ => CheckpointMode::Passive,
+                    None | Some("PASSIVE") => CheckpointMode::Passive,
+                    Some(other) => {
+                        return Err(Error::UnsupportedFeature(format!(
+                            "unsupported wal_checkpoint mode '{other}'"
+                        )));
+                    }
                 };
                 let res = self.wal_checkpoint(mode)?;
                 Ok(QueryResult {

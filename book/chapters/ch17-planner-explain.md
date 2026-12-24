@@ -279,7 +279,7 @@ fn match_index_bound(
         return None;
     }
     // P1-1 核心修复：在构造索引搜索边界前，必须先对搜索字面量应用列的类型亲和性！
-    let normalized = crate::sql::affinity::apply_affinity(lit, col.affinity);
+    let normalized = crate::sql::affinity::comparison_key(lit, col.affinity);
     match eff_op {
         BinaryOp::Eq => Some(IndexRangeBound::Eq(normalized)),
         BinaryOp::Ge => Some(IndexRangeBound::Range {
@@ -431,7 +431,7 @@ SELECT v FROM t WHERE v = '0';
 
 1. **第一层防线（防漏查 / False Negatives）**：在 `match_index_bound` 第 319 行，构造 `IndexRangeBound` 之前，**强制对搜索字面量应用索引列的 `TypeAffinity`**：
    ```rust
-   let normalized = crate::sql::affinity::apply_affinity(lit, col.affinity);
+   let normalized = crate::sql::affinity::comparison_key(lit, col.affinity);
    ```
    这样 `WHERE v = '0'` 中的 `Text("0")` 在进入 `IdxSeek` 之前就被规范化为了 `Integer(0)`，精准命中索引树里的 `Integer(0)`！
 2. **第二层防线（防误查 / False Positives）**：在 `lower_logical` 第 136-139 行，即便已经生成了 `IndexScan`，我们**依然在外层保留完整的 `PhysicalPlan::Filter { input: Box::new(scan), predicate }`**！
@@ -441,6 +441,10 @@ SELECT v FROM t WHERE v = '0';
 > 而保留残余 `Filter` 的代价极小——它只对已经通过索引筛选出来的 $K$ 条候选行执行内存表达式求值，却换来了铁一般的数学保证：**只要索引下界不漏行（No False Negatives），外层 `Filter` 就能 100% 保证最终结果与 `TableScan` 逐行一致！**
 
 ---
+
+### 用索引前后的结果检查范围边界
+
+有两个相邻的可表示浮点数 `9007199254740992.0` 与 `9007199254740994.0`，整数 `9007199254740993` 位于它们之间。对于谓词 `a < 9007199254740993`，若先把右侧转成 REAL，就会排除第一行。游标没有访问的记录无法靠后面的 Filter 找回来。范围端点、等值查找和索引 JOIN 因此都使用 `comparison_key`。
 
 ## 17.6 `EXPLAIN` 诊断输出全解析
 
@@ -590,7 +594,7 @@ fn index_must_preserve_affinity() {
 
 1. **逻辑与物理分离**：`LogicalPlan` 严格固化 SQL 语义顺序，`PhysicalPlan` 专注访问路径选择，二者经 `EXPLAIN` 与 `CompiledProgram` 完整呈现。
 2. **精准的访问路径下推**：实现了合取项拆解、比较方向对称翻转、`RowidSeek` 主键直达以及 `IndexScan`（含 `IdxSeek` + `IfKeyPastUpper` + `SeekRowid` 闭环）。
-3. **语义等价性防线（P1-1 复盘）**：通过 `apply_affinity(lit, col.affinity)` 消除索引搜索时的类型亲和性错配（防漏查），通过保留外层残余 `Filter` 消除任何边界假阳性（防误查）。
+3. **语义等价性防线（P1-1 复盘）**：通过 `comparison_key(lit, col.affinity)` 消除索引搜索时的类型亲和性错配（防漏查），通过保留外层残余 `Filter` 消除任何边界假阳性（防误查）。
 
 单表查询的规划与索引下推已经就绪。接下来在第 18 章，我们将把战场扩展到**多表连接（`INNER JOIN` 与 `LEFT JOIN`）**——看作用域如何消除跨表列名歧义，以及如何把 $O(N \times M)$ 的嵌套循环连接自动升级为 $O(N \log M)$ 的 **`IndexNestedLoopJoin`**！
 
@@ -603,12 +607,12 @@ fn index_must_preserve_affinity() {
 3. **思考题（为什么 `WHERE v = 'abc'` 在 `v INTEGER` 上要小心处理）**：假设 `t(v INTEGER)` 中有一行合法插入的文本 `'abc'`（SQLite 动态类型允许 `INTEGER` 列存放无法转成整数的字符串）。执行 `SELECT v FROM t WHERE v = 'abc'` 时，`apply_affinity(Text("abc"), TypeAffinity::Integer)` 会返回什么？此时走 `IndexScan` 能正确命中这行吗？请结合 `src/sql/affinity.rs` 推演验证。
 4. **思考题（何时不该走索引）**：假设表 `t` 有 10 万行，`v` 列只有 `0` 和 `1` 两个值各占 5 万行。执行 `SELECT * FROM t WHERE v = 1` 时，我们的规则优化器依然会选择 `IndexScan`。请分析在这种高选择率（50% 命中）场景下，`IndexScan` 的随机回表 I/O 为什么可能比全表扫描更慢，以及基于统计信息（如 SQLite 的 `ANALYZE` / `sqlite_stat1`）的代价优化器（CBO）会如何做出不同选择。
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch17-planner-explain`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch17-planner-explain`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch17-planner-explain
+git switch --detach v5-ch17-planner-explain
 cargo test --offline --locked --test chapter_17
 ```
 
@@ -656,4 +660,4 @@ fn real_vm_materializes_old_short_records_with_snapshot_schema() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

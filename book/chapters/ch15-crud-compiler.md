@@ -933,11 +933,22 @@ pub fn materialize_row(&self, mut values: Vec<Value>) -> Result<Vec<Value>> {
         }
     }
     values.resize(self.columns.len(), Value::Null);
+    // Integral REALs may use a smaller integer serial type on disk.
+    // Restore their SQL type before expressions (especially division).
+    for (col, value) in self.columns.iter().zip(&mut values) {
+        if col.affinity == TypeAffinity::Real
+            && let Value::Integer(i) = value
+        {
+            *value = Value::from_f64(*i as f64);
+        }
+    }
     Ok(values)
 }
 ```
 
 只支持没有 DEFAULT 的 nullable 新增列，缺失尾部物理值解释为 NULL；Catalog 对未支持的 DEFAULT 定义 fail closed，不错误填入 NULL。超过当前列数的物理值、缺失或为空的 NOT NULL 字段以及错误的 rowid 别名占位均返回 Corrupt。SELECT 在快照的编译程序里保存表 schema，Rewind、Next 和 SeekRowid 都使用同一物化检查；CREATE INDEX 回填和 integrity_check 也共享该边界。
+
+旧行进入 `EvalAssignment` 前已经恢复了 REAL 列的逻辑类型。用 SQLite 创建 `t(a REAL)` 并写入 `5.0`，再由本引擎运行 `UPDATE t SET a=a/2`。交接后查到的值应为 2.5。若等到赋值结束才转换，整数除法已经丢掉小数部分，只能写回 2.0。
 
 #### V4 复核：重复 SET 名称与检查顺序
 
@@ -1449,12 +1460,12 @@ ok
 3. **思考题（大表 `UPDATE` 的内存开销）**：目前 DML VM 将数据读入 `source: VecDeque`，再将所有匹配行的旧行与新行收集到内存 `staged: VecDeque<CurrentRow>` 中。如果一张 1000 万行的表执行全表 `UPDATE`，内存会发生什么？真实 SQLite 是如何借助**临时表（Ephemeral Table / Temp B-Tree）**在有限内存下解决万圣节问题的？
 4. **思考题（自增 `rowid` 溢出）**：当表中已经存在 `rowid = i64::MAX` 时，`RowId::next_after` 会返回 `None`。查阅 SQLite 官方文档，了解 SQLite 在遇到 `i64::MAX` 时如何尝试随机探测空闲 `rowid`，以及为什么 `AUTOINCREMENT` 与普通 `INTEGER PRIMARY KEY` 在此处的行为不同。
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch15-crud-compiler`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch15-crud-compiler`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch15-crud-compiler
+git switch --detach v5-ch15-crud-compiler
 cargo test --offline --locked --test chapter_15
 ```
 
@@ -1528,4 +1539,4 @@ fn project_last_assignment_before_not_null_and_update_short_row() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

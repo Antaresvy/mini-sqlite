@@ -36,7 +36,7 @@
 ```rust
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -113,6 +113,20 @@ impl FileStorage {
             return Err(Error::Io(err));
         }
 
+        // flock identifies the inode, while log names use paths. Resolve
+        // symlinks and verify that the name still refers to the locked file.
+        let path = path.canonicalize()?;
+        let locked = file.metadata()?;
+        let named = path.metadata()?;
+        if (locked.dev(), locked.ino()) != (named.dev(), named.ino()) {
+            return Err(Error::DatabaseLocked);
+        }
+        if locked.nlink() != 1 {
+            return Err(Error::UnsupportedFeature(
+                "multiple hard links would permit independent recovery logs".into(),
+            ));
+        }
+        Self::reject_external_sqlite_sidecars(&path)?;
         Ok(Self {
             file,
             path,
@@ -244,6 +258,12 @@ cargo run --offline --locked -- "$d/m.db" ".dbinfo"
 ```
 
 第二次命令应失败，报告存在外部 SQLite journal/WAL。该实验只说明 guard 的存在，不证明同时用两个程序访问数据库是安全的。临时样本可在关闭程序后丢弃。
+
+### 一个文件为什么不能有两套日志
+
+假定 `alias.db` 是指向 `real.db` 的符号链接。排他锁作用在同一个文件上，而直接给两条路径各自追加 `-mini-wal` 会产生两套日志。即使两个进程从不同时运行，后来的进程也可能读到旧值。
+
+锁定主库后，`open_main_db` 对照文件描述符和规范路径的设备号与 inode。最终版 `Database::open` 用核对过的路径生成两个私有日志名。若请求的符号链接旁残留旧版非空日志，则先报错并保存证据。硬链接没有唯一的规范文件名，因此本实现拒绝打开链接数大于一的主库。实验时请保持目录与文件名稳定。
 
 ## 3.4 MemoryStorage：同样的边界，不同介质
 
@@ -1139,12 +1159,12 @@ sqlite3 "$d/fresh.db" 'PRAGMA integrity_check; PRAGMA page_count;'
 
 本章对应历史标签 `ch03-pager-storage`，配套源码中的接口在后续章节逐步扩展。我们现在有了可靠的页面读取边界、可替换的存储设备以及不会把未提交数据混入干净缓存的写集。下一章我们进入页面里真正的数据内容：用 SQLite 的特殊 Varint 编码表示小整数，用 Record header 与 serial type 将一行变化多端的 SQLite Value 变成跨语言可读的字节。
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch03-pager-storage`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch03-pager-storage`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch03-pager-storage
+git switch --detach v5-ch03-pager-storage
 cargo test --offline --locked --test chapter_03
 ```
 
@@ -1162,4 +1182,4 @@ fn root_and_bounds() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

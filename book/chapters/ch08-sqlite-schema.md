@@ -812,12 +812,12 @@ mod tests {
 4. **动手把官方库里的任意表打印成漂亮表格**：
    结合第 7 章和第 8 章，写一个小工具函数：给定任意官方 `sqlite3` 文件路径，调用 `Catalog::load()` 列出所有表，然后对每张表调用 `scan_table_all()`，当 `table.rowid_alias_col == Some(idx)` 时把 `rowid` 填回 `cols[idx]`，打印出与 `sqlite3 .mode box` 一模一样的表头与行数据！
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch08-sqlite-schema`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch08-sqlite-schema`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch08-sqlite-schema
+git switch --detach v5-ch08-sqlite-schema
 cargo test --offline --locked --test chapter_08
 ```
 
@@ -874,4 +874,4 @@ fn catalog_materializes_short_records_after_add_column() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

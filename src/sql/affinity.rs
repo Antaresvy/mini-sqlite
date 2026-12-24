@@ -1,7 +1,20 @@
 use crate::catalog::TypeAffinity;
 use crate::types::Value;
 
-/// Apply SQLite column/comparison type affinity to `val` without silent lossy corruption.
+/// Preparing a comparison or index probe is distinct from storing a value.
+/// Keep numeric operands in their original class, including integers beyond
+/// 2^53. Converting those to REAL here would defeat the exact comparator.
+pub fn comparison_key(val: &Value, affinity: TypeAffinity) -> Value {
+    match affinity {
+        TypeAffinity::Real | TypeAffinity::Integer | TypeAffinity::Numeric => match val {
+            Value::Text(s) => parse_numeric_text(s).unwrap_or_else(|| val.clone()),
+            _ => val.clone(),
+        },
+        _ => apply_affinity(val, affinity),
+    }
+}
+
+/// Apply the destination column's storage affinity to a newly written value.
 ///
 /// Reference: `https://www.sqlite.org/datatype3.html#type_affinity`
 pub fn apply_affinity(val: &Value, affinity: TypeAffinity) -> Value {

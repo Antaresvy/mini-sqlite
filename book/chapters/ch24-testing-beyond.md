@@ -843,7 +843,7 @@ cargo test --offline --locked --all-targets
 > **最后一句寄语**
 > 造轮子的意义从来不是取代 SQLite——SQLite 是计算机工程史上经受过数十亿台设备考验的奇迹。造轮子的意义在于：从此以后，当你再写下一条 `SELECT ... LEFT JOIN ... GROUP BY` 或开启一个 `WAL` 事务时，你脑海里浮现的不再是模糊的八股名词，而是一页页真实、精密、清晰运转的 4096 字节。
 
-全书正文完。本版最终完整教学工程对应 `v4-ch24-final`；v1、v2 和 v3 是保留的历史版本。
+全书正文完。本版最终完整教学工程对应 `v5-ch24-final`；v1 至 v4 是保留的历史版本。
 
 
 ## 24.10 第四轮审核：为什么 65 项测试通过仍然不够？
@@ -912,16 +912,27 @@ cargo test --offline --locked --all-targets
 
 特别地，非正常退出实验不再把普通 `drop(db)` 当断电；它用真实子进程直接 exit，绕过析构，验证磁盘上的私有 WAL 经重开恢复后仍能正确提交和交给官方 SQLite。日志介质损坏实验先保存确认状态，再在冷、热缓存条件下修改某一物理字节或重算错误元数据，验证 Checkpoint 在主库写入前拒绝并保留日志。其中每次确认提交后的持久状态是独立预期值，而不是简单地用同一个解码器自证。
 
-本次原始 9 项测试未经更改全部通过；完整主线 144 项（上一轮 105 ＋本轮原始 9 ＋30 项专项）通过。Clippy 严格检查与格式检查成功。教学标签也针对引入算法的阶段编译执行相应实验。不要把这些可复现的结果当作对不受支持的 Schema、真实硬件所有故障或所有时序的证明。
+第五轮主线包含 144 项测试。第六轮保留这些测试，另加入 10 项原始复审用例和 10 项专项验证。Clippy 严格检查与格式检查成功。教学标签也针对引入算法的阶段编译执行相应实验。不要把这些可复现的结果当作对不受支持的 Schema、真实硬件所有故障或所有时序的证明。
+
+### 第六轮实验：比较最终数据与每次确认的提交
+
+```bash
+cargo test --offline --locked --test v5_review
+cargo test --offline --locked --test v5_boundaries
+```
+
+先运行 `generated_writes_match_full_rows_and_integrity`。同一组比较表达式分别驱动 UPDATE 和 DELETE，按 rowid 对照所有列，再检查索引。两台引擎即使都返回执行成功，最终留下的记录也可能不同。
+
+再运行 `every_acknowledged_write_survives_reopen_schedule`。每轮先在 WAL 模式下提交，再注入截断同步失败，选择立即重开或先模拟断电。重开后改用回滚日志提交新值并再次断电。三轮共有八条路径，逐次以最近确认值为预期。符号链接实验另用子进程直接退出，避免普通析构替程序完成回写。
 
 本版仍标记为修订候选，待下一轮独立复审。
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch24-final`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch24-final`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch24-final
+git switch --detach v5-ch24-final
 cargo test --offline --locked --test chapter_24
 ```
 
@@ -981,4 +992,4 @@ fn end_to_end_sqlite_handoff() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

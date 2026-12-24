@@ -18,8 +18,8 @@ def out(*args, cwd=ROOT):
 def main():
     os.environ.setdefault("CARGO_BUILD_JOBS", "2")
     parser = argparse.ArgumentParser(description=__doc__)
-    default = next((v for v in ("v4", "v3", "v2") if out("git", "tag", "--list", f"{v}-ch*")), "v2")
-    parser.add_argument("--edition", choices=("v2", "v3", "v4"), default=default)
+    default = next((v for v in ("v5", "v4", "v3", "v2") if out("git", "tag", "--list", f"{v}-ch*")), "v2")
+    parser.add_argument("--edition", choices=("v2", "v3", "v4", "v5"), default=default)
     edition = parser.parse_args().edition
     tags = sorted(t for t in out("git", "tag", "--list", f"{edition}-ch*").splitlines()
                   if re.fullmatch(rf"{edition}-ch\d\d-.+", t))
@@ -44,7 +44,13 @@ def main():
             assert result_line and not result_line[-1].startswith("test result: ok. 0 passed"), result.stdout
             print(result_line[-1], flush=True)
             run("cargo", "fmt", "--all", "--", "--check", cwd=clone)
-            run("cargo", "test", "--offline", "--locked", cwd=clone, stdout=subprocess.DEVNULL)
+            if edition == "v5":
+                run("cargo", "clippy", "--offline", "--locked", "--all-targets",
+                    "--", "-D", "warnings", cwd=clone)
+            suite = out("cargo", "test", "--offline", "--locked", cwd=clone)
+            passed = sum(map(int, re.findall(r"test result: ok\. (\d+) passed", suite)))
+            assert passed, tag
+            print(f"{tag} total={passed}", flush=True)
             prev = commit
 
 if __name__ == "__main__":

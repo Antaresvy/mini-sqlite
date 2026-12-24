@@ -2,7 +2,7 @@
 
 `mini-sqlite` 是《用 Rust 实现 SQLite：从字节到并发事务》配套的教学型关系数据库内核实现，行文与工程组织致敬 Tokio 官方教程 `mini-redis`。
 
-> **审核状态：v4 整改候选稿，待独立复审。** 教学工程，不能将测试通过等同于正式发布或生产安全保证。
+> **审核状态：v5 整改候选稿，待独立复审。** 教学工程，不能将测试通过等同于正式发布或生产安全保证。
 
 ## 核心特性
 
@@ -37,22 +37,26 @@ python3 book/build_pdf.py
 
 ## 逐章代码版本导航
 
-本仓库保留 v1、v2、v3 历史，并在独立 `v4-chapters` 分支重建第 1–24 章不同的可编译代码增量，每个阶段含真实实验。
+本仓库保留 v1、v2、v3、v4 历史，并在独立 `v5-chapters` 分支重建第 1–24 章不同的可编译代码增量，每个阶段含真实实验。
 
 ```bash
-git tag -l "v4-ch*"
-git diff v4-ch08-sqlite-schema..v4-ch09-btree-insert
-git show v4-ch09-btree-insert:tests/chapter_09.rs
-python3 book/verify_chapter_versions.py --edition v4
+git tag -l "v5-ch*"
+git diff v5-ch08-sqlite-schema..v5-ch09-btree-insert
+git show v5-ch09-btree-insert:tests/chapter_09.rs
+python3 book/verify_chapter_versions.py --edition v5
 ```
 
-详细架构与兼容性边界请参阅 [`docs/`](./docs/)；逐章提交和真实测试统计见 [v4 章节验收清单](docs/chapter-versions-v4.md)；[v3 记录](docs/chapter-versions-v3.md) 与 [v2 记录](docs/chapter-versions.md) 保留供历史对照。
+详细架构与兼容性边界请参阅 [`docs/`](./docs/)；逐章提交和真实测试统计见 [v5 章节验收清单](docs/chapter-versions-v5.md)、[v4 记录](docs/chapter-versions-v4.md)；[v3 记录](docs/chapter-versions-v3.md) 与 [v2 记录](docs/chapter-versions.md) 保留供历史对照。
+
+## 交接前检查
+
+请在目录结构稳定时打开主库。符号链接使用主库真实路径旁的日志。若旧版本曾在其他别名旁保存私有日志，请保留原件，先确认待恢复的路径。多硬链接主库会被拒绝。`close_for_handoff()` 返回错误时，先由本引擎重新打开并恢复，切勿单独拷贝主库交接。
 
 ## 阅读与验证边界
 
 - 本项目是兼容真实 SQLite 3 文件格式的**教学子集**，不是官方 SQLite 的 Rust 移植。只在支持的 Schema、页大小、编码和日志交接条件下进行离线双向互操作。请检查 `db.close_for_handoff()?` 成功，普通 Drop 无法报告 I/O 失败；禁止同时让官方 SQLite 与本项目写同一个文件。
 - 书中代码片段用于讲解某个实现步骤；以仓库中的完整模块、对应测试和可运行实验为准。旧 `chXX-*` 是 v1 里程碑标签，历史上有若干章共用一个提交，不等同于每章独立的最新源代码。
 - PDF 使用 Chrome 生成，目录页码读取 PDF 的实际命名跳转目标；`python3 book/verify_book.py --run` 会验证 PDF 页数和目录目标，并检查书中的 Cargo 测试命令确实命中测试。
-- 生成 PDF 依赖 Python Markdown、Chrome/Chromium（可通过 `CHROME_BIN` 指定）、Poppler 的 `pdfinfo` 与中文字体。完整实现不依赖 Python 或 Chrome。
+- 生成 PDF 依赖 Python Markdown、Chrome/Chromium（可通过 `CHROME_BIN` 指定）、Poppler 的 `pdfinfo`、`pdftotext` 与中文字体。完整实现不依赖 Python 或 Chrome。
 
-本次整改记录与交付验收见 [v4 审核整改记录](docs/v4-review-remediation.md)；[v3 审核整改记录](docs/v3-review-remediation.md) 保留。上一轮记录 [v2 验收报告](docs/takeover-verification.md) 仅用于历史对比。
+本次整改记录与交付验收见 [v5 审核整改记录](docs/v5-review-remediation.md)。历史版本见 [v4 审核整改记录](docs/v4-review-remediation.md)；[v3 审核整改记录](docs/v3-review-remediation.md) 保留。上一轮记录 [v2 验收报告](docs/takeover-verification.md) 仅用于历史对比。

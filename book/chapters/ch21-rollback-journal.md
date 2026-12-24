@@ -117,7 +117,7 @@ pub fn set_fail_on_set_len(&self, nth: Option<usize>) {
 
 > **💡 SQLite 内核揭秘：为什么必须有“两步写头 + 两次 `journal.sync()`”？**
 > 很多初学者会问：“能不能把魔数头和所有原始页一次性写进日志，只调一次 `journal.sync()`？”
-> **绝对不行！** 因为前文说过磁盘会**乱序落盘**：如果只 `sync` 一次，磁盘可能把偏移 `0` 的合法 `MSJRN001` 头部先落盘，而后面的某张原始页还没写完就断电了。更隐蔽的是，如果没有单独校验每条记录的 CRC32，恢复器会把一堆全零垃圾覆盖进完好的主 `.db`！先写全零占位头 + 原始页 → `sync()` → 再写有效魔数头 → `sync()`，从根本上消灭了“头合法但体残缺”的可能性。
+> **绝对不行！** 因为前文说过磁盘会**乱序落盘**：如果只 `sync` 一次，磁盘可能把偏移 `0` 的合法 `MSJRN001` 头部先落盘，而后面的某张原始页还没写完就断电了。更隐蔽的是，如果没有单独校验每条记录的 CRC32，恢复器会把一堆全零垃圾覆盖进完好的主 `.db`！先写全零占位头 + 原始页 → `sync()` → 再写有效魔数头 → `sync()`，在约定的同步模型下保证有效头发布前备份已经落盘。若介质损坏导致记录缺失，恢复器仍须拒绝重放。
 
 ### 为什么使用 `-mini-journal` 而不是官方 `-journal`？
 
@@ -148,6 +148,20 @@ pub fn open_main_db(path: impl AsRef<Path>) -> Result<Self> {
         return Err(Error::Io(err));
     }
 
+    // flock identifies the inode, while log names use paths. Resolve
+    // symlinks and verify that the name still refers to the locked file.
+    let path = path.canonicalize()?;
+    let locked = file.metadata()?;
+    let named = path.metadata()?;
+    if (locked.dev(), locked.ino()) != (named.dev(), named.ino()) {
+        return Err(Error::DatabaseLocked);
+    }
+    if locked.nlink() != 1 {
+        return Err(Error::UnsupportedFeature(
+            "multiple hard links would permit independent recovery logs".into(),
+        ));
+    }
+    Self::reject_external_sqlite_sidecars(&path)?;
     Ok(Self {
         file,
         path,
@@ -860,12 +874,16 @@ fn rollback_journal_ignores_unsynced_torn_journal_header() {
 4. **为什么 `sync_parent_dir` 在首次创建 `-mini-journal` 时至关重要？**
    如果文件系统把新创建的 `-mini-journal` 的数据块落盘了，但父目录的 dentry（文件名到 inode 的映射）尚未落盘就断电，重启后 `open_sidecar` 会看到什么？
 
-## 阶段源码实验（v4）
+### 把交接规则反过来验证
 
-以下是从**独立教学标签 `v4-ch21-rollback-journal`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+从回滚日志切到 WAL 之前，需要确认旧回滚日志已经持久失效。反过来同样成立。若 WAL 截断成功但同步报错，立即重开时操作系统可能仍然报告长度为零。这一刻切换到回滚日志并提交，下一次掉电可能让旧 WAL 重现。第 22 章将把空 WAL 的同步也纳入打开协议。
+
+## 阶段源码实验（v5）
+
+以下是从**独立教学标签 `v5-ch21-rollback-journal`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch21-rollback-journal
+git switch --detach v5-ch21-rollback-journal
 cargo test --offline --locked --test chapter_21
 ```
 
@@ -920,4 +938,4 @@ fn incomplete_hot_journal_is_not_a_cold_journal() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

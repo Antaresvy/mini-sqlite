@@ -65,7 +65,7 @@ pub struct Vm<'r, R: PageReader> {
 | :--- | :--- | :--- | :--- |
 | `LoadConst { dest_reg, value }` | `r[dest_reg] = value` | 顺序 | 加载常量字面量（如查询边界、初始计数器 `0`） |
 | `Copy { src_reg, dest_reg }` | `r[dest_reg] = r[src_reg].clone()` | 顺序 | 寄存器值拷贝 |
-| `ApplyAffinity { reg, affinity }` | `r[reg] = apply_affinity(&r[reg], affinity)` | 顺序 | 在 `IdxSeek` 或范围比较前应用列类型亲和性（解决 `v = '0'` 走索引漏行问题） |
+| `ApplyAffinity { reg, affinity }` | `r[reg] = comparison_key(&r[reg], affinity)` | 顺序 | 在 `IdxSeek` 或范围比较前应用列类型亲和性（解决 `v = '0'` 走索引漏行问题） |
 | `EvalExpr { expr, scope_cursors, dest_reg }` | 捕获 `scope_cursors` 当前行快照，求值 `BoundExpr` 存入 `r[dest_reg]` | 顺序 | 支持算术、三值逻辑、`IS NULL`、`LIKE`、列引用（不支持 CASE） |
 
 ### 5. 条件分支与索引上界守卫（4 条）

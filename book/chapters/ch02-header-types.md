@@ -312,13 +312,7 @@ impl Value {
         match self {
             Self::Null => "NULL".to_string(),
             Self::Integer(i) => i.to_string(),
-            Self::Real(f) => {
-                if f.fract() == 0.0 && f.abs() < 1e15 {
-                    format!("{f:.1}")
-                } else {
-                    format!("{f}")
-                }
-            }
+            Self::Real(f) => super::real_text::format_real(*f),
             Self::Text(s) => s.clone(),
             Self::Blob(b) => {
                 let mut out = String::with_capacity(b.len() * 2 + 3);
@@ -807,12 +801,18 @@ cargo run --offline --locked -- "$d/large-page.db" ".dbinfo"
 
 本章对应最初的 `ch02-header-types` 标签，当前配套工程的正确性修订也保留该思路。查阅源码时，可用 `git show ch02-header-types:src/format/header.rs` 对比历史快照；它用于理解演进，不替代本版最终工程的回归测试。下一章会把 100 字节的解释推广到 4096 字节的物理页管理：这意味着我们不再只有读文件头的一个函数，还需要持久化同步、页缓存，及提前建立的事务边界。
 
-## 阶段源码实验（v4）
+### 一个小数点如何影响唯一约束
 
-以下是从**独立教学标签 `v4-ch02-header-types`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+试着把 `1e20` 存进 TEXT 列，再存入字符串 `'1.0e+20'`。在 SQLite 3.55 中，两次转换得到相同的文本。若该列有唯一索引，第二次写入就应失败。直接调用 Rust 默认格式化会得到一长串十进制数字，索引将接受两行。
+
+`src/types/real_text.rs` 先用二进制尾数与十进制幂的定点乘积生成保护位，再按目标格式舍入。通常保留 17 位有效数字，遇到特定连续零或九时先检查缩短后的文本能否读回同一个浮点数。十进制指数从 −4 到 16 时使用普通记法，范围外使用带符号的科学记法。你可以从下方实验的三个临界值开始，在 SQLite 中用 `CAST(值 AS TEXT)` 对照。
+
+## 阶段源码实验（v5）
+
+以下是从**独立教学标签 `v5-ch02-header-types`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch02-header-types
+git switch --detach v5-ch02-header-types
 cargo test --offline --locked --test chapter_02
 ```
 
@@ -831,6 +831,18 @@ fn header_and_page_id() {
     a[0] = 0;
     assert!(DatabaseHeader::parse(&a).is_err());
 }
+
+#[test]
+fn real_text_affinity_boundaries() {
+    use mini_sqlite::types::Value;
+    for (value, expected) in [
+        (1e-5, "1.0e-05"),
+        (1e16, "10000000000000000.0"),
+        (1e17, "1.0e+17"),
+    ] {
+        assert_eq!(Value::from_f64(value).format_sqlite_text(), expected);
+    }
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

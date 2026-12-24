@@ -68,3 +68,9 @@ cargo test --offline --locked --all-targets
 第五轮补强：`wal_live_integrity.rs` 6 个测试族，26 个冷/暖缓存现场 WAL 头、帧头、保留区与 payload 破坏变体成功拒绝；进一步检查重算有效 CRC 后的不同帧身份、被覆盖及已经 Passive 回写的帧、五处预检读错误均未产生任何主库部分写入、缓存旧快照，以及连续两次 WAL 截断同步失败后的 mode-switch 重试和持久化语义。`v4_review::checkpoint_must_not_publish_corruption_after_recovery_scan` 反例已通过。上述保护依赖实际设备正确反馈字节与同步结果，无法仅凭用户态 CRC32 保证任意恶意设备行为。
 
 第五轮 rollback journal 补强：原始 `v4_review` 两项 journal 用例与六项 `journal_recovery_extended.rs` 扩展均通过。扩展覆盖最终三种失效错误 × 重开/断电模式（6 序列）、连续清理 sync 失败、有效 HOT 体残缺及内容损坏、读取/长度查询/重放失败多次重试、两种私有日志同时非空（6 组合）；并验证新 ACK WAL 事务不会被旧 HOT 日志撤销。旧版四项 crash_recovery 与十项 durability_matrix 原样通过。
+
+## v5 重开与重新断电
+
+`recover_wal_into_state` 遇到空 WAL 时调用 `sync()`。上一次截断可能只改变了缓存中的长度。若省略同步，回滚日志模式确认的新值会在断电后再次被旧 WAL 遮盖。若合法 WAL 仅含头或没有完整提交的追加，清空并同步后才能进入下一次写事务。完整坏帧、短头、读错误和启动时同时非空的两种日志仍按原规则拒绝恢复。
+
+`tests/v5_boundaries.rs` 枚举三轮共八条路径。在失败的 WAL 交接与重开之间选择是否断电，回滚日志提交后再次断电，逐次核对已确认值。另有一次专门让重开时的空 WAL 同步失败，要求拒绝打开，直到屏障成功。测试使用内存注入模型，不能覆盖所有真实介质或文件系统故障。

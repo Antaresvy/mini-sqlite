@@ -157,16 +157,21 @@ impl<'a> Parser<'a> {
     fn parse_pragma(&mut self) -> Result<Statement> {
         self.expect(&Token::Pragma, "PRAGMA")?;
         let name = self.expect_ident()?;
-        let value = if self.eat(&Token::Eq) {
+        let parenthesized = self.eat(&Token::LParen);
+        let value = if parenthesized || self.eat(&Token::Eq) {
             let st = self.bump();
             Some(match st.token {
                 Token::Ident(s) | Token::QuotedIdent(s) | Token::String(s) => s,
+                Token::Delete if name.eq_ignore_ascii_case("journal_mode") => "delete".into(),
                 Token::Integer(i) => i.to_string(),
                 other => return Err(self.syntax_err(format!("invalid PRAGMA value {other:?}"))),
             })
         } else {
             None
         };
+        if parenthesized {
+            self.expect(&Token::RParen, "')' after PRAGMA argument")?;
+        }
         Ok(Statement::Pragma { name, value })
     }
 
@@ -816,12 +821,12 @@ fn infix_binding_power(tok: &Token) -> Option<(BinaryOp, u8, u8)> {
         Token::And => Some((BinaryOp::And, 20, 21)),
         Token::Eq => Some((BinaryOp::Eq, 30, 31)),
         Token::Ne => Some((BinaryOp::Ne, 30, 31)),
-        Token::Lt => Some((BinaryOp::Lt, 30, 31)),
-        Token::Le => Some((BinaryOp::Le, 30, 31)),
-        Token::Gt => Some((BinaryOp::Gt, 30, 31)),
-        Token::Ge => Some((BinaryOp::Ge, 30, 31)),
+        Token::Lt => Some((BinaryOp::Lt, 40, 41)),
+        Token::Le => Some((BinaryOp::Le, 40, 41)),
+        Token::Gt => Some((BinaryOp::Gt, 40, 41)),
+        Token::Ge => Some((BinaryOp::Ge, 40, 41)),
         Token::Like => Some((BinaryOp::Like, 30, 31)),
-        Token::Concat => Some((BinaryOp::Concat, 40, 41)),
+        Token::Concat => Some((BinaryOp::Concat, 65, 66)),
         Token::Plus => Some((BinaryOp::Add, 50, 51)),
         Token::Minus => Some((BinaryOp::Sub, 50, 51)),
         Token::Star => Some((BinaryOp::Mul, 60, 61)),

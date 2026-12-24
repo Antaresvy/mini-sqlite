@@ -728,12 +728,12 @@ cargo test --offline --locked --test index_integrity_v3 multilevel_variable_leng
 
 不仅检查本引擎的行数，还通过真实 SQLite 文件的 `integrity_check` 与 `dbstat` 验证两棵索引收缩至各自一个空根页、所有旧页均被正确回收。
 
-## 阶段源码实验（v4）
+## 阶段源码实验（v5）
 
-以下是从**独立教学标签 `v4-ch10-btree-delete-freelist`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `v5-ch10-btree-delete-freelist`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch10-btree-delete-freelist
+git switch --detach v5-ch10-btree-delete-freelist
 cargo test --offline --locked --test chapter_10
 ```
 
@@ -762,4 +762,4 @@ fn insert_and_remove() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。

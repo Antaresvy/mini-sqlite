@@ -938,12 +938,16 @@ pub fn begin_read(&self) -> Result<WalReadSnapshot> {
 4. **多写者冲突与 `BUSY` 重试策略**：
    当两个 `Connection` 同时开启 `BEGIN;`、各自读完快照后都尝试 `UPDATE` 并 `COMMIT;` 时，后提交的那个会收到 `Error::BusySnapshot`。请仿照 SQLite 的 `BEGIN IMMEDIATE`（在事务开始时就抢占写锁），思考如何在 `Connection` 中增加 `BEGIN IMMEDIATE` 语法，把写冲突提前到事务起始阶段而非提交阶段！
 
-## 阶段源码实验（v4）
+### 从失败的交接重新进入引擎
 
-以下是从**独立教学标签 `v4-ch23-mvcc-snapshot`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+`close_for_handoff()` 消费最后一个所有者。若它返回错误，先用同一真实文件重新打开 mini-sqlite，等恢复与同步完成，再发出新的写入。把“立刻重开”与“断电后重开”都放进测试，才能分别观察缓存中的零长度和介质上残留的旧帧。下方阶段实验在空日志的同步位置注入一次错误，要求第一次打开失败而第二次成功。
+
+## 阶段源码实验（v5）
+
+以下是从**独立教学标签 `v5-ch23-mvcc-snapshot`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v4-ch23-mvcc-snapshot
+git switch --detach v5-ch23-mvcc-snapshot
 cargo test --offline --locked --test chapter_23
 ```
 
@@ -1039,6 +1043,18 @@ fn checkpoint_revalidates_cold_wal_after_startup() {
     assert_eq!(main.snapshot_bytes(), before);
     assert_eq!(wal.snapshot_bytes(), wbefore);
 }
+
+#[test]
+fn zero_length_is_not_a_durability_barrier() {
+    use mini_sqlite::{
+        storage::FaultInjectionStorage,
+        transaction::{WalState, wal::recovery::recover_wal_into_state},
+    };
+    let disk = FaultInjectionStorage::new();
+    disk.set_fail_on_sync(Some(1));
+    assert!(recover_wal_into_state(&disk, &mut WalState::new(1)).is_err());
+    recover_wal_into_state(&disk, &mut WalState::new(1)).unwrap();
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v5`。
