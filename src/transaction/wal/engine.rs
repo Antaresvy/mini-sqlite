@@ -9,7 +9,7 @@ use crate::storage::cache::{MainDbCache, WalFrameCache};
 use crate::storage::io::{PAGE_SIZE, PageBuf, Storage};
 use crate::storage::pager::PageReader;
 use crate::transaction::wal::format::{
-    WAL_FRAME_HEADER_SIZE, WAL_FRAME_SIZE, WalFrameHeader, WalHeader, frame_offset,
+    WAL_FRAME_HEADER_SIZE, WAL_FRAME_SIZE, WAL_HEADER_SIZE, WalFrameHeader, WalHeader, frame_offset,
 };
 use crate::transaction::wal::state::{
     CheckpointMode, CheckpointResult, FrameEntry, FrameNo, SnapshotId, WalState,
@@ -179,6 +179,11 @@ impl WalEngine {
             )
         };
 
+        // Never acknowledge a new transaction on top of a known-corrupt
+        // committed prefix. In particular, verify superseded versions too;
+        // crash recovery would otherwise reject the resulting WAL.
+        self.verify_committed_prefix(None)?;
+
         // Remove bytes left by an earlier failed append before writing a new one.
         // A committed prefix is never truncated here. A sync error may have
         // persisted some tail bytes; subsequent success must not publish them.
@@ -208,8 +213,9 @@ impl WalEngine {
         for (idx, (&pid, page_buf)) in dirty_pages.iter().enumerate() {
             let is_commit_frame = idx + 1 == total;
             let commit_pages = if is_commit_frame { new_db_pages } else { 0 };
+            let previous_crc = prev_crc;
             let crc = WalFrameHeader::compute_cumulative_crc(
-                prev_crc,
+                previous_crc,
                 pid,
                 commit_pages,
                 salt1,
@@ -230,13 +236,13 @@ impl WalEngine {
             frame[WAL_FRAME_HEADER_SIZE..].copy_from_slice(page_buf.as_ref());
             self.wal_storage.write_at(off, &frame)?;
 
-            self.wal_cache
-                .put(generation, next_fno, Arc::clone(page_buf));
             new_entries.push((
                 pid,
                 FrameEntry {
                     frame_no: next_fno,
                     file_offset: off,
+                    header: fhdr,
+                    previous_crc,
                 },
             ));
             next_fno += 1;
@@ -285,13 +291,16 @@ impl WalEngine {
         };
 
         let target_cp = safe_limit.max(already_cp);
-        if !to_flush.is_empty() || target_cp > already_cp {
-            let wal_gen = self.state.read().generation;
-            for (&pid, entry) in &to_flush {
-                if pid.get() > db_pages {
-                    continue;
-                }
-                let page = self.read_wal_frame_page(wal_gen, *entry)?;
+        // Validate the whole committed prefix before ANY main-file writes,
+        // even if the requested operation only truncates an already
+        // checkpointed log. An older overwritten frame may still poison
+        // restart or be needed by a snapshot. Retain exactly the verified
+        // page images we intend to write, avoiding a second unchecked read.
+        let mut wanted = to_flush;
+        wanted.retain(|pid, _| pid.get() <= db_pages);
+        let verified = self.verify_committed_prefix(Some(&wanted))?;
+        if !verified.is_empty() || target_cp > already_cp {
+            for (pid, page) in verified {
                 self.main_db
                     .write_at(pid.file_offset(PAGE_SIZE), page.as_ref())?;
                 self.main_cache.put_clean(pid, page);
@@ -366,6 +375,9 @@ impl WalEngine {
         }
         let found = self.state.read().lookup_frame(id, mark);
         if let Some((wal_gen, entry)) = found {
+            if entry.header.page_id != id {
+                return Err(Error::Corrupt("WAL frame index page id mismatch".into()));
+            }
             return self.read_wal_frame_page(wal_gen, entry);
         }
         if let Some(cached) = self.main_cache.get(id) {
@@ -379,17 +391,150 @@ impl WalEngine {
     }
 
     fn read_wal_frame_page(&self, generation: u64, entry: FrameEntry) -> Result<Arc<PageBuf>> {
-        if let Some(cached) = self.wal_cache.get(generation, entry.frame_no) {
+        read_verified_cached_frame(
+            self.wal_storage.as_ref(),
+            self.wal_cache.as_ref(),
+            generation,
+            entry,
+        )
+    }
+
+    /// Called under write_lock before append/checkpoint. Validate all known
+    /// committed frames, not just the latest per-page versions. If retaining
+    /// page images, the returned buffers are the exact bytes verified in that
+    /// scan so callers cannot later read different or corrupted disk data.
+    fn verify_committed_prefix(
+        &self,
+        retain: Option<&BTreeMap<PageId, FrameEntry>>,
+    ) -> Result<BTreeMap<PageId, Arc<PageBuf>>> {
+        let (expected_header, committed, last_crc, entries) = {
+            let st = self.state.read();
+            (
+                WalHeader {
+                    generation: st.generation,
+                    page_size: PAGE_SIZE as u32,
+                    salt1: st.salt1,
+                    salt2: st.salt2,
+                },
+                st.committed_frame,
+                st.last_crc,
+                st.index.entries_through(st.committed_frame),
+            )
+        };
+        let mut verified = BTreeMap::new();
+        if committed == 0 {
+            return Ok(verified);
+        }
+        if entries.len() as u64 != committed {
+            return Err(Error::Corrupt(
+                "WAL in-memory index has missing or duplicate frames".into(),
+            ));
+        }
+        if self.wal_storage.len()? < frame_offset(committed + 1) {
+            return Err(Error::Corrupt(
+                "truncated committed WAL; preserving remaining log".into(),
+            ));
+        }
+        verify_header(self.wal_storage.as_ref(), expected_header)?;
+        let mut previous_crc = 0;
+        for (pos, entry) in entries.into_iter().enumerate() {
+            if entry.frame_no != pos as u64 + 1
+                || entry.previous_crc != previous_crc
+                || entry.header.salt1 != expected_header.salt1
+                || entry.header.salt2 != expected_header.salt2
+            {
+                return Err(Error::Corrupt("WAL in-memory frame chain mismatch".into()));
+            }
+            let page = read_verified_frame(self.wal_storage.as_ref(), entry)?;
+            previous_crc = entry.header.cumulative_crc;
+            let pid = entry.header.page_id;
+            if retain.is_some_and(|entries| {
+                entries
+                    .get(&pid)
+                    .is_some_and(|e| e.frame_no == entry.frame_no)
+            }) {
+                verified.insert(pid, Arc::new(page));
+            }
+        }
+        if previous_crc != last_crc || retain.is_some_and(|wanted| verified.len() != wanted.len()) {
+            return Err(Error::Corrupt(
+                "WAL committed state disagrees with frame index".into(),
+            ));
+        }
+        Ok(verified)
+    }
+}
+
+// A cache hit is not a durability proof. Confirm the exact current WAL
+// header and frame bytes before returning a page, including its metadata and
+// cumulative chain checksum retained at recovery/publication time.
+fn verify_header(storage: &dyn Storage, expected: WalHeader) -> Result<()> {
+    let mut raw = [0u8; WAL_HEADER_SIZE];
+    storage.read_at(0, &mut raw)?;
+    if raw != expected.encode() {
+        return Err(Error::Corrupt(
+            "WAL header changed after validation; preserving log".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_verified_frame(storage: &dyn Storage, entry: FrameEntry) -> Result<PageBuf> {
+    if entry.file_offset != frame_offset(entry.frame_no) {
+        return Err(Error::Corrupt("invalid WAL frame offset in index".into()));
+    }
+    let mut raw = [0u8; WAL_FRAME_SIZE];
+    storage.read_at(entry.file_offset, &mut raw)?;
+    if raw[..WAL_FRAME_HEADER_SIZE] != entry.header.encode() {
+        return Err(Error::Corrupt(format!(
+            "WAL frame {} metadata changed after validation; preserving log",
+            entry.frame_no
+        )));
+    }
+    let page = &raw[WAL_FRAME_HEADER_SIZE..];
+    let h = entry.header;
+    let crc = WalFrameHeader::compute_cumulative_crc(
+        entry.previous_crc,
+        h.page_id,
+        h.db_pages_on_commit,
+        h.salt1,
+        h.salt2,
+        page,
+    );
+    if crc != h.cumulative_crc {
+        return Err(Error::Corrupt(format!(
+            "WAL frame {} payload checksum mismatch after validation; preserving log",
+            entry.frame_no
+        )));
+    }
+    Ok(page.try_into().expect("fixed-size WAL page payload"))
+}
+
+fn read_verified_cached_frame(
+    storage: &dyn Storage,
+    cache: &WalFrameCache,
+    generation: u64,
+    entry: FrameEntry,
+) -> Result<Arc<PageBuf>> {
+    verify_header(
+        storage,
+        WalHeader {
+            generation,
+            page_size: PAGE_SIZE as u32,
+            salt1: entry.header.salt1,
+            salt2: entry.header.salt2,
+        },
+    )?;
+    let page = read_verified_frame(storage, entry)?;
+    if let Some(cached) = cache.get(generation, entry.frame_no) {
+        // Reuse an Arc only when it equals the freshly verified bytes.
+        if cached.as_ref() == &page {
             return Ok(cached);
         }
-        let mut buf = [0u8; PAGE_SIZE];
-        self.wal_storage
-            .read_at(entry.file_offset + (WAL_FRAME_HEADER_SIZE as u64), &mut buf)?;
-        let arc = Arc::new(buf);
-        self.wal_cache
-            .put(generation, entry.frame_no, Arc::clone(&arc));
-        Ok(arc)
     }
+    let page = Arc::new(page);
+    cache.put(generation, entry.frame_no, Arc::clone(&page));
+    Ok(page)
 }
 
 /// RAII MVCC read snapshot that automatically unregisters from `WalState::readers` on `Drop`.
@@ -431,16 +576,15 @@ impl PageReader for WalReadSnapshot {
         }
         let found = self.state.read().lookup_frame(id, self.read_mark);
         if let Some((wal_gen, entry)) = found {
-            if let Some(cached) = self.wal_cache.get(wal_gen, entry.frame_no) {
-                return Ok(cached);
+            if entry.header.page_id != id {
+                return Err(Error::Corrupt("WAL frame index page id mismatch".into()));
             }
-            let mut buf = [0u8; PAGE_SIZE];
-            self.wal_storage
-                .read_at(entry.file_offset + (WAL_FRAME_HEADER_SIZE as u64), &mut buf)?;
-            let arc = Arc::new(buf);
-            self.wal_cache
-                .put(wal_gen, entry.frame_no, Arc::clone(&arc));
-            return Ok(arc);
+            return read_verified_cached_frame(
+                self.wal_storage.as_ref(),
+                self.wal_cache.as_ref(),
+                wal_gen,
+                entry,
+            );
         }
         if let Some(cached) = self.main_cache.get(id) {
             return Ok(cached);

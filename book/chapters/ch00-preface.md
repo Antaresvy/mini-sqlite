@@ -95,7 +95,7 @@ INSERT INTO users(id, name) VALUES (42, 'Alice');
 6. **持久化提交层（`transaction/journal.rs` 或 `transaction/wal/`）**：
    - 在 Rollback Journal 模式下，先把被修改页的**旧镜像**写入 `-mini-journal` 并 `fsync`，再将新页写入主 `.db` 并 `fsync`，最后截断或删除日志。
    - 在 WAL 模式下，只需把新页连同帧头和累积校验和追加写到 `-mini-wal` 并 `fsync`，再原子推进 `SnapshotRegistry` 的最新提交帧号，读线程立刻可以无锁读取新旧两个不同快照。
-7. **离线交接层（`database.rs::prepare_for_sqlite3`）**：当 REPL 退出或单条命令执行结束时，调用 `prepare_for_sqlite3()` 执行 `CheckpointMode::Truncate`，把 WAL 中的已提交帧全部回写到主 `.db` 并执行主库 `sync()` 与父目录 `sync_parent_dir()`，确保主 `.db` 处于官方 `sqlite3` 开箱可读的完备状态。
+7. **离线交接层（`database.rs::close_for_handoff`）**：当 REPL 或单条命令正常退出时，调用可返回错误的 `close_for_handoff()`，在最后所有者状态确认日志屏障成功后才释放句柄。仅凭普通 Rust Drop 无法证明交接成功。
 
 注意这个分层中一条至关重要的依赖铁律：**下层永远不依赖上层**。`format/` 不知道 `Pager` 的存在；`storage/btree/` 只通过 `PageReader` 和 `PageWriter` 两个 trait 读写页面，完全不知道自己背后连的是纯内存测试桩、Rollback Journal 事务还是 WAL MVCC 快照。正是这种解耦，让我们能用同一套 B-Tree 代码从第 7 章一路跑到第 23 章而不推倒重来。
 
@@ -114,33 +114,32 @@ INSERT INTO users(id, name) VALUES (42, 'Alice');
 | 维度 | `mini-sqlite` Level 2 契约 |
 | :--- | :--- |
 | **物理页格式** | 固定 4096 字节页（`SUPPORTED_PAGE_SIZE = 4096`）、`reserved_space = 0`、UTF-8 编码、Schema Format 4、Table B+Tree（`0x0D`/`0x05`）、Index B-Tree（`0x0A`/`0x02`）、Overflow 溢出页链表、Freelist 空闲页链表（Trunk + Leaf） |
-| **互操作方式** | **离线双向交替读写**：主 `.db` 文件字节级遵循 SQLite 3 规范；事务侧车文件使用 `-mini-journal` 与 `-mini-wal` 命名空间，退出或执行 `.checkpoint` 时通过 `prepare_for_sqlite3()` 将全部已提交帧刷回主 `.db`，确保官方 `sqlite3` 打开即通过 `PRAGMA integrity_check;` |
+| **互操作方式** | **离线双向交替读写**：主 `.db` 文件字节级遵循 SQLite 3 规范；事务侧车文件使用 `-mini-journal` 与 `-mini-wal` 命名空间，成功执行显式交接屏障并关闭所有句柄后，才可让官方 `sqlite3` 访问主 `.db`；`.checkpoint` 或 Drop 本身不保证外部交接成功 |
 | **外部日志防护** | 打开 `.db` 时主动检查是否存在官方 SQLite 遗留的 `-wal`、`-shm`、`-journal` 侧车文件。一旦发现，立即拒绝打开并返回 `Error::ExternalJournalPresent`，防止在未 Checkpoint 的半成品主库上盲写导致数据损坏 |
 | **未支持特性** | 非 4096 字节页大小、非零 `reserved_space`、`WITHOUT ROWID`、`AUTOINCREMENT`、`auto_vacuum` / Pointer-Map、UTF-16 编码、触发器、视图、外键约束、表达式/部分索引。遇到上述合法但未支持的特性时，**必须明确返回 `Error::UnsupportedFeature`**，绝不误报 `Corrupt`，更绝不静默破坏原文件 |
 | **并发边界** | 单进程内支持**多读者并发 + 单写者串行**的 MVCC 快照隔离（基于 `parking_lot` 短临界区与 WAL + Snapshot Registry）；跨进程通过 OS 级 `flock(LOCK_EX | LOCK_NB)` 互斥，拒绝双进程同时打开同一文件 |
 
-来看一下 `src/database.rs` 中真正兑现 Level 2 交接契约的 `prepare_for_sqlite3` 实现，短短 11 行代码，却暗含着严格的并发安全防线：
+### 从“提交成功”到可确认的离线交接
+
+`COMMIT` 表示事务通过当前日志协议的持久化屏障，并不等于在 WAL 模式下已经把最新页写回主库。第四轮审查的后续反例表明，仅仅 `drop(db)` 后直接启动官方 SQLite，可能读到旧主库。
+
+配套最终引擎使用显式的 `Database::close_for_handoff(self) -> Result<()>` 约定。成功意味着最后一个所有者通过恢复状态检查、确认空回滚日志已同步、完成全部 WAL 帧的安全验证和 Truncate Checkpoint、同步主库与父目录，再释放所有相关句柄。存在其他会话、快照、未结束事务或 I/O 错误时拒绝，保留私有日志，由 mini-sqlite 恢复后重试。
 
 ```rust
-// src/database.rs
-/// Checkpoint and clean up internal sidecar files so the main `.db` file is ready for official `sqlite3`.
-/// Returns `Err(Error::DatabaseLocked)` if active readers still block a full Truncate Checkpoint!
-pub fn prepare_for_sqlite3(&self) -> Result<()> {
-    let res = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
-    if res.busy || res.log_frames > 0 {
-        return Err(Error::DatabaseLocked);
-    }
-    self.inner.main_db.sync()?;
-    if let Some(ref p) = self.inner.db_path {
-        let _ = sync_parent_dir(p);
-    }
+use mini_sqlite::Database;
+
+fn handoff(path: &std::path::Path) -> mini_sqlite::error::Result<()> {
+    let db = Database::open(path)?;
+    // 在这里执行自己的已提交操作。
+    db.close_for_handoff()?;
     Ok(())
 }
 ```
 
-请注意这里的关键细节：如果此时进程内还有未释放的 `WalReadSnapshot` 读快照挡住了 Truncate Checkpoint（导致 `res.busy == true` 或 `res.log_frames > 0`），`prepare_for_sqlite3` **绝不会强行覆盖主库**，而是老老实实返回 `Err(Error::DatabaseLocked)`。只有当 WAL 中所有已提交帧全部回写主库且日志清空后，才对主库和父目录执行 `sync`，真正做到“交到官方 `sqlite3` 手里的 `.db` 一定完整且自洽”。
+普通文件-backed 库的最后一个所有者析构会尝试 best-effort 清理，不能返回失败；自定义 Storage 则不隐式回写，方便真实模拟断电。特别注意：直接持有的 Storage 克隆亦须释放，任何时候不能同时用官方 SQLite 和 mini-sqlite 修改同一文件。
 
-同时，你也应该理解为什么要把侧车文件命名为 `-mini-journal` 和 `-mini-wal`，而不是直接冒充官方的 `-journal` 和 `-wal`。官方 SQLite 的 `-wal` 与 `-shm` 共享内存锁协议深度耦合了特定平台的 `fcntl` 字节范围锁、WAL-index 哈希表内存布局以及进程崩溃后的热恢复握手状态机。如果教学引擎冒充官方 `-wal` 文件名，一旦中途崩溃，官方 `sqlite3` 试图按自身协议去恢复教学引擎写出的半截日志，极易引发不可预测的损坏。采用独立侧车命名空间，同时在打开主库时严格拦截官方残留的 `-wal`/`-shm`/`-journal`，既让我们能够完整实现 Rollback Journal、WAL 帧校验、崩溃恢复与 Checkpoint 的全部核心算法，又在物理层面守住了“绝不破坏用户真实 SQLite 数据库”的安全红线。
+本书将侧车日志命名为 `-mini-journal` 和 `-mini-wal`，而不是冒充官方 `-journal` 和 `-wal`。SQLite 官方 WAL 与共享内存锁及进程级协调协议绑定，本书的单进程教学日志与这些格式不同。独立命名空间并拦截官方未关闭的侧车文件，避免误读官方日志；反过来，官方 SQLite 不会恢复本书的私有日志，所以必须遵守显式交接契约。
+
 
 ## `Database` 与 `Connection` 的双层会话模型
 
@@ -395,20 +394,20 @@ tempfile = "3.27"
 
 为了获得最佳学习体验，建议你采用**双窗口对照法**：左侧阅读本书章节，右侧打开 `mini-sqlite` 仓库与终端。
 
-仓库保留初版里程碑与 v2 教学分支的所有标签，并增加独立的 v3 教学分支与 24 个真实的章节代码版本。每章末尾的“阶段源码实验”对应阶段源码；后文引用的完整 SQL、日志、审核回归等综合实验在最终版本运行。不要把后续阶段的 API 强加到提前的标签。
+仓库保留初版里程碑与 v2、v3 教学分支的所有标签，并增加独立的 v4 教学分支与 24 个真实的章节代码版本。每章末尾的“阶段源码实验”对应阶段源码；后文引用的完整 SQL、日志、审核回归等综合实验在最终版本运行。不要把后续阶段的 API 强加到提前的标签。
 
 建议另建本地学习副本以免切换标签覆盖正在编辑的工程：
 
 ```bash
 git clone /path/to/mini-sqlite mini-sqlite-study
 cd mini-sqlite-study
-git switch --detach v3-ch01-hex-repl
+git switch --detach v4-ch01-hex-repl
 cargo test --offline --locked --test chapter_01
 # 读完第一章再进入第二章
-git switch --detach v3-ch02-header-types
+git switch --detach v4-ch02-header-types
 cargo test --offline --locked --test chapter_02
 # 最终完整引擎及综合实验
-git switch --detach v3-ch24-final
+git switch --detach v4-ch24-final
 ```
 
 下面是最终完整引擎的常用命令：

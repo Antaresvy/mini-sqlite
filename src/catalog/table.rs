@@ -1,3 +1,6 @@
+use crate::error::{Error, Result};
+use crate::types::Value;
+
 /// SQLite 3 column type affinity (`https://www.sqlite.org/datatype3.html#type_affinity`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeAffinity {
@@ -55,6 +58,39 @@ pub struct TableMeta {
 }
 
 impl TableMeta {
+    /// Decode a physical row against the current schema. SQLite ALTER TABLE
+    /// ADD COLUMN can append nullable columns without rewriting old records.
+    /// Non-NULL DEFAULT expressions are not supported by this catalog, so
+    /// absent nullable tail columns are logically NULL; never invent data.
+    pub fn materialize_row(&self, mut values: Vec<Value>) -> Result<Vec<Value>> {
+        if values.len() > self.columns.len() {
+            return Err(Error::Corrupt(format!(
+                "record in '{}' has {} values, but schema contains {} columns",
+                self.name,
+                values.len(),
+                self.columns.len()
+            )));
+        }
+        for (i, col) in self.columns.iter().enumerate() {
+            let physical = values.get(i);
+            if col.is_rowid_alias {
+                if !matches!(physical, Some(Value::Null)) {
+                    return Err(Error::Corrupt(format!(
+                        "record in '{}' lacks the NULL placeholder for rowid alias '{}'",
+                        self.name, col.name
+                    )));
+                }
+            } else if col.not_null && physical.is_none_or(Value::is_null) {
+                return Err(Error::Corrupt(format!(
+                    "record in '{}' has missing or NULL required column '{}'",
+                    self.name, col.name
+                )));
+            }
+        }
+        values.resize(self.columns.len(), Value::Null);
+        Ok(values)
+    }
+
     pub fn find_column(&self, col_name: &str) -> Option<(usize, &ColumnMeta)> {
         self.columns
             .iter()

@@ -44,9 +44,9 @@ pub struct Vm<'r, R: PageReader> {
 | `OpenReadTable { cursor, root_page }` | 在槽位 `cursor` 初始化 `VmCursor::Table` | 顺序 | 打开指向 `root_page` 的只读表游标，重置 `current = None, null_row = false` |
 | `OpenReadIndex { cursor, root_page, orders }` | 在槽位 `cursor` 初始化 `VmCursor::Index` | 顺序 | 打开只读索引游标，绑定各索引列的 `SortOrder`（`Asc`/`Desc`） |
 | `Close { cursor }` | 将 `cursors[cursor]` 置为 `VmCursor::Closed` | 顺序 | 释放游标槽位状态 |
-| `Rewind { cursor, jump_if_empty }` | 表游标定位至最小 `rowid` 并加载 `current` | 若表空则 `pc = jump_if_empty` | 清除 `null_row` 标志；用于全表扫描入口 |
+| `Rewind { cursor, jump_if_empty }` | 表游标定位至最小 `rowid`，按快照 schema 物化并加载 `current` | 若表空则 `pc = jump_if_empty` | 清除 `null_row` 标志；用于全表扫描入口 |
 | `Next { cursor, jump_to }` | 表游标前进至下一行并加载 `current` | 若有下一行则 `pc = jump_to` | 清除 `null_row` 标志；耗尽后落入下一条指令 |
-| `SeekRowid { cursor, rowid_reg, jump_if_missing }` | 读取 `r[rowid_reg]`（须为 `Value::Integer`），$O(\log N)$ 查找并加载 `current` | 非整数或未命中则 `pc = jump_if_missing` | 用于主键点查及二级索引回表（Index-to-Table Lookup） |
+| `SeekRowid { cursor, rowid_reg, jump_if_missing }` | 读取 `r[rowid_reg]`（须为 `Value::Integer`），$O(\log N)$ 查找后按快照 schema 物化并加载 `current` | 非整数或未命中则 `pc = jump_if_missing` | 用于主键点查及二级索引回表（Index-to-Table Lookup） |
 | `NullRow { cursor }` | 将表游标置为 `current = None, null_row = true` | 顺序 | `LEFT OUTER JOIN` 右表无匹配时生成全 `NULL` 补齐行 |
 
 ### 3. Index B-Tree 导航与键值提取（5 条）
@@ -125,11 +125,11 @@ pub struct DmlVm<'tx> {
 | `EvalInsertValue { column, expr }` | new_values | 求值绑定的 VALUES 表达式，写目标列 | 顺序 |
 | `EvalInsertDiscard { expr }` | 无 | 求值但不改变列槽位；重复普通目标采用首次值，rowid 别名目标采用末次值 | 顺序 |
 | `ApplyInsertAffinity { column }` | new_values、new_rowid | 类型亲和性、NOT NULL 检查；rowid 别名抽出整数并写 NULL 槽位 | 顺序 |
-| `ResolveInsertRowid` | new_rowid | 未指定主键时根据当前表最大 rowid 自动分配 | 顺序 |
-| `MaterializeSource` | source | 读出当前事务可见的全部表行 | 顺序 |
+| `ResolveInsertRowid` | new_rowid | 未指定主键时调用 allocate_table_rowid；空表 1，普通 max+1，饱和时最多 100 次随机正整数探测 | 顺序 |
+| `MaterializeSource` | source | 读出当前事务可见的物理 Record，按 TableMeta 验证并补齐 nullable 尾部 | 顺序 |
 | `NextSource { jump_if_done }` | source、current | 取出下一个原始行，初始化旧/新行 | 队列空时跳转到写阶段 |
 | `Filter { expr, jump_if_false }` | old | 用旧行求值 WHERE；仅 True 通过 | False/Unknown 时跳转 |
-| `EvalAssignment { column, expr }` | old、new_values、new_rowid | 在旧行作用域求 SET 右值，对新槽位执行约束检查 | 顺序 |
+| `EvalAssignment { column, expr }` | old、new_values、new_rowid | 同列只发射最后一次 SET 指令，在旧行作用域求右值，对最终新槽位执行约束检查 | 顺序 |
 | `StageMutation` | current、staged | 移动候选变更进入暂存队列 | 顺序 |
 | `NextStaged { jump_if_done }` | staged、current | 取出下一项已计算的变更候选 | 队列空时跳转至 Halt |
 | `MakeRecord` | record | 根据 new_values 生成符合 SQLite 格式的负载 | 顺序 |
@@ -308,7 +308,7 @@ pub enum Error {
 ### 3. 全序存储比较与关键语句边界语义
 
 - **全序存储比较（`ORDER BY` / `GROUP BY` / `DISTINCT` / Index B-Tree）**：严格遵循 `NULL < Numeric (i64/f64 精确混合序) < Text (BINARY 字节序) < Blob`，`NULL` 与 `NULL` 等价且在 `ASC` 下排最前（`NULLS FIRST`）。
-- **`INTEGER PRIMARY KEY` vs `INT PRIMARY KEY`**：前者是底层 `rowid` 的精确别名（磁盘 Record 该列存 `NULL`，插入 `NULL` 自动分配 `max_rowid + 1`，允许负数 `rowid`）；后者**不是** `rowid` 别名，按 Level 2 边界规范拒绝隐式 `autoindex` 创建以避免与官方 `sqlite3` 结构失配。
+- **`INTEGER PRIMARY KEY` vs `INT PRIMARY KEY`**：前者是底层 `rowid` 的精确别名（磁盘 Record 该列存 `NULL`，插入 `NULL` 自动分配 rowid，正常 max+1（允许负数与零），i64::MAX 饱和时执行有预算的随机空位探测）；后者**不是** `rowid` 别名，按 Level 2 边界规范拒绝隐式 `autoindex` 创建以避免与官方 `sqlite3` 结构失配。
 - **两阶段 `UPDATE` / `DELETE`**：先扫描收集所有目标 `rowid` 与新行快照，再脱离扫描游标执行 B-Tree 更新与二级索引维护，彻底免疫 `UPDATE t SET id = id + 10` 的万圣节问题；若中途发生键冲突，`StatementGuard` 整句 `ABORT`。
 - **`LEFT OUTER JOIN` 两阶段过滤**：先仅按 `ON` 连接条件匹配右表，无匹配时补齐一行右表全 `NULL`，随后再交由外层 `WHERE` 过滤。
 - **空表聚合不变量**：无 `GROUP BY` 时空输入表返回 1 行（`COUNT(*) = 0`, `COUNT(col) = 0`, `SUM/AVG/MIN/MAX = NULL`）；有 `GROUP BY` 时空输入表返回 0 行。

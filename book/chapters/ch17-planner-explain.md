@@ -603,12 +603,12 @@ fn index_must_preserve_affinity() {
 3. **思考题（为什么 `WHERE v = 'abc'` 在 `v INTEGER` 上要小心处理）**：假设 `t(v INTEGER)` 中有一行合法插入的文本 `'abc'`（SQLite 动态类型允许 `INTEGER` 列存放无法转成整数的字符串）。执行 `SELECT v FROM t WHERE v = 'abc'` 时，`apply_affinity(Text("abc"), TypeAffinity::Integer)` 会返回什么？此时走 `IndexScan` 能正确命中这行吗？请结合 `src/sql/affinity.rs` 推演验证。
 4. **思考题（何时不该走索引）**：假设表 `t` 有 10 万行，`v` 列只有 `0` 和 `1` 两个值各占 5 万行。执行 `SELECT * FROM t WHERE v = 1` 时，我们的规则优化器依然会选择 `IndexScan`。请分析在这种高选择率（50% 命中）场景下，`IndexScan` 的随机回表 I/O 为什么可能比全表扫描更慢，以及基于统计信息（如 SQLite 的 `ANALYZE` / `sqlite_stat1`）的代价优化器（CBO）会如何做出不同选择。
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch17-planner-explain`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch17-planner-explain`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch17-planner-explain
+git switch --detach v4-ch17-planner-explain
 cargo test --offline --locked --test chapter_17
 ```
 
@@ -636,6 +636,24 @@ fn plan_to_real_vm() {
     let mut vm = Vm::new(p, &reader);
     assert_eq!(vm.run().unwrap().to_sqlite_list(), "7");
 }
+
+#[test]
+fn real_vm_materializes_old_short_records_with_snapshot_schema() {
+    use mini_sqlite::storage::FileStorage;
+    use std::process::Command;
+    let f = tempfile::NamedTempFile::new().unwrap();
+    assert!(Command::new("sqlite3").arg(f.path()).arg("CREATE TABLE t(a INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); ALTER TABLE t ADD COLUMN b TEXT; INSERT INTO t VALUES(2,'present')").status().unwrap().success());
+    let reader = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&reader).unwrap();
+    let Statement::Select(q) = parse_one_statement("SELECT a,b FROM t").unwrap() else {
+        panic!()
+    };
+    let bound = bind_select(&cat, &q).unwrap();
+    let plan = build_physical_plan(&cat, &bound);
+    let program = compile_plan_to_bytecode(&plan, bound.tables.len());
+    let mut vm = Vm::new(program, &reader);
+    assert_eq!(vm.run().unwrap().to_sqlite_list(), "1|NULL\n2|present");
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

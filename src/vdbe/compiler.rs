@@ -1,8 +1,10 @@
-use crate::catalog::SortOrder;
+use std::collections::BTreeMap;
+
+use crate::catalog::{SortOrder, TableMeta};
 use crate::planner::physical::{IndexRangeBound, PhysicalPlan};
 use crate::sql::ast::JoinKind;
 use crate::sql::binder::BoundExpr;
-use crate::types::Value;
+use crate::types::{PageId, Value};
 use crate::vdbe::opcode::Opcode;
 
 /// Compiled VDBE program ready for `Vm::step()` / `Vm::run()` AND `EXPLAIN`.
@@ -11,12 +13,16 @@ pub struct CompiledProgram {
     pub columns: Vec<String>,
     pub ops: Vec<Opcode>,
     pub num_registers: usize,
+    /// Snapshot schema for each table root opened by this program, so physical
+    /// short records can be interpreted safely without consulting another epoch.
+    pub table_schemas: BTreeMap<PageId, TableMeta>,
 }
 
 /// Compile a `PhysicalPlan` into an executable linear VDBE bytecode program (`Vec<Opcode>`).
 pub fn compile_plan_to_bytecode(plan: &PhysicalPlan, scope_count: usize) -> CompiledProgram {
     let mut c = Compiler {
         ops: Vec::new(),
+        table_schemas: BTreeMap::new(),
         next_reg: 1,
         next_cursor: 0,
         next_sorter: 0,
@@ -36,11 +42,13 @@ pub fn compile_plan_to_bytecode(plan: &PhysicalPlan, scope_count: usize) -> Comp
         columns: c.columns,
         ops: c.ops,
         num_registers: c.next_reg,
+        table_schemas: c.table_schemas,
     }
 }
 
 struct Compiler {
     ops: Vec<Opcode>,
+    table_schemas: BTreeMap<PageId, TableMeta>,
     next_reg: usize,
     next_cursor: usize,
     next_sorter: usize,
@@ -56,6 +64,14 @@ impl Compiler {
         let addr = self.ops.len();
         self.ops.push(op);
         addr
+    }
+
+    fn emit_open_read_table(&mut self, cursor: usize, table: &TableMeta) {
+        self.table_schemas.insert(table.root_page, table.clone());
+        self.emit(Opcode::OpenReadTable {
+            cursor,
+            root_page: table.root_page,
+        });
     }
 
     fn alloc_reg(&mut self) -> usize {
@@ -417,10 +433,7 @@ impl Compiler {
             } => {
                 let cur = self.alloc_cursor();
                 self.scope_cursors[*scope_idx] = Some(cur);
-                self.emit(Opcode::OpenReadTable {
-                    cursor: cur,
-                    root_page: table.root_page,
-                });
+                self.emit_open_read_table(cur, table);
                 let rewind_addr = self.emit(Opcode::Rewind {
                     cursor: cur,
                     jump_if_empty: 0,
@@ -446,10 +459,7 @@ impl Compiler {
                 let cur = self.alloc_cursor();
                 self.scope_cursors[*scope_idx] = Some(cur);
                 let r_key = self.alloc_reg();
-                self.emit(Opcode::OpenReadTable {
-                    cursor: cur,
-                    root_page: table.root_page,
-                });
+                self.emit_open_read_table(cur, table);
                 self.emit(Opcode::LoadConst {
                     dest_reg: r_key,
                     value: target_rowid.clone(),
@@ -483,10 +493,7 @@ impl Compiler {
                     root_page: index.root_page,
                     orders,
                 });
-                self.emit(Opcode::OpenReadTable {
-                    cursor: tbl_cur,
-                    root_page: table.root_page,
-                });
+                self.emit_open_read_table(tbl_cur, table);
 
                 let key_reg = self.alloc_reg();
                 let cur_col_reg = self.alloc_reg();
@@ -680,10 +687,7 @@ impl Compiler {
                     root_page: right_index.root_page,
                     orders,
                 });
-                self.emit(Opcode::OpenReadTable {
-                    cursor: tbl_cur,
-                    root_page: right_table.root_page,
-                });
+                self.emit_open_read_table(tbl_cur, right_table);
 
                 let matched_reg = self.alloc_reg();
                 let key_reg = self.alloc_reg();

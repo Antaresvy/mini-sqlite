@@ -29,10 +29,12 @@ struct FaultInner {
     write_count: usize,
     sync_count: usize,
     read_count: usize,
+    len_count: usize,
     set_len_count: usize,
     fail_on_write: Option<usize>,
     fail_on_sync: Option<usize>,
     fail_on_read: Option<usize>,
+    fail_on_len: Option<usize>,
     fail_on_set_len: Option<usize>,
 }
 
@@ -43,6 +45,7 @@ pub fn simulate_power_loss(&self) {
     g.fail_on_write = None;
     g.fail_on_sync = None;
     g.fail_on_read = None;
+    g.fail_on_len = None;
     g.fail_on_set_len = None;
 }
 
@@ -60,6 +63,7 @@ pub fn simulate_torn_write_and_power_loss(&self, offset: usize, persisted_bytes:
     g.fail_on_write = None;
     g.fail_on_sync = None;
     g.fail_on_read = None;
+    g.fail_on_len = None;
     g.fail_on_set_len = None;
 }
 
@@ -67,6 +71,12 @@ pub fn set_fail_on_read(&self, nth: Option<usize>) {
     let mut g = self.inner.lock();
     g.read_count = 0;
     g.fail_on_read = nth;
+}
+
+pub fn set_fail_on_len(&self, nth: Option<usize>) {
+    let mut g = self.inner.lock();
+    g.len_count = 0;
+    g.fail_on_len = nth;
 }
 
 pub fn set_fail_on_set_len(&self, nth: Option<usize>) {
@@ -80,7 +90,7 @@ pub fn set_fail_on_set_len(&self, nth: Option<usize>) {
 - `write_at()` 和 `set_len()` 只改 `volatile`（模拟 OS Page Cache）；
 - `sync()` 才把 `volatile` 复制到 `durable`（模拟 `fsync` 落盘）；
 - `simulate_power_loss()` 把 `volatile` 瞬间覆写回 `durable`——所有未 `sync` 的写入立刻蒸发！
-- `set_fail_on_write(Some(n))` 、`set_fail_on_sync(Some(n))`、`set_fail_on_read(Some(n))`、`set_fail_on_set_len(Some(n))` 可以在精确的第 `n` 次磁盘写、刷盘、读或长度调整时注入 `io::Error`，精准打击协议中的任意一步！
+- `set_fail_on_write(Some(n))` 、`set_fail_on_sync(Some(n))`、`set_fail_on_read(Some(n))`、`set_fail_on_len(Some(n))`、`set_fail_on_set_len(Some(n))` 可以在精确的第 `n` 次磁盘写、刷盘、读、长度查询或长度调整时注入 `io::Error`，精准打击协议中的任意一步！
 
 ---
 
@@ -99,11 +109,11 @@ pub fn set_fail_on_set_len(&self, nth: Option<usize>) {
 | **Step 1-3** | 在内存 `WriteTransaction` 中收集所有既有页的首次修改前镜像 `original_pages` | 主 `.db` 与日志均未动 → **完整旧状态** |
 | **Step 4 (实现 Step 1)** | 截断 `<db>-mini-journal`，在偏移 `0` 写入 24 字节全零占位头，依次写入每条 `(page_id, crc32, 4096B orig)` 记录 | 日志头全零（非 Hot）→ 恢复器忽略日志并清零 → **完整旧状态** |
 | **Step 5 (实现 Step 2)** | **第 1 道屏障：`journal.sync()`**（确保全部原始备份记录落盘） | 日志头仍全零 → 忽略日志 → **完整旧状态** |
-| **Step 6 (实现 Step 3)** | 在偏移 `0` 写入正式的 24 字节 `MSJRN001` 魔数头（含 `page_count`、`orig_db_pages`、头部 CRC32） | 若头撕裂，CRC 校验失败 → 忽略日志 → **完整旧状态** |
+| **Step 6 (实现 Step 3)** | 在偏移 `0` 写入正式的 24 字节 `MSJRN001` 魔数头（含 `page_count`、`orig_db_pages`、头部 CRC32） | 若仅留下旧版测试支持的短初始头，可清理；完整非零坏头不能证明未曾热，报错保留日志 |
 | **Step 7 (实现 Step 4)** | **第 2 道屏障：`journal.sync()`** —— **跨过 Hot-Journal 点！** | 从此刻起日志“变热”！重启后校验通过 → 重放全部原页 → **完整旧状态** |
 | **Step 8-9 (实现 Step 5)** | 将所有 `dirty_pages` 写入主 `.db`，并按 `new_db_pages * 4096` 调整主文件长度 | 主 `.db` 处于撕裂半写状态，但 Hot Journal 完好 → 重启后重放原页并截断回 `orig_db_pages` → **完整旧状态** |
 | **Step 10 (实现 Step 6)** | **第 3 道屏障：`main_db.sync()`** —— **主库新状态已完全持久化！** | 此时若在清日志前断电，Hot Journal 仍在 → 重启后仍安全回滚至旧状态（提交尚未返回 `Ok` 给用户，回滚完全合法！） |
-| **Step 11 (实现 Step 7)** | 清零日志头、截断日志为 0 字节 + 第 4 道屏障 `journal.sync()`；随后尝试同步父目录 | 日志失效 → **正式跨过 Commit Point，永久保持完整新状态！** |
+| **Step 11 (实现 Step 7)** | 清零日志头、截断日志为 0 字节 + 第 4 道屏障 `journal.sync()`；侧车文件名已在文件打开时持久化 | 日志失效 → **正式跨过 Commit Point，永久保持完整新状态！** |
 
 > **💡 SQLite 内核揭秘：为什么必须有“两步写头 + 两次 `journal.sync()`”？**
 > 很多初学者会问：“能不能把魔数头和所有原始页一次性写进日志，只调一次 `journal.sync()`？”
@@ -161,7 +171,7 @@ fn reject_external_sqlite_sidecars(db_path: &Path) -> Result<()> {
 }
 ```
 
-而在新建侧车文件或完成提交流程后，还需要调用 `sync_parent_dir` 持久化父目录项，防止断电后新创建的日志文件在目录树中“消失”：
+在文件模式打开主库和侧车文件后、开始任何事务或恢复前，必须调用并检查 `sync_parent_dir` 持久化父目录项，防止断电后新创建的日志文件在目录树中“消失”：
 
 ```rust
 // src/storage/io.rs
@@ -172,15 +182,14 @@ pub fn sync_parent_dir(file_path: &Path) -> Result<()> {
         } else {
             parent
         };
-        if let Ok(dir) = File::open(dir_path) {
-            let _ = dir.sync_all();
-        }
+        let dir = File::open(dir_path)?;
+        dir.sync_all()?;
     }
     Ok(())
 }
 ```
 
-使用独立扩展名可以 100% 避免官方 `sqlite3` 误解析我们的 `MSJRN001` 私有日志头，而在正常提交或调用 `prepare_for_sqlite3()` 后，主 `.db` 文件本身与官方 `sqlite3` 达到 **Level-2 离线双向字节级兼容**！
+独立扩展名避免把私有 `MSJRN001` 日志误当作官方日志。也正因为官方 sqlite3 不会回放它，不能在内部日志未完成清理时直接交接。成功执行显式 `close_for_handoff()`（或成功准备并关闭所有 mini-sqlite 句柄）后，主库才供官方 SQLite 离线访问。普通文件句柄析构仅尽力交接，不提供强确认。
 
 ---
 
@@ -223,6 +232,58 @@ pub fn commit_with_rollback_journal(
     dirty_pages: &BTreeMap<PageId, Arc<PageBuf>>,
     new_db_pages: u32,
 ) -> Result<()> {
+    commit_with_rollback_journal_staged(
+        main_db,
+        journal,
+        orig_db_pages,
+        original_pages,
+        dirty_pages,
+        new_db_pages,
+    )
+    .map_err(RollbackCommitFailure::into_error)
+}
+
+/// Distinguish failures where a newly prepared journal can still be safely
+/// recovered from failures where durable invalidation is not known.
+#[derive(Debug)]
+pub(crate) enum RollbackCommitFailure {
+    BeforeInvalidation(Error),
+    RequiresRecovery(Error),
+}
+
+impl RollbackCommitFailure {
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::BeforeInvalidation(error) | Self::RequiresRecovery(error) => error,
+        }
+    }
+}
+
+impl From<Error> for RollbackCommitFailure {
+    fn from(error: Error) -> Self {
+        Self::BeforeInvalidation(error)
+    }
+}
+
+pub(crate) fn commit_with_rollback_journal_staged(
+    main_db: &dyn Storage,
+    journal: &dyn Storage,
+    orig_db_pages: u32,
+    original_pages: &BTreeMap<PageId, Arc<PageBuf>>,
+    dirty_pages: &BTreeMap<PageId, Arc<PageBuf>>,
+    new_db_pages: u32,
+) -> std::result::Result<(), RollbackCommitFailure> {
+    // Never overwrite previous recovery evidence. A Ready database should
+    // have a durably empty journal from open/recovery or the previous commit.
+    if journal
+        .len()
+        .map_err(RollbackCommitFailure::RequiresRecovery)?
+        != 0
+    {
+        return Err(RollbackCommitFailure::RequiresRecovery(Error::Transaction(
+            "rollback journal is not empty; recovery required before commit".into(),
+        )));
+    }
     // Step 1: Write placeholder zeroed header (not yet hot) + all original page records.
     journal.set_len(0)?;
     let zeros = [0u8; JOURNAL_HEADER_SIZE];
@@ -265,15 +326,22 @@ pub fn commit_with_rollback_journal(
     // Step 6: Sync main `.db` so new state is durable BEFORE invalidating journal.
     main_db.sync()?;
 
-    // Step 7: Invalidate journal by zeroing & truncating + sync.
-    journal.write_at(0, &zeros)?;
-    journal.set_len(0)?;
-    journal.sync()?;
+    // Step 7: Invalidate the journal only after the new main image is durable.
+    // If any invalidation operation fails, volatile header/length can appear
+    // clear while the old HOT journal is still durable. Do not run online
+    // recovery on that ambiguous view or allow another transaction.
+    invalidate_journal(journal).map_err(RollbackCommitFailure::RequiresRecovery)?;
     Ok(())
+}
+
+fn invalidate_journal(journal: &dyn Storage) -> Result<()> {
+    journal.write_at(0, &[0u8; JOURNAL_HEADER_SIZE])?;
+    journal.set_len(0)?;
+    journal.sync()
 }
 ```
 
-请注意第 42 行的细节：`if pid.get() > orig_db_pages { continue; }`。如果本事务扩展了新页（例如原库只有 3 页，本事务新分配了 Page 4），Page 4 在事务前根本不存在，因此**不需要**写入原始页镜像；一旦回滚，只需 `main_db.set_len(orig_db_pages * 4096)` 直接截断回 3 页，Page 4 自然消失得无影无踪！
+请注意备份写入循环中的细节：`if pid.get() > orig_db_pages { continue; }`。如果本事务扩展了新页（例如原库只有 3 页，本事务新分配了 Page 4），Page 4 在事务前根本不存在，因此**不需要**写入原始页镜像；一旦回滚，只需 `main_db.set_len(orig_db_pages * 4096)` 直接截断回 3 页，Page 4 自然消失得无影无踪！
 
 头部编解码与逐页 CRC32 校验函数同样精炼透明：
 
@@ -292,7 +360,7 @@ fn encode_journal_header(page_count: u32, orig_db_pages: u32) -> [u8; JOURNAL_HE
 }
 
 fn decode_journal_header(h: &[u8; JOURNAL_HEADER_SIZE]) -> Option<(u32, u32)> {
-    if &h[0..8] != JOURNAL_MAGIC {
+    if &h[0..8] != JOURNAL_MAGIC || h[20..24] != [0; 4] {
         return None;
     }
     let stored_crc = u32::from_be_bytes([h[16], h[17], h[18], h[19]]);
@@ -327,33 +395,47 @@ fn crc32_page(pid: PageId, page: &PageBuf) -> u32 {
 pub fn recover_hot_journal(main_db: &dyn Storage, journal: &dyn Storage) -> Result<bool> {
     let jlen = journal.len()?;
     if jlen < JOURNAL_HEADER_SIZE as u64 {
+        // Supported interrupted first-header case. There is no complete HOT
+        // header to validate; a short initial journal never authorizes main
+        // writes in this protocol. External truncation below header size is
+        // not detectable by the format (the legacy short-header test relies
+        // on this startup recovery policy).
         if jlen > 0 {
             journal.set_len(0)?;
-            journal.sync()?;
         }
+        // Even a zero *volatile* length must be synced before accepting a
+        // new Ready handle: failed final invalidation may have left an old
+        // HOT image on durable storage.
+        journal.sync()?;
         return Ok(false);
     }
 
     let mut hdr = [0u8; JOURNAL_HEADER_SIZE];
     journal.read_at(0, &mut hdr)?;
-    let Some((page_count, orig_db_pages)) = decode_journal_header(&hdr) else {
-        // Invalid/zeroed/torn header => journal never crossed step 4 (Hot-Journal point).
-        journal.set_len(0)?;
-        journal.sync()?;
-        return Ok(false);
-    };
-
-    let expected_len =
-        (JOURNAL_HEADER_SIZE as u64) + (page_count as u64) * (JOURNAL_RECORD_SIZE as u64);
-    if jlen < expected_len {
-        // Truncated journal body => ignore safely.
+    if hdr == [0u8; JOURNAL_HEADER_SIZE] {
+        // A zero placeholder was never hot, or was invalidated after
+        // syncing main. In either case establish durable emptiness.
         journal.set_len(0)?;
         journal.sync()?;
         return Ok(false);
     }
+    let (page_count, orig_db_pages) = decode_journal_header(&hdr).ok_or_else(|| {
+        Error::Corrupt("ambiguous nonzero rollback journal header; preserving journal".into())
+    })?;
+
+    let expected_len =
+        (JOURNAL_HEADER_SIZE as u64) + (page_count as u64) * (JOURNAL_RECORD_SIZE as u64);
+    if jlen != expected_len || orig_db_pages == 0 || page_count > orig_db_pages {
+        // A valid HOT header proves main writes may already have occurred.
+        // Missing records (or impossible metadata) are not a cold journal.
+        return Err(Error::Corrupt(format!(
+            "inconsistent HOT rollback journal: length {jlen}, expected {expected_len}, records {page_count}, original pages {orig_db_pages}; preserving journal"
+        )));
+    }
 
     // Validate ALL records' CRC32 checksums before modifying main `.db` (idempotent recovery).
     let mut verified_pages: Vec<(PageId, PageBuf)> = Vec::with_capacity(page_count as usize);
+    let mut seen = BTreeSet::new();
     let mut offset = JOURNAL_HEADER_SIZE as u64;
     for _ in 0..page_count {
         let mut rec = vec![0u8; JOURNAL_RECORD_SIZE];
@@ -363,6 +445,11 @@ pub fn recover_hot_journal(main_db: &dyn Storage, journal: &dyn Storage) -> Resu
         let raw_pid = u32::from_be_bytes([rec[0], rec[1], rec[2], rec[3]]);
         let stored_crc = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]);
         let pid = PageId::try_from_u32(raw_pid, "rollback journal record")?;
+        if pid.get() > orig_db_pages || !seen.insert(pid) {
+            return Err(Error::Corrupt(format!(
+                "invalid or duplicate rollback journal page {pid}; preserving journal"
+            )));
+        }
         let mut page = [0u8; PAGE_SIZE];
         page.copy_from_slice(&rec[8..8 + PAGE_SIZE]);
         if crc32_page(pid, &page) != stored_crc {
@@ -373,6 +460,22 @@ pub fn recover_hot_journal(main_db: &dyn Storage, journal: &dyn Storage) -> Resu
         verified_pages.push((pid, page));
     }
 
+    // Never synthesize missing original pages by extending with zeroes.
+    // Any incomplete physical suffix must be represented in the backup.
+    let physical_pages = main_db.len()? / PAGE_SIZE as u64;
+    if physical_pages < u64::from(orig_db_pages) {
+        let covered = seen
+            .iter()
+            .filter(|pid| u64::from(pid.get()) > physical_pages)
+            .count();
+        let missing = u64::from(orig_db_pages) - physical_pages;
+        if covered as u64 != missing {
+            return Err(Error::Corrupt(
+                "HOT rollback journal does not cover missing original main pages; preserving journal".into()
+            ));
+        }
+    }
+
     // Replay original page images back onto main `.db`.
     for (pid, page) in &verified_pages {
         main_db.write_at(pid.file_offset(PAGE_SIZE), page)?;
@@ -381,24 +484,21 @@ pub fn recover_hot_journal(main_db: &dyn Storage, journal: &dyn Storage) -> Resu
     main_db.sync()?;
 
     // Cleanly invalidate journal only AFTER main `.db` is synced.
-    let zeros = [0u8; JOURNAL_HEADER_SIZE];
-    journal.write_at(0, &zeros)?;
-    journal.set_len(0)?;
-    journal.sync()?;
+    invalidate_journal(journal)?;
     Ok(true)
 }
 ```
 
 为什么称这段恢复逻辑是**完全幂等（Idempotent）**的？
 - **先全量校验、后落盘修改**：在往 `main_db` 写任何一个字节之前，先把所有 `page_count` 条记录读出并逐条核对 `crc32_page(pid, &page)`。
-- **支持 Double Crash（恢复途中二次断电）**：假设重放完前 2 页时突然再次拔掉电源！因为第 144 行的“清零日志头 + 截断日志”位于 `main_db.sync()` **之后**，所以此时磁盘上的 Hot Journal 依然原封不动。第 3 次重启时，`recover_hot_journal` 会再次把全部原始页重新覆盖一遍并 `sync()`，结果与只崩溃一次分毫不差！
+- **支持 Double Crash（恢复途中二次断电）**：假设重放完前 2 页时突然再次拔掉电源！因为“清零日志头 + 截断日志”位于 `main_db.sync()` **之后**，所以此时磁盘上的 Hot Journal 依然原封不动。第 3 次重启时，`recover_hot_journal` 会再次把全部原始页重新覆盖一遍并 `sync()`，结果与只崩溃一次分毫不差！
 
 为了把所有崩溃窗口一网打尽，请逐行核对下面这张 **Rollback Journal 全生命周期崩溃矩阵**：
 
 | 崩溃时刻 | `main_db` 磁盘状态 | `-mini-journal` 磁盘状态 | 重启后 `recover_hot_journal` 动作 | 最终结果 |
 | :--- | :--- | :--- | :--- | :---: |
-| Step 1~2 期间 | 完整旧状态 | 零头 + 残缺/完整原页 | 头部全零 → `decode_journal_header == None` → 清零截断 | **完整旧状态** |
-| Step 3~4 期间 | 完整旧状态 | 头撕裂或未落盘 | 头 CRC 失败 → 清零截断（若恰好完整落盘则重放原页） | **完整旧状态** |
+| Step 1~2 期间 | 完整旧状态 | 零头 + 残缺/完整原页 | 头部全零 → 证明为未激活占位或已失效头 → 清理日志并 sync | **完整旧状态** |
+| Step 3~4 期间 | 完整旧状态 | 头撕裂或未落盘 | 非空短初始头（兼容历史测试）可以清理；完整异常非零头报损坏保留，完整有效头才重放 | 完整旧状态或明确拒绝打开 |
 | Step 5 写脏页中途 | **撕裂/半写状态** | **完整 Hot Journal** | 校验全部记录 CRC → 逐页覆写原页 → 截断至 `orig_db_pages` → `sync` → 清日志 | **完整旧状态** |
 | Step 6 与 Step 7 之间 | 完整新状态 | **完整 Hot Journal** | 重放原页回滚到旧状态（因 `COMMIT` 尚未返回 `Ok`，合法！） | **完整旧状态** |
 | 恢复重放途中（Double Crash） | 部分原页 + 部分新页 | **Hot Journal 仍完好！** | 再次重放全部原页 → `sync` → 清日志（**完全幂等**） | **完整旧状态** |
@@ -467,7 +567,7 @@ fn aborted_multi_page_commit_must_not_leak_into_next_transaction() {
 看看 `src/database.rs` 中修复后的 `commit_write_tx`：
 
 ```rust
-// src/database.rs（真实提交路径）
+// src/database.rs
 fn commit_write_tx(
     &self,
     tx: &mut WriteTransaction,
@@ -489,7 +589,7 @@ fn commit_write_tx(
             // rollback mode cannot overwrite the main DB while another
             // session still reads its old page versions.
             let _commit_guard = self.inner.wal.lock_main_db_for_commit()?;
-            let res = commit_with_rollback_journal(
+            let res = commit_with_rollback_journal_staged(
                 self.inner.main_db.as_ref(),
                 self.inner.journal_storage.as_ref(),
                 tx.orig_db_pages(),
@@ -497,25 +597,35 @@ fn commit_write_tx(
                 &dirty,
                 tx.header.db_size_pages,
             );
-            if let Err(commit_err) = res {
-                // P0-3 fix: rollback partial main_db writes immediately via Hot Journal,
-                // invalidate clean cache, or lock connection in RecoveryRequired state!
+            if let Err(failure) = res {
                 self.inner.main_cache.clear();
-                match recover_hot_journal(
-                    self.inner.main_db.as_ref(),
-                    self.inner.journal_storage.as_ref(),
-                ) {
-                    Ok(_) => {
-                        let len = self.inner.main_db.len().unwrap_or(PAGE_SIZE as u64);
-                        self.inner
-                            .wal
-                            .sync_main_db_pages((len / PAGE_SIZE as u64) as u32);
-                    }
-                    Err(_) => {
-                        *self.inner.db_state.lock() = DatabaseState::RecoveryRequired;
-                    }
+                // Recover a failed data-write phase if possible, but never
+                // infer durability from a volatile empty journal after
+                // the final invalidation barrier failed.
+                let recovered = match &failure {
+                    RollbackCommitFailure::BeforeInvalidation(_) => recover_hot_journal(
+                        self.inner.main_db.as_ref(),
+                        self.inner.journal_storage.as_ref(),
+                    )
+                    .and_then(|_| {
+                        let len = self.inner.main_db.len()?;
+                        if len == 0 || len % PAGE_SIZE as u64 != 0 {
+                            return Err(Error::Corrupt("invalid recovered main length".into()));
+                        }
+                        let pages = u32::try_from(len / PAGE_SIZE as u64).map_err(|_| {
+                            Error::Corrupt("recovered page count exceeds u32".into())
+                        })?;
+                        self.inner.wal.sync_main_db_pages(pages);
+                        Ok(())
+                    }),
+                    RollbackCommitFailure::RequiresRecovery(_) => Err(Error::Transaction(
+                        "ambiguous journal invalidation; reopen to resolve".into(),
+                    )),
+                };
+                if recovered.is_err() {
+                    *self.inner.db_state.lock() = DatabaseState::RecoveryRequired;
                 }
-                return Err(commit_err);
+                return Err(failure.into_error());
             }
             for (&pid, buf) in &dirty {
                 if pid.get() <= tx.header.db_size_pages {
@@ -528,9 +638,9 @@ fn commit_write_tx(
             self.inner
                 .committed_version
                 .fetch_add(1, AtomicOrdering::SeqCst);
-            if let Some(ref p) = self.inner.db_path {
-                let _ = sync_parent_dir(p);
-            }
+            // File-backed open already durably established the main
+            // and sidecar names. The commit protocol synchronizes their
+            // file contents before returning success.
             Ok(())
         }
         JournalMode::Wal => {
@@ -547,6 +657,11 @@ fn commit_write_tx(
 }
 
 pub fn begin_read_snapshot(&self) -> Result<WalReadSnapshot> {
+    if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+        return Err(Error::Transaction(
+            "database is in RecoveryRequired state; reopen before reading".into(),
+        ));
+    }
     let snapshot = self.inner.wal.begin_read()?;
     // Check after registration, so a rollback writer cannot poison the
     // database between this check and acquiring a snapshot (its commit
@@ -562,11 +677,40 @@ pub fn begin_read_snapshot(&self) -> Result<WalReadSnapshot> {
 ```
 
 这两道保险丝把漏洞彻底焊死：
-1. **第一道保险（在线立即恢复）**：一旦 `commit_with_rollback_journal` 返回 `Err`，先清空 `main_cache`（防止内存缓存残留脏/陈旧页），立刻调用 `recover_hot_journal` 把主 `.db` 复原到事务前状态，并把 `wal` 中的主库页数同步回原值。
-2. **第二道保险（熔断锁定）**：如果连在线 `recover_hot_journal` 也因磁盘持续故障而失败，立刻把 `db_state` 置为 `DatabaseState::RecoveryRequired`！此后禁止创建新读取快照、写入、日志模式切换、Checkpoint 与对外交接，绝不允许新事务覆盖尚未回放的 Hot Journal，或 SELECT 读取可能不一致的半写主库，直到用户重新打开数据库完成恢复！
+1. **第一道保险（按阶段恢复）**：`BeforeInvalidation` 失败清空缓存并尝试在线恢复；恢复必须包括成功同步主库与日志清理屏障，再验证实际主库长度。最终日志失效阶段失败、或遇到已有非空日志，属于 `RequiresRecovery`，直接关闭操作权限，不能拿当前易失的空日志当持久化证据。
+2. **第二道保险（熔断锁定）**：如果在线恢复失败，或者进入 `RequiresRecovery` 失败分支，立刻把 `db_state` 置为 `DatabaseState::RecoveryRequired`！此后禁止创建新读取快照、写入、日志模式切换、Checkpoint 与对外交接，绝不允许新事务覆盖尚未回放的 Hot Journal，或 SELECT 读取可能不一致的半写主库，直到用户重新打开数据库完成恢复！
 
-> **🦀 Rust 惯用法与避坑：为什么 `commit_err` 要原样返回给调用者？**
-> 即使在线 `recover_hot_journal` 成功把磁盘恢复干净了，`commit_write_tx` 依然必须 `return Err(commit_err)`——因为刚才调用未能得到成功的持久化确认。尤其是最后一次日志同步报错，可能出现旧状态或新状态两种恢复结果，调用者应重开核验，而不能无条件重放非幂等业务操作。如果吞掉了 `commit_err` 返回 `Ok(())`，调用方会误以为 `UPDATE a, b` 已经提交了。
+> **🦀 Rust 惯用法与避坑：为什么原提交错误必须返回给调用者？**
+> 即使在线 `recover_hot_journal` 成功把磁盘恢复干净了，`commit_write_tx` 依然通过 `failure.into_error()` 返回原错误——因为刚才调用未能得到成功的持久化确认。尤其是最后一次日志同步报错，可能出现旧状态或新状态两种恢复结果，调用者应重开核验，而不能无条件重放非幂等业务操作。如果吞掉了 `commit_err` 返回 `Ok(())`，调用方会误以为 `UPDATE a, b` 已经提交了。
+
+### 第五轮审核反例：易失空日志并不等价于已持久提交
+
+审查版本曾经存在如下跨协议时间线：
+
+1. Rollback Journal 的旧页镜像已落盘，主库的新值 1 也已同步。
+2. 最后的零头写与 `set_len(0)` 成功，但最后一次 `journal.sync()` 失败。此时进程能读到的日志长度为 0，磁盘上的旧 **HOT Journal** 却仍然存在。
+3. 旧失败处理把 `recover_hot_journal` 返回的“当前日志为空”误判为恢复成功，连接继续可写，甚至允许切到 WAL。
+4. WAL 中的后续值 2 提交成功、完成 Checkpoint；断电时旧持久日志重新出现。
+5. 重启先回滚旧日志，把已经确认的后续值 2 还原成更旧的 0。这是一笔失败的事务跨越日志模式，破坏未来已确认事务的持久性。
+
+这次修复没有简单地把同一个 `sync` 重试后当作所有情况成功，而是区分失败阶段。最终失效步骤的写零头、截断或 sync 任一报错，数据库进入 `RecoveryRequired`，即使 `len() == 0` 也不能继续 SELECT、DML、COMMIT、PRAGMA 切模式、Checkpoint 或交接。必须销毁旧句柄再完成新的恢复流程：
+
+| 观察到的状态 | 新打开的处理 | 能看到的值 |
+| :--- | :--- | :--- |
+| 断电后仍有完整 HOT Journal | 校验全部记录、回写旧页、sync 主库、sync 日志失效 | 旧的已确认状态 |
+| 未断电直接重开，日志易失长度已为 0 | 必须先成功 sync 空日志，失败停止打开，可继续重试 | 主库已完整同步的新状态 |
+| 日志头全零、体仍存在 | 清理并同步日志（主库在零头前已同步，或原本只是占位） | 整体旧或新，不能是半笔交易 |
+| 有效 HOT 头、体长不符或 CRC 错误 | 保留主库与日志，报 `Error::Corrupt` | 不允许暴露可能只提交一半的主库 |
+| 私有 WAL 与 Rollback Journal 同时非空 | 在回放前直接报损坏，不猜测历史顺序 | 两个原日志均保留 |
+
+当前日志格式保留了一项向后兼容的启动假设：不足 24 字节的非空短日志头按中断的首次准备处理，沿用早期 `rollback_journal_ignores_unsynced_torn_journal_header` 测试。它不能区分外部恰好截掉已确认 HOT 头的介质损坏；这不是任意外部破坏下的恢复保证。完整非零坏头则一律保留并报错，不再视作冷日志。有效 HOT 头承诺的体长必须与实际字节精确匹配，每个原始页号非零、不重复且在原页数范围内；物理缺页必须有备份覆盖，禁止填零伪造恢复结果。
+
+```bash
+cargo test --offline --locked --test v4_review journal_
+cargo test --offline --locked --test journal_recovery_extended
+```
+
+真实测试执行结果：审核原始两项通过，独立扩展的六项测试通过。扩展套件枚举最终三种失效错误与直接重开/断电两种路径，连续三次重开 durable sync 失败，跨各记录边界截短 HOT 日志、逐字段破坏头和记录、重放及读取再失败，以及两个私有日志同时非空的六种组合。只有经过完整恢复后的新事务才允许切换 WAL 并提交，再经过交接和断电验证值 32/42 或 100/200 不被旧 HOT 日志覆盖。
 
 ---
 
@@ -681,6 +825,7 @@ fn rollback_journal_ignores_unsynced_torn_journal_header() {
 > cargo test --offline --locked --test acceptance_review aborted_multi_page_commit_must_not_leak_into_next_transaction
 > cargo test --offline --locked --test durability_matrix rollback_journal_every_write_sync_and_truncate_boundary_is_atomic
 > cargo test --offline --locked --test durability_matrix failed_inline_recovery_blocks_reads_writes_and_handoff_until_reopen
+> cargo test --offline --locked --test journal_recovery_extended
 > ```
 > 你也可以把任意一个用 `mini-sqlite` 在 Rollback Journal 模式下提交完的 `.db` 文件交给官方 `sqlite3 <db> "PRAGMA integrity_check;"`，在已清理侧车日志并关闭所有 mini-sqlite 会话后验证输出是否为 `ok`。
 
@@ -697,7 +842,7 @@ fn rollback_journal_ignores_unsynced_torn_journal_header() {
 | **I-21.1** | 必须先写零头+全部原页记录 → `journal.sync()` → 再写 `MSJRN001` 有效头 → `journal.sync()` | `src/transaction/journal.rs` |
 | **I-21.2** | `recover_hot_journal` 修改主 `.db` 前必须校验全部记录的 CRC32，且仅在 `main_db.sync()` 后清零日志 | `src/transaction/journal.rs` |
 | **I-21.3** | 打开数据库时必须在读取 Page 1 之前先执行 `recover_hot_journal` | `src/database.rs` |
-| **I-21.4** | Rollback Journal 提交失败后，必须立刻清缓存并执行在线 Hot-Journal 回滚，失败则进入 `RecoveryRequired` 熔断态 | `src/database.rs` |
+| **I-21.4** | 提交失败清缓存；失效阶段前尝试可靠在线恢复，失效阶段错误、已有日志或恢复失败均进入 `RecoveryRequired` | `src/database.rs` |
 | **I-21.5** | `FaultInjectionStorage` 严格隔离 `volatile` 与 `durable`，所有崩溃测试必须覆盖真正的 Double Crash | `src/storage/io.rs`, `tests/crash_recovery.rs` |
 
 本章对应初版历史 Git Tag：`ch21-rollback-journal`。虽然 Rollback Journal 已经实现了本教学模型下的事务原子性与持久化协议，但细心的读者一定发现了它的两大性能与并发痛点——每次提交包含 4 次 `sync` + 主库随机写 + 读写互斥。下一章，我们将用 **WAL（Write-Ahead Logging）** 把这套架构彻底翻转过来！
@@ -715,12 +860,12 @@ fn rollback_journal_ignores_unsynced_torn_journal_header() {
 4. **为什么 `sync_parent_dir` 在首次创建 `-mini-journal` 时至关重要？**
    如果文件系统把新创建的 `-mini-journal` 的数据块落盘了，但父目录的 dentry（文件名到 inode 的映射）尚未落盘就断电，重启后 `open_sidecar` 会看到什么？
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch21-rollback-journal`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch21-rollback-journal`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch21-rollback-journal
+git switch --detach v4-ch21-rollback-journal
 cargo test --offline --locked --test chapter_21
 ```
 
@@ -732,6 +877,47 @@ use mini_sqlite::{storage::MemoryStorage, transaction::recover_hot_journal};
 fn no_hot_journal() {
     assert!(!recover_hot_journal(&MemoryStorage::new(), &MemoryStorage::new()).unwrap());
 }
+
+#[test]
+fn incomplete_hot_journal_is_not_a_cold_journal() {
+    use mini_sqlite::{
+        storage::{FaultInjectionStorage, PAGE_SIZE, PageReader, Pager, Storage},
+        transaction::commit_with_rollback_journal,
+        types::PageId,
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+    let main = Arc::new(FaultInjectionStorage::new());
+    let journal = FaultInjectionStorage::new();
+    let p = Pager::open(main.clone()).unwrap();
+    let original = p.read_page(PageId::ROOT).unwrap();
+    let mut page = *original;
+    page[1000] = 12;
+    let mut enlarged = p.header().clone();
+    enlarged.db_size_pages = 2;
+    enlarged.encode(&mut page[..100]).unwrap();
+    let mut page2 = [0u8; PAGE_SIZE];
+    page2[0] = 13;
+    page2[5..7].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+    let originals = BTreeMap::from([(PageId::ROOT, original)]);
+    let dirty = BTreeMap::from([
+        (PageId::ROOT, Arc::new(page)),
+        (PageId::new(2).unwrap(), Arc::new(page2)),
+    ]);
+    main.set_fail_on_write(Some(2));
+    assert!(
+        commit_with_rollback_journal(main.as_ref(), &journal, 1, &originals, &dirty, 2).is_err()
+    );
+    let len = journal.len().unwrap();
+    assert!(len > 24);
+    assert_eq!(&journal.durable_bytes()[..8], b"MSJRN001");
+    journal.set_len(len - 1).unwrap();
+    journal.sync().unwrap();
+    let before = main.volatile_bytes();
+    let jbefore = journal.volatile_bytes();
+    assert!(recover_hot_journal(main.as_ref(), &journal).is_err());
+    assert_eq!(main.volatile_bytes(), before);
+    assert_eq!(journal.volatile_bytes(), jbefore);
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

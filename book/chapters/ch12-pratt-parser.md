@@ -260,7 +260,7 @@ impl<'a> Parser<'a> {
     fn expect_ident(&mut self) -> Result<String> {
         let st = self.bump();
         match st.token {
-            Token::Ident(name) => Ok(name),
+            Token::Ident(name) | Token::QuotedIdent(name) => Ok(name),
             other => Err(Error::Syntax {
                 line: st.span.line,
                 column: st.span.column,
@@ -533,7 +533,44 @@ CREATE TABLE t(a INTEGER, PRIMARY KEY(a), PRIMARY KEY(a));
 
 在读取一个列定义前，我们先消费可选的 CONSTRAINT 名称；这只是当前语法中受支持的约束名称，不表示支持任意命名约束。列级 `PRIMARY KEY DESC` 明确拒绝（不会成为 rowid 别名），但表级 `PRIMARY KEY(a DESC)` 保留正常 rowid 别名语义。对未实现的 DEFAULT、CHECK、REFERENCES、GENERATED、AS、AUTOINCREMENT 等约束，parser 不能把它们误当成声明类型的一部分然后忽略。
 
-类型名本身是另一个观察点。SQLite 支持很多非固定类型名称，甚至多词名 `DOUBLE PRECISION`。因此语法解析器并不会枚举所有有效类型，而是读取声明中尚不构成约束的标识符，再消费可选的一个或两个数值参数，比如 `DECIMAL(10,2)`。这对 Catalog 的 TypeAffinity 判定已足够。因为 lexer 令带引号的标识符成为 Token::Ident，`at_ddl_word` 在匹配 CONSTRAINT、COLLATE 等不在保留词集合中的特殊词时还检查原始 span 的首字符。带引号的 `"constraint"` 是标识符，不是语法关键字。
+类型名本身是另一个观察点。SQLite 支持很多非固定类型名称，甚至多词名 `DOUBLE PRECISION`。因此语法解析器并不会枚举所有有效类型，而是读取声明中尚不构成约束的标识符，再消费可选的一个或两个数值参数，比如 `DECIMAL(10,2)`。这对 Catalog 的 TypeAffinity 判定已足够。因为 lexer 将带引号名称构造为独立的 Token::QuotedIdent，`at_ddl_word` 只匹配 Token::ReservedKeyword 中尚无专用枚举项的关键字。无需再从 Span 猜测某个 Ident 是否被引用。带引号的 `"constraint"` 是标识符，不是语法关键字。
+
+### 12.4 中的名称解析：已识别关键字也必须拒绝错误用法
+
+v4 进一步收紧名称位置。旧 parser 的 `expect_ident()` 接受一切 lexer 归为 Ident 的词，导致未实现的关键字可能变成列名或索引名，写入无法被官方 SQLite 解析的 sqlite_schema。例如 DEFAULT 关键字没有专用 Token，而 BETWEEN 运算符尚未实现，旧 Lexer 让二者作为普通 Ident 通过了 CREATE TABLE 和 CREATE INDEX。
+
+现在 Lexer 根据官方 SQLite 关键字清单区分三类：Ident（普通未引用名称）、QuotedIdent（明确引用的名称）、ReservedKeyword 或其他专用语法 Token（关键字）。`expect_ident` 只接受前两种。未实现的关键字不能冒充合法名称，但同名引用标识符依然完全可读写。
+
+```rust
+    fn expect_ident(&mut self) -> Result<String> {
+        let st = self.bump();
+        match st.token {
+            Token::Ident(name) | Token::QuotedIdent(name) => Ok(name),
+            other => Err(Error::Syntax {
+                line: st.span.line,
+                column: st.span.column,
+                message: format!("expected identifier, found {other:?}"),
+            }),
+        }
+    }
+
+    fn at_ddl_word(&self, word: &str) -> bool {
+        matches!(self.peek_tok(), Token::ReservedKeyword(s) if s.eq_ignore_ascii_case(word))
+    }
+```
+
+注意 `at_ddl_word("CONSTRAINT")` 不会匹配列名 `"CONSTRAINT"`。后者为 QuotedIdent；前者为 ReservedKeyword，供 DDL 解析器决定约束分支。类似地，`DEFAULT` 在列类型后出现时不能被 `parse_declared_type` 当成多词类型的一部分；当前支持子集尚不实现默认值约束，所以必须明确拒绝。
+
+这一原则也贯穿 SELECT 的列引用、表通配符与别名、INSERT 列名列表、UPDATE 赋值、DROP TABLE。识别名称的 helper 统一使用 `Token::is_identifier()`；不能只修 CREATE TABLE 却使刚建好的 `"select"` 表无法被查询。例如 `SELECT "q".* FROM "select" AS "q"` 的第一个 token 为 QuotedIdent，必须沿着通配符规则而非 FunctionCall 或 Literal 分支。
+
+实际验证：
+
+```bash
+cargo test --offline --locked --test v4_review unquoted_keyword
+cargo test --offline --locked --test identifier_regression
+```
+
+前一命令覆盖两个原样保留的 v4 反例，后一命令扩展到名称位置的多组关键字、引用、内部转义、Unicode 与外部文件重开。兼容性边界更严格：SQLite 完整文法会在某些位置允许裸关键字变成名称，本项目不实现这一回退机制，仅明确要求引用它们。旧数据库中的这类裸关键字定义可拒绝打开，但不能被错误解释后继续写入。
 
 ### 索引定义的唯一性来自结构位置
 
@@ -578,7 +615,7 @@ cargo test --offline --locked --test schema_dml_regression index_type_is_parsed_
         loop {
             if self.eat(&Token::Star) {
                 projection.push(SelectItem::Wildcard);
-            } else if matches!(self.peek_tok(), Token::Ident(_))
+            } else if self.peek_tok().is_identifier()
                 && *self.peek_ahead(1) == Token::Dot
                 && *self.peek_ahead(2) == Token::Star
             {
@@ -588,7 +625,7 @@ cargo test --offline --locked --test schema_dml_regression index_type_is_parsed_
                 projection.push(SelectItem::TableWildcard(tbl));
             } else {
                 let expr = self.parse_expr(0)?;
-                let alias = if self.eat(&Token::As) || matches!(self.peek_tok(), Token::Ident(_)) {
+                let alias = if self.eat(&Token::As) || self.peek_tok().is_identifier() {
                     Some(self.expect_ident()?)
                 } else {
                     None
@@ -718,7 +755,7 @@ cargo test --offline --locked --test schema_dml_regression index_type_is_parsed_
                 self.expect(&Token::RParen, "')'")?;
                 inner
             }
-            Token::Ident(name) => {
+            Token::Ident(name) | Token::QuotedIdent(name) => {
                 self.bump();
                 if self.eat(&Token::LParen) {
                     let distinct = self.eat(&Token::Distinct);
@@ -928,12 +965,12 @@ fn parser_precedence_and_raw_sql_capture() {
 2. **支持 `IN (v1, v2, ...)` 与 `NOT IN (...)`**：在 `parse_expr` 的后缀循环中，参考 `IS [NOT] NULL` 的实现，添加对 `IN` 列表表达式的解析。
 3. **支持一元正号 `+x`**：目前 `parse_expr` 支持一元 `-x`（`bp = 70`），请补充一元 `+x` 的解析，并在 SQLite 中思考：`SELECT +'42';` 在 SQLite 里是原样返回字符串还是做数值转换？（提示：先用官方 `sqlite3` 验证！）
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch12-pratt-parser`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch12-pratt-parser`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch12-pratt-parser
+git switch --detach v4-ch12-pratt-parser
 cargo test --offline --locked --test chapter_12
 ```
 
@@ -952,6 +989,20 @@ fn parse_pratt() {
 fn duplicate_primary_key_clause_rejected() {
     assert!(parse_one_statement("CREATE TABLE t(a INTEGER PRIMARY KEY PRIMARY KEY);").is_err());
 }
+
+#[test]
+fn ddl_accepts_quoted_but_rejects_bare_reserved_identifiers() {
+    assert!(parse_one_statement("CREATE TABLE t(default TEXT)").is_err());
+    assert!(parse_one_statement("CREATE INDEX between ON t(a)").is_err());
+    assert!(matches!(
+        parse_one_statement(r#"CREATE TABLE "select"("default" TEXT)"#).unwrap(),
+        Statement::CreateTable(_)
+    ));
+    assert!(matches!(
+        parse_one_statement(r#"CREATE INDEX "between" ON "select"("default")"#).unwrap(),
+        Statement::CreateIndex(_)
+    ));
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

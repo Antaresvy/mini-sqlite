@@ -7,11 +7,11 @@ use crate::catalog::{Catalog, IndexMeta, TableMeta};
 use crate::error::{Error, Result};
 use crate::format::record::encode_record;
 use crate::sql::affinity::apply_affinity;
-use crate::sql::ast::Statement;
-use crate::sql::binder::{BoundExpr, BoundTable, bind_expr};
+use crate::sql::ast::{Expr, Statement};
+use crate::sql::binder::{BoundExpr, BoundTable, bind_expr, expr_contains_agg};
 use crate::storage::btree::balance::{table_btree_delete, table_btree_insert};
 use crate::storage::btree::index::{index_btree_delete, index_btree_insert};
-use crate::storage::btree::table::{max_table_rowid, scan_table_all};
+use crate::storage::btree::table::{allocate_table_rowid, scan_table_all};
 use crate::transaction::statement::{StatementGuard, WriteTransaction};
 use crate::types::{RowId, Value};
 use crate::vdbe::expr_eval::{ScopeRows, eval_expr, eval_predicate};
@@ -153,7 +153,7 @@ pub fn compile_dml(catalog: &Catalog, stmt: &Statement) -> Result<DmlProgram> {
                 }
                 ops.push(DmlOpcode::InitInsertRow);
                 for (pos, (&column, expr)) in target_cols.iter().zip(values).enumerate() {
-                    let expr = bind_expr(&[], expr)?;
+                    let expr = bind_scalar(&[], expr)?;
                     if selected[column] == Some(pos) {
                         ops.push(DmlOpcode::EvalInsertValue { column, expr });
                     } else {
@@ -178,16 +178,30 @@ pub fn compile_dml(catalog: &Catalog, stmt: &Statement) -> Result<DmlProgram> {
             ops.push(DmlOpcode::NextSource { jump_if_done: 0 });
             if let Some(f) = filter {
                 ops.push(DmlOpcode::Filter {
-                    expr: bind_expr(&scope, f)?,
+                    expr: bind_scalar(&scope, f)?,
                     jump_if_false: source_loop,
                 });
             }
             if let Some(assigns) = assignments {
-                for (col, expr) in assigns {
-                    ops.push(DmlOpcode::EvalAssignment {
-                        column: col_index(col)?,
-                        expr: bind_expr(&scope, expr)?,
-                    });
+                // SQLite resolves every target and RHS even if it is later
+                // overwritten, but applies only the last assignment to each
+                // column. In particular an earlier NULL must not trigger a
+                // NOT NULL check if a later value replaces it.
+                let mut last = vec![None; table.columns.len()];
+                let assignments = assigns
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, (name, expr))| {
+                        let column = col_index(name)?;
+                        let expr = bind_scalar(&scope, expr)?;
+                        last[column] = Some(pos);
+                        Ok((column, expr))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                for (pos, (column, expr)) in assignments.into_iter().enumerate() {
+                    if last[column] == Some(pos) {
+                        ops.push(DmlOpcode::EvalAssignment { column, expr });
+                    }
                 }
             }
             ops.push(DmlOpcode::StageMutation);
@@ -324,14 +338,17 @@ impl<'tx> DmlVm<'tx> {
                 }
             }
             DmlOpcode::EvalInsertValue { column, expr } => {
-                current.new_values[column] = eval_expr(&expr, &Vec::new())?;
+                *field_mut(&mut current.new_values, column)? = eval_expr(&expr, &Vec::new())?;
             }
             DmlOpcode::EvalInsertDiscard { expr } => {
                 eval_expr(&expr, &Vec::new())?;
             }
             DmlOpcode::ApplyInsertAffinity { column } => {
-                let col = &table.columns[column];
-                let value = &mut current.new_values[column];
+                let col = table
+                    .columns
+                    .get(column)
+                    .ok_or_else(|| Error::Execution("DML column outside schema".into()))?;
+                let value = field_mut(&mut current.new_values, column)?;
                 if col.is_rowid_alias {
                     if !value.is_null() {
                         current.new_rowid = Some(integer_rowid(value, col.affinity)?);
@@ -344,15 +361,14 @@ impl<'tx> DmlVm<'tx> {
             }
             DmlOpcode::ResolveInsertRowid => {
                 if current.new_rowid.is_none() {
-                    current.new_rowid = Some(
-                        max_table_rowid(tx, table.root_page)?
-                            .and_then(RowId::next_after)
-                            .unwrap_or(RowId::FIRST),
-                    );
+                    current.new_rowid = Some(allocate_table_rowid(tx, table.root_page)?);
                 }
             }
             DmlOpcode::MaterializeSource => {
-                self.source = scan_table_all(tx, table.root_page)?.into();
+                self.source = scan_table_all(tx, table.root_page)?
+                    .into_iter()
+                    .map(|(rid, physical)| Ok((rid, table.materialize_row(physical)?)))
+                    .collect::<Result<_>>()?;
             }
             DmlOpcode::NextSource { jump_if_done } => {
                 if let Some((rid, values)) = self.source.pop_front() {
@@ -377,14 +393,18 @@ impl<'tx> DmlVm<'tx> {
             DmlOpcode::EvalAssignment { column, expr } => {
                 // Every RHS observes the original row, not earlier SET assignments.
                 let val = eval_expr(&expr, &old_scope(current))?;
-                let col = &table.columns[column];
+                let col = table
+                    .columns
+                    .get(column)
+                    .ok_or_else(|| Error::Execution("DML column outside schema".into()))?;
+                let field = field_mut(&mut current.new_values, column)?;
                 if col.is_rowid_alias {
                     current.new_rowid = Some(integer_rowid(&val, col.affinity)?);
-                    current.new_values[column] = Value::Null;
+                    *field = Value::Null;
                 } else {
                     let value = apply_affinity(&val, col.affinity);
                     check_not_null(table, column, &value)?;
-                    current.new_values[column] = value;
+                    *field = value;
                 }
             }
             DmlOpcode::StageMutation => self.staged.push_back(std::mem::take(current)),
@@ -418,14 +438,14 @@ impl<'tx> DmlVm<'tx> {
             DmlOpcode::IndexInsert { index } => {
                 let ix = &indices[index];
                 let rid = current.new_rowid.expect("resolved rowid");
-                let key = index_key(table, ix, rid, &current.new_values);
+                let key = index_key(table, ix, rid, &current.new_values)?;
                 let orders = ix.columns.iter().map(|col| col.order).collect::<Vec<_>>();
                 index_btree_insert(tx, ix.root_page, &key, rid, &orders, ix.unique)?;
             }
             DmlOpcode::IndexDelete { index } => {
                 let ix = &indices[index];
                 let (rid, values) = current.old.as_ref().expect("old row");
-                let key = index_key(table, ix, *rid, values);
+                let key = index_key(table, ix, *rid, values)?;
                 let orders = ix.columns.iter().map(|col| col.order).collect::<Vec<_>>();
                 if !index_btree_delete(tx, ix.root_page, &key, *rid, &orders)? {
                     return Err(Error::Corrupt(format!(
@@ -450,13 +470,30 @@ fn old_scope(row: &CurrentRow) -> ScopeRows {
     vec![row.old.clone()]
 }
 
+fn bind_scalar(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
+    let bound = bind_expr(tables, expr)?;
+    if expr_contains_agg(&bound) {
+        return Err(Error::Execution(
+            "aggregate functions are not allowed in DML expressions".into(),
+        ));
+    }
+    Ok(bound)
+}
+
 fn integer_rowid(value: &Value, affinity: crate::catalog::TypeAffinity) -> Result<RowId> {
-    if let Value::Integer(r) = apply_affinity(value, affinity) {
-        Ok(RowId(r))
-    } else {
-        Err(Error::Constraint(
+    match apply_affinity(value, affinity) {
+        Value::Integer(r) => Ok(RowId(r)),
+        // SQLite's rowid assignment is stricter than NUMERIC storage
+        // affinity, but accepts an integral REAL at exactly -2^63.
+        Value::Real(f)
+            if f.fract() == 0.0
+                && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f) =>
+        {
+            Ok(RowId(f as i64))
+        }
+        _ => Err(Error::Constraint(
             "INTEGER PRIMARY KEY requires integer value".into(),
-        ))
+        )),
     }
 }
 
@@ -472,17 +509,30 @@ fn check_not_null(table: &TableMeta, column: usize, value: &Value) -> Result<()>
     }
 }
 
-fn index_key(table: &TableMeta, ix: &IndexMeta, rowid: RowId, values: &[Value]) -> Vec<Value> {
+fn field_mut(values: &mut [Value], column: usize) -> Result<&mut Value> {
+    values
+        .get_mut(column)
+        .ok_or_else(|| Error::Execution("DML row is not materialized".into()))
+}
+
+fn index_key(
+    table: &TableMeta,
+    ix: &IndexMeta,
+    rowid: RowId,
+    values: &[Value],
+) -> Result<Vec<Value>> {
     ix.columns
         .iter()
         .map(|col| {
             if table.rowid_alias_col == Some(col.table_col_idx) {
-                Value::Integer(rowid.get())
+                Ok(Value::Integer(rowid.get()))
             } else {
-                values
-                    .get(col.table_col_idx)
-                    .cloned()
-                    .unwrap_or(Value::Null)
+                values.get(col.table_col_idx).cloned().ok_or_else(|| {
+                    Error::Corrupt(format!(
+                        "index '{}' refers to column outside materialized row",
+                        ix.name
+                    ))
+                })
             }
         })
         .collect()

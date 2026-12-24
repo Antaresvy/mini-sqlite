@@ -28,18 +28,62 @@
 
 
 ```rust
-// src/database.rs
-fn apply_dml_or_ddl(tx: &mut WriteTransaction, stmt: &Statement) -> Result<()> {
-    match stmt {
-        Statement::CreateTable(ct) => exec_create_table(tx, ct),
-        Statement::CreateIndex(ci) => exec_create_index(tx, ci),
-        Statement::DropTable { name, if_exists } => exec_drop_table(tx, name, *if_exists),
-        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
-            let program = compile_dml(&tx.catalog, stmt)?;
-            DmlVm::new(program, tx)?.run()
-        }
+Statement::Update(_) | Statement::Delete(_) => {
+    let (filter, assignments) = match stmt {
+        Statement::Update(upd) => (upd.filter.as_ref(), Some(&upd.assignments)),
+        Statement::Delete(del) => (del.filter.as_ref(), None),
         _ => unreachable!(),
+    };
+    ops.push(DmlOpcode::MaterializeSource);
+    let source_loop = ops.len();
+    ops.push(DmlOpcode::NextSource { jump_if_done: 0 });
+    if let Some(f) = filter {
+        ops.push(DmlOpcode::Filter {
+            expr: bind_scalar(&scope, f)?,
+            jump_if_false: source_loop,
+        });
     }
+    if let Some(assigns) = assignments {
+        // SQLite resolves every target and RHS even if it is later
+        // overwritten, but applies only the last assignment to each
+        // column. In particular an earlier NULL must not trigger a
+        // NOT NULL check if a later value replaces it.
+        let mut last = vec![None; table.columns.len()];
+        let assignments = assigns
+            .iter()
+            .enumerate()
+            .map(|(pos, (name, expr))| {
+                let column = col_index(name)?;
+                let expr = bind_scalar(&scope, expr)?;
+                last[column] = Some(pos);
+                Ok((column, expr))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (pos, (column, expr)) in assignments.into_iter().enumerate() {
+            if last[column] == Some(pos) {
+                ops.push(DmlOpcode::EvalAssignment { column, expr });
+            }
+        }
+    }
+    ops.push(DmlOpcode::StageMutation);
+    ops.push(DmlOpcode::Goto {
+        target: source_loop,
+    });
+    let write_loop = ops.len();
+    ops[source_loop] = DmlOpcode::NextSource {
+        jump_if_done: write_loop,
+    };
+    ops.push(DmlOpcode::NextStaged { jump_if_done: 0 });
+    for index in 0..indexes.len() {
+        ops.push(DmlOpcode::IndexDelete { index });
+    }
+    ops.push(DmlOpcode::TableDelete);
+    if assignments.is_some() {
+        append_insert(&mut ops, indexes.len());
+    }
+    ops.push(DmlOpcode::Goto { target: write_loop });
+    let end = ops.len();
+    ops[write_loop] = DmlOpcode::NextStaged { jump_if_done: end };
 }
 ```
 
@@ -127,9 +171,7 @@ fn exec_create_table(tx: &mut WriteTransaction, stmt: &CreateTableStmt) -> Resul
         }
     }
     let root = init_empty_table_root(tx)?;
-    let schema_rowid = max_table_rowid(tx, PageId::ROOT)?
-        .and_then(RowId::next_after)
-        .unwrap_or(RowId::FIRST);
+    let schema_rowid = allocate_table_rowid(tx, PageId::ROOT)?;
 
     let schema_rec = encode_record(&[
         Value::Text("table".into()),
@@ -198,9 +240,7 @@ fn exec_create_index(tx: &mut WriteTransaction, stmt: &CreateIndexStmt) -> Resul
     }
 
     let root = init_empty_index_root(tx)?;
-    let schema_rowid = max_table_rowid(tx, PageId::ROOT)?
-        .and_then(RowId::next_after)
-        .unwrap_or(RowId::FIRST);
+    let schema_rowid = allocate_table_rowid(tx, PageId::ROOT)?;
     let schema_rec = encode_record(&[
         Value::Text("index".into()),
         Value::Text(stmt.name.clone()),
@@ -223,6 +263,7 @@ fn exec_create_index(tx: &mut WriteTransaction, stmt: &CreateIndexStmt) -> Resul
     let orders: Vec<SortOrder> = idx_meta.columns.iter().map(|c| c.order).collect();
     let existing = scan_table_all(tx, table.root_page)?;
     for (rid, row_vals) in existing {
+        let row_vals = table.materialize_row(row_vals)?;
         let key_cols = extract_index_cols(&table, &idx_meta.columns, rid, &row_vals);
         index_btree_insert(tx, root, &key_cols, rid, &orders, idx_meta.unique)?;
     }
@@ -329,13 +370,13 @@ fn exec_drop_table(tx: &mut WriteTransaction, name: &str, if_exists: bool) -> Re
 
 1. **列映射与缺省填充**：如果 SQL 指定了列名列表（`INSERT INTO t(b, a) VALUES (1, 2)`），未指定的列初始化为 `Value::Null`；若未指定列名，则 `VALUES` 长度必须与表定义列数严格相等。
 2. **类型亲和性（Type Affinity）与 `NOT NULL` 检查**：对每个非 `rowid` 别名列调用 `apply_affinity(&full_row[ci], col.affinity)`（例如向 `INTEGER` 列插入 `'42'` 会被规范化为 `Value::Integer(42)`），随后检查 `col.not_null && full_row[ci].is_null()`。
-3. **`INTEGER PRIMARY KEY` 的 `NULL` 槽位编码**：这是 SQLite 磁盘格式中最经典的省空间设计。如果某列是 `INTEGER PRIMARY KEY`（`col.is_rowid_alias == true`），它的整数值会被提取为 B+Tree 的 `rowid`（若传入 `NULL` 则自动按 `max_table_rowid + 1` 生成），而**写入 Record 载荷的对应列槽位必须强制置为 `Value::Null`**（仅占 1 字节的 serial type `0`），绝不能在 Record 中重复存一遍 64 位整数！
+3. **`INTEGER PRIMARY KEY` 的 `NULL` 槽位编码**：这是 SQLite 磁盘格式中最经典的省空间设计。如果某列是 `INTEGER PRIMARY KEY`（`col.is_rowid_alias == true`），它的整数值会被提取为 B+Tree 的 `rowid`（若传入 `NULL` 则通过 `allocate_table_rowid` 自动分配：通常 max + 1，最大值饱和时随机探测），而**写入 Record 载荷的对应列槽位必须强制置为 `Value::Null`**（仅占 1 字节的 serial type `0`），绝不能在 Record 中重复存一遍 64 位整数！
 
 下表总结了不同列定义在 `INSERT` 时的类型亲和性与存储编码行为：
 
 | 列定义 | 插入值 | 亲和性后内存值 | Cell `rowid` | Record 槽位编码 | 结果 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `id INTEGER PRIMARY KEY` | `NULL` | — | `max_rowid + 1` | `Value::Null` (serial type 0) | 自动分配主键 |
+| `id INTEGER PRIMARY KEY` | `NULL` | — | `allocate_table_rowid` | `Value::Null` (serial type 0) | 自动分配主键 |
 | `id INTEGER PRIMARY KEY` | `'42'` | `Integer(42)` | `RowId(42)` | `Value::Null` (serial type 0) | 强转整数成功 |
 | `id INTEGER PRIMARY KEY` | `'abc'` | `Text("abc")` | — | — | `Error::Constraint` 报错 |
 | `v INTEGER NOT NULL` | `'42'` | `Integer(42)` | 独立 `rowid` | `Integer(42)` | 正常写入 |
@@ -455,7 +496,7 @@ Statement::Insert(ins) => {
         }
         ops.push(DmlOpcode::InitInsertRow);
         for (pos, (&column, expr)) in target_cols.iter().zip(values).enumerate() {
-            let expr = bind_expr(&[], expr)?;
+            let expr = bind_scalar(&[], expr)?;
             if selected[column] == Some(pos) {
                 ops.push(DmlOpcode::EvalInsertValue { column, expr });
             } else {
@@ -608,10 +649,12 @@ struct CurrentRow {
 
 
 ```rust
-// src/vdbe/dml.rs（节选）
 DmlOpcode::ApplyInsertAffinity { column } => {
-    let col = &table.columns[column];
-    let value = &mut current.new_values[column];
+    let col = table
+        .columns
+        .get(column)
+        .ok_or_else(|| Error::Execution("DML column outside schema".into()))?;
+    let value = field_mut(&mut current.new_values, column)?;
     if col.is_rowid_alias {
         if !value.is_null() {
             current.new_rowid = Some(integer_rowid(value, col.affinity)?);
@@ -624,11 +667,7 @@ DmlOpcode::ApplyInsertAffinity { column } => {
 }
 DmlOpcode::ResolveInsertRowid => {
     if current.new_rowid.is_none() {
-        current.new_rowid = Some(
-            max_table_rowid(tx, table.root_page)?
-                .and_then(RowId::next_after)
-                .unwrap_or(RowId::FIRST),
-        );
+        current.new_rowid = Some(allocate_table_rowid(tx, table.root_page)?);
     }
 }
 ```
@@ -638,7 +677,67 @@ DmlOpcode::ResolveInsertRowid => {
 
 一个常见问题是：既然槽位是 NULL，SELECT 为什么输出整数主键而非 NULL？回想第 13 章的 `BoundColumnRef::is_rowid_alias` 与第 7 章的 `rowid` 解析。表达式读取的是 `ScopeRows` 中的行元组，而不是盲目地从 Record 读取槽位。同理，构造索引键时的 `index_key` 会检查 `table.rowid_alias_col`，把 rowid 还原成 `Value::Integer`。因此同一列的主表存储和逻辑索引表达式有不同职责，但逻辑值一致。
 
-这里必须明确自动 rowid 的边界：当前实现使用 `max_table_rowid(...).and_then(RowId::next_after).unwrap_or(RowId::FIRST)`。这覆盖普通递增使用，却尚未实现 SQLite 在达到 $2^{63}-1$ 后的随机空位探测，也不支持 `AUTOINCREMENT` 的 `sqlite_sequence`。极端情况下可能选择已有 rowid 并返回约束错误，不能宣称完全复现官方自动分配策略。第 24 章的兼容性回顾将这些边界视为进一步研究项目，而非已经完成的功能。
+#### V4 复核：rowid 到达 i64::MAX 不能回绕到 1
+
+旧版本把 `max_table_rowid(...).and_then(RowId::next_after).unwrap_or(RowId::FIRST)` 写得很简短，却混淆了两个不同的状态：空表与最大 rowid 已经等于 i64::MAX。当表同时含 1 和 9223372036854775807 时，旧算法会尝试再次写入 1，错误报告重复主键。
+
+SQLite 普通自动 rowid 分配规则并非 AUTOINCREMENT：空表取 1；否则最大 rowid 加一（包括负数或零）。只有已经达到 i64::MAX 时才进入正整数随机候选探测模式。V4 的 `allocate_table_rowid` 使用最多 100 次随机探测，候选范围为 1..=i64::MAX；每个候选通过 B-Tree 游标点定位验证是否占用。拒绝任何已存在键；100 次碰撞全部失败时明确返回空间耗尽错误，不覆盖旧行，不回绕。这个 RandomState 哈希生成器只用于探测，不承诺密码学安全性或和官方 SQLite 生成完全相同的随机值。整个分配在 StatementGuard 保护的写事务内进行，能看见当前语句前面 VALUES 已成功暂存的行。
+
+```rust
+const MAX_ROWID_PROBES: usize = 100;
+
+/// Allocate an SQLite-compatible automatic rowid without AUTOINCREMENT.
+/// Normally the maximum rowid plus one is used (including negative and zero
+/// results), or 1 for an empty table. At i64::MAX, use up to 100 random
+/// positive candidates as SQLite does; an occupied candidate is never used.
+/// Exhausted probes produce an error rather than wrapping or overwriting.
+pub fn allocate_table_rowid(reader: &impl PageReader, root_page: PageId) -> Result<RowId> {
+    let Some(max) = max_table_rowid(reader, root_page)? else {
+        return Ok(RowId::FIRST);
+    };
+    if let Some(next) = max.next_after() {
+        return Ok(next);
+    }
+
+    // RandomState seeds its hash function independently for each allocation.
+    // This is a collision-probing policy, not a security token generator.
+    use std::hash::{BuildHasher, RandomState};
+    let random = RandomState::new();
+    let candidates = (0..MAX_ROWID_PROBES)
+        .map(|attempt| RowId(((random.hash_one(attempt) & i64::MAX as u64).max(1)) as i64));
+    probe_positive_rowid(reader, root_page, candidates)
+}
+
+fn probe_positive_rowid(
+    reader: &impl PageReader,
+    root_page: PageId,
+    candidates: impl IntoIterator<Item = RowId>,
+) -> Result<RowId> {
+    let mut cursor = TableBtreeCursor::new(root_page);
+    for candidate in candidates.into_iter().take(MAX_ROWID_PROBES) {
+        if candidate.get() > 0
+            && (!cursor.seek_ge(reader, candidate)? || cursor.current_rowid()? != candidate)
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::Execution(
+        "database or disk is full: automatic rowid probes exhausted".into(),
+    ))
+}
+```
+
+同时，显式 `INTEGER PRIMARY KEY` 的数值转换不能直接复用 NUMERIC 亲和性的全部规则：精确的 REAL -2^63 是有效 rowid，REAL +2^63 则越界。必须先排除小数与超出半开区间的浮点数，再作整数转换。
+
+```bash
+cargo test --offline --locked --lib random_rowid_probe_budget_and_collision_are_enforced
+cargo test --offline --locked --test dml_v4 automatic_rowids_follow_signed_maximum_until_saturation
+cargo test --offline --locked --test dml_v4 saturated_rowid_allocator_probes_positive_holes_and_keeps_indexes_consistent
+```
+
+第三条测试使用真实 SQLite 构造包含 250 个正整数键、负数键及 i64::MAX 的索引数据库，再验证三个新 rowid 都是不同且未占用的正整数，最后交回 SQLite 执行完整性检查。另一个注入测试提供「100 个碰撞候选后紧跟一个可用项」来确认探测预算确实有效，不能偷偷执行第 101 次探测。
+
+本项目仍不支持 AUTOINCREMENT 的 sqlite_sequence 语义。
 
 ### 15.4.4 真实 EXPLAIN 实验：列映射、Record、索引逐层观察
 
@@ -730,17 +829,19 @@ DELETE 也不能简化为“每读一条就立刻删除”：在页分裂、合�
 
 ### 15.5.2 读阶段：冻结原始行与计算最终新值
 
-写侧程序从 `MaterializeSource` 开始。它调用 `scan_table_all`，将当前事务可见的整张表读为 `VecDeque<(RowId, Vec<Value>)>`。因此它看到调用者本事务此前执行的语句，而不会读取另一个连接尚未提交的数据。
+写侧程序从 `MaterializeSource` 开始。它调用 `scan_table_all` 扫描物理记录，并使用 `TableMeta::materialize_row` 解释当前事务快照的逻辑列，再组成 `VecDeque<(RowId, Vec<Value>)>`。因此它看到调用者本事务此前执行的语句，而不会读取另一个连接尚未提交的数据。
 
 后续 `NextSource` 每次取出一行，建立 old/new 两份状态。普通列的 old/new 值初始相同。接着 `Filter` 用 SQL 三值逻辑判断原始行：只有 True 才让 PC 继续；False 与 Unknown 跳回 `NextSource`，不进入 `StageMutation`。
 
-对于 UPDATE，`EvalAssignment` 求值每一条 SET 表达式，使用的是 `old_scope(current)`，不是逐次修改的 new values。这个区别在 `UPDATE t SET a=b,b=a` 中至关重要：旧行 a=1,b=2 时，结果为 (2,1)，如果错误地使用第一个 SET 改后的 a 值求第二个 SET，则结果会变成 (2,2)。同一条语句的右值必须来自原始行快照。
+对于 UPDATE，`EvalAssignment` 只求值同一目标列的最后一条 SET 表达式，使用的是 `old_scope(current)`，不是逐次修改的 new values。这个区别在 `UPDATE t SET a=b,b=a` 中至关重要：旧行 a=1,b=2 时，结果为 (2,1)，如果错误地使用第一个 SET 改后的 a 值求第二个 SET，则结果会变成 (2,2)。同一条语句的右值必须来自原始行快照。
 
 
 ```rust
-// src/vdbe/dml.rs（节选）
 DmlOpcode::MaterializeSource => {
-    self.source = scan_table_all(tx, table.root_page)?.into();
+    self.source = scan_table_all(tx, table.root_page)?
+        .into_iter()
+        .map(|(rid, physical)| Ok((rid, table.materialize_row(physical)?)))
+        .collect::<Result<_>>()?;
 }
 DmlOpcode::NextSource { jump_if_done } => {
     if let Some((rid, values)) = self.source.pop_front() {
@@ -765,14 +866,18 @@ DmlOpcode::Filter {
 DmlOpcode::EvalAssignment { column, expr } => {
     // Every RHS observes the original row, not earlier SET assignments.
     let val = eval_expr(&expr, &old_scope(current))?;
-    let col = &table.columns[column];
+    let col = table
+        .columns
+        .get(column)
+        .ok_or_else(|| Error::Execution("DML column outside schema".into()))?;
+    let field = field_mut(&mut current.new_values, column)?;
     if col.is_rowid_alias {
         current.new_rowid = Some(integer_rowid(&val, col.affinity)?);
-        current.new_values[column] = Value::Null;
+        *field = Value::Null;
     } else {
         let value = apply_affinity(&val, col.affinity);
         check_not_null(table, column, &value)?;
-        current.new_values[column] = value;
+        *field = value;
     }
 }
 DmlOpcode::StageMutation => self.staged.push_back(std::mem::take(current)),
@@ -780,6 +885,70 @@ DmlOpcode::StageMutation => self.staged.push_back(std::mem::take(current)),
 
 
 由于 `NextSource` 消费队列，`StageMutation` 通过 `std::mem::take(current)` 移动整行候选变更到第二个队列，避免把整行再重复 clone 一次。这个 Rust 所有权模式很适合解释器：字段保留所有权，在下一个循环进入时可直接复位为默认值；旧临时状态转由暂存队列负责释放。DELETE 不执行 EvalAssignment，对它来说当前行新值实际上不需要，仍用同一个状态结构便于代码共享。
+
+#### V4 复核：磁盘 Record 比 Catalog 的列数少也是合法的
+
+官方 SQLite 的 `ALTER TABLE ... ADD COLUMN` 可以只改 sqlite_schema，而不重写此前每条物理记录。例如：
+
+```bash
+lab=$(mktemp -d)
+sqlite3 "$lab/alter.db" "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); ALTER TABLE t ADD COLUMN b TEXT; CREATE INDEX ix ON t(b);"
+cargo run --offline --locked --quiet -- "$lab/alter.db" "UPDATE t SET b='hello';"
+sqlite3 "$lab/alter.db" "PRAGMA integrity_check; SELECT * FROM t;"
+# ok
+# 1|hello
+rm -r "$lab"
+```
+
+旧 DML 将解码得到的一元素 Vec 当作完整逻辑行，随后直接写入 new_values[1]，在官方合法 SQLite 文件上也会越界 panic。修复必须发生在读入物理行的边界，而不能简单在赋值处把 Vec 补到目标列号，否则未访问的其他尾列、索引回填、检查器和 WHERE 可能观察到不同逻辑值。
+
+```rust
+/// Decode a physical row against the current schema. SQLite ALTER TABLE
+/// ADD COLUMN can append nullable columns without rewriting old records.
+/// Non-NULL DEFAULT expressions are not supported by this catalog, so
+/// absent nullable tail columns are logically NULL; never invent data.
+pub fn materialize_row(&self, mut values: Vec<Value>) -> Result<Vec<Value>> {
+    if values.len() > self.columns.len() {
+        return Err(Error::Corrupt(format!(
+            "record in '{}' has {} values, but schema contains {} columns",
+            self.name,
+            values.len(),
+            self.columns.len()
+        )));
+    }
+    for (i, col) in self.columns.iter().enumerate() {
+        let physical = values.get(i);
+        if col.is_rowid_alias {
+            if !matches!(physical, Some(Value::Null)) {
+                return Err(Error::Corrupt(format!(
+                    "record in '{}' lacks the NULL placeholder for rowid alias '{}'",
+                    self.name, col.name
+                )));
+            }
+        } else if col.not_null && physical.is_none_or(Value::is_null) {
+            return Err(Error::Corrupt(format!(
+                "record in '{}' has missing or NULL required column '{}'",
+                self.name, col.name
+            )));
+        }
+    }
+    values.resize(self.columns.len(), Value::Null);
+    Ok(values)
+}
+```
+
+只支持没有 DEFAULT 的 nullable 新增列，缺失尾部物理值解释为 NULL；Catalog 对未支持的 DEFAULT 定义 fail closed，不错误填入 NULL。超过当前列数的物理值、缺失或为空的 NOT NULL 字段以及错误的 rowid 别名占位均返回 Corrupt。SELECT 在快照的编译程序里保存表 schema，Rewind、Next 和 SeekRowid 都使用同一物化检查；CREATE INDEX 回填和 integrity_check 也共享该边界。
+
+#### V4 复核：重复 SET 名称与检查顺序
+
+`UPDATE t SET a=NULL,A=3` 里的 a 和 A 解析成同一列索引，SQLite 只应用最后一次赋值。因此只能对最终值做类型亲和性、NOT NULL、rowid 类型校验和索引更新。若先校验第一项 NULL，就会把官方 SQLite 接受的合法 SQL 错误拒绝。仍应在编译期绑定每条表达式并验证语义（如未定义列或不允许的聚合调用），不能因后续覆盖而忽略语法和名称错误。编译器建立每列最后位置映射，只发射获胜的 EvalAssignment 指令；每个新值右侧都读取旧行。
+
+```bash
+cargo test --offline --locked --test dml_v4 short_records_are_semantic_rows_across_scan_seek_index_update_and_delete
+cargo test --offline --locked --test dml_v4 short_record_snapshot_isolation_preserves_old_missing_tail
+cargo test --offline --locked --test dml_v4 unsupported_tail_defaults_are_rejected_without_modifying_the_main_db
+cargo test --offline --locked --test dml_v4 update_duplicate_assignments_use_final_values_but_original_rhs_row
+```
 
 ### 15.5.3 编译器如何将两个循环直接写进程序计数器
 
@@ -907,14 +1076,14 @@ DmlOpcode::TableDelete => {
 DmlOpcode::IndexInsert { index } => {
     let ix = &indices[index];
     let rid = current.new_rowid.expect("resolved rowid");
-    let key = index_key(table, ix, rid, &current.new_values);
+    let key = index_key(table, ix, rid, &current.new_values)?;
     let orders = ix.columns.iter().map(|col| col.order).collect::<Vec<_>>();
     index_btree_insert(tx, ix.root_page, &key, rid, &orders, ix.unique)?;
 }
 DmlOpcode::IndexDelete { index } => {
     let ix = &indices[index];
     let (rid, values) = current.old.as_ref().expect("old row");
-    let key = index_key(table, ix, *rid, values);
+    let key = index_key(table, ix, *rid, values)?;
     let orders = ix.columns.iter().map(|col| col.order).collect::<Vec<_>>();
     if !index_btree_delete(tx, ix.root_page, &key, *rid, &orders)? {
         return Err(Error::Corrupt(format!(
@@ -1017,18 +1186,30 @@ UPDATE t SET id = id + 1;
 在多索引表上进行 DML 时，如何从一行数据里准确抽出每个二级索引所需的列值？`src/database.rs` 中的 `extract_index_cols` 供 CREATE INDEX 回填使用，而 `src/vdbe/dml.rs` 中的 `index_key` 承担 DML 的对应工作。它们的 rowid 别名还原规则一致：
 
 ```rust
-// src/vdbe/dml.rs
-fn index_key(table: &TableMeta, ix: &IndexMeta, rowid: RowId, values: &[Value]) -> Vec<Value> {
+fn field_mut(values: &mut [Value], column: usize) -> Result<&mut Value> {
+    values
+        .get_mut(column)
+        .ok_or_else(|| Error::Execution("DML row is not materialized".into()))
+}
+
+fn index_key(
+    table: &TableMeta,
+    ix: &IndexMeta,
+    rowid: RowId,
+    values: &[Value],
+) -> Result<Vec<Value>> {
     ix.columns
         .iter()
         .map(|col| {
             if table.rowid_alias_col == Some(col.table_col_idx) {
-                Value::Integer(rowid.get())
+                Ok(Value::Integer(rowid.get()))
             } else {
-                values
-                    .get(col.table_col_idx)
-                    .cloned()
-                    .unwrap_or(Value::Null)
+                values.get(col.table_col_idx).cloned().ok_or_else(|| {
+                    Error::Corrupt(format!(
+                        "index '{}' refers to column outside materialized row",
+                        ix.name
+                    ))
+                })
             }
         })
         .collect()
@@ -1268,12 +1449,12 @@ ok
 3. **思考题（大表 `UPDATE` 的内存开销）**：目前 DML VM 将数据读入 `source: VecDeque`，再将所有匹配行的旧行与新行收集到内存 `staged: VecDeque<CurrentRow>` 中。如果一张 1000 万行的表执行全表 `UPDATE`，内存会发生什么？真实 SQLite 是如何借助**临时表（Ephemeral Table / Temp B-Tree）**在有限内存下解决万圣节问题的？
 4. **思考题（自增 `rowid` 溢出）**：当表中已经存在 `rowid = i64::MAX` 时，`RowId::next_after` 会返回 `None`。查阅 SQLite 官方文档，了解 SQLite 在遇到 `i64::MAX` 时如何尝试随机探测空闲 `rowid`，以及为什么 `AUTOINCREMENT` 与普通 `INTEGER PRIMARY KEY` 在此处的行为不同。
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch15-crud-compiler`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch15-crud-compiler`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch15-crud-compiler
+git switch --detach v4-ch15-crud-compiler
 cargo test --offline --locked --test chapter_15
 ```
 
@@ -1316,6 +1497,35 @@ fn compile_and_execute_mutations() {
         vec![(RowId(1), vec![Value::Integer(3)])]
     );
 }
+
+#[test]
+fn project_last_assignment_before_not_null_and_update_short_row() {
+    use mini_sqlite::{
+        catalog::Catalog, sql::binder::BoundExpr, storage::FileStorage,
+        vdbe::row_program::project_update,
+    };
+    use std::process::Command;
+    let f = tempfile::NamedTempFile::new().unwrap();
+    assert!(Command::new("sqlite3").arg(f.path()).arg("CREATE TABLE t(a INTEGER NOT NULL); INSERT INTO t VALUES(1); ALTER TABLE t ADD COLUMN b TEXT").status().unwrap().success());
+    let mut p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&p).unwrap();
+    let table = &cat.tables[0];
+    let raw = scan_table_all(&p, table.root_page).unwrap().remove(0);
+    let writes = [
+        (0, BoundExpr::Literal(Value::Null)),
+        (0, BoundExpr::Literal(Value::Integer(3))),
+        (1, BoundExpr::Literal(Value::Text("hello".into()))),
+    ];
+    assert!(project_update(table, raw.0, raw.1.clone(), &writes[..1]).is_err());
+    let update = project_update(table, raw.0, raw.1, &writes).unwrap();
+    let code = compile(&[update]).unwrap();
+    let mut tx = InMemoryWriteTx::begin(&mut p);
+    execute(&mut tx, table.root_page, &code).unwrap();
+    assert_eq!(
+        scan_table_all(&tx, table.root_page).unwrap()[0].1,
+        vec![Value::Integer(3), Value::Text("hello".into())]
+    );
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

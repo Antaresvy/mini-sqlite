@@ -54,7 +54,7 @@ SQL
 在 Rust 生态里，确实可以用 `regex` 或 `logos` 生成词法器。但在数据库内核（包括官方 SQLite 的 `tokenize.c`、PostgreSQL 的手写快速路径、rustc 自己的 `rustc_lexer`）中，**手写字节状态机**几乎是压倒性的工程选择，原因有三：
 
 1. **零额外依赖与编译速度**：`regex` 引入数十个子 crate 和 NFA/DFA 编译状态机，显著拖慢冷编译时间；手写 Lexer 只依赖 `std`，单次线性扫描 $O(n)$ 无任何回溯。
-2. **UTF-8 安全与精确行列诊断**：SQL 语法关键字、运算符和标点**全部落在 ASCII 范围（`< 0x80`）**，这意味着大多数扫描可以直接在 `&[u8]` 切片上以单字节下标完成，只在字符串字面量内部按 UTF-8 字符推进，避免把多字节中文字符劈成非法切片导致 panic。
+2. **UTF-8 安全与精确行列诊断**：SQL 语法关键字、运算符和标点**全部落在 ASCII 范围（`< 0x80`）**，这意味着大多数扫描可以直接在 `&[u8]` 切片上以单字节下标完成，在字符串和被引用标识符内部按 UTF-8 字符推进，避免把多字节中文字符劈成非法切片导致 panic。
 3. **细粒度错误定位**：正则匹配失败通常只能告诉你“某处不匹配”，而手写 Lexer 在遇到未闭合的 `/* ...` 块注释、奇数长度的 `X'ABC'`、或未闭合的 `'hello` 字符串时，能够精准记录**起始行号与列号（`start_line`, `start_col`）**。
 
 ---
@@ -97,6 +97,10 @@ pub enum Token {
     String(String),
     Blob(Vec<u8>),
     Ident(String),
+    /// Delimited identifier, never interpreted as a keyword or string literal.
+    QuotedIdent(String),
+    /// SQLite keyword without a dedicated grammar token in our SQL subset.
+    ReservedKeyword(String),
 
     // Keywords
     Select,
@@ -169,7 +173,96 @@ pub enum Token {
 }
 ```
 
-关键字识别通过 `Token::from_keyword(word: &str) -> Option<Self>` 完成：先调用 `word.to_ascii_uppercase()`，再在 47 个 SQL 关键字上进行静态 `match`；未命中则返回 `None`，由调用方回退为 `Token::Ident(word.to_string())`（保留标识符原始大小写，供表名、列名展示和后续大小写不敏感查找使用）。
+### 11.3.1 为什么未实现的 SQL 关键字也需要识别？
+
+最初的教学 Lexer 只枚举了它能够执行的少量 SQL 关键字，其余单词全部作为普通 Ident。这有个不明显但严重的后果。比如 `CREATE TABLE t(default TEXT)` 中 DEFAULT 是 SQLite 关键字，但我们还没实现 DEFAULT 约束；旧 Lexer 将其转换成 Ident("default")，Parser 便认为这是合法列名。随后原始建表 SQL 会进入 sqlite_schema，官方 SQLite 重开库时无法解析这个表，甚至连其他无关表都无法正常查询。
+
+同理 `CREATE INDEX between ON existing(v)` 也不能因为 BETWEEN 运算符未实现就把 between 当成普通索引名。词法识别能力与引擎语义能力是不同的两个集合：引擎可以认出一个词是关键字，然后明确拒绝不支持的语法，不能认为「我不会执行它」就等于「它是普通标识符」。
+
+SQLite 的[官方关键字列表](https://www.sqlite.org/lang_keywords.html)列出 147 个词。官方完整语法有上下文相关的关键字回退机制，一些关键字在明确需要名称的位置可以不加引号；但我们的简化文法选择更严格的兼容子集：要求所有这些词作为名称时必须加引号，避免把非法 DDL 写进磁盘。已经有独立语法 Token 的关键词按原规则处理，其余关键词由 ReservedKeyword 存储。
+
+在一个本机安装 SQLite 动态库的开发环境中，可以用官方 `sqlite3_keyword_count()`、`sqlite3_keyword_name()` 运行时 API 枚举当前版本的关键词，作为静态列表维护依据。构建 mini-sqlite 本身不依赖系统 SQLite 动态库；它只在回归测试时调用官方 sqlite3 命令行验证格式与结果。
+
+```rust
+impl Token {
+    pub(crate) fn is_identifier(&self) -> bool {
+        matches!(self, Self::Ident(_) | Self::QuotedIdent(_))
+    }
+
+    fn from_keyword(word: &str) -> Option<Self> {
+        let upper = word.to_ascii_uppercase();
+        match upper.as_str() {
+            "SELECT" => Some(Self::Select),
+            "FROM" => Some(Self::From),
+            "WHERE" => Some(Self::Where),
+            "INSERT" => Some(Self::Insert),
+            "INTO" => Some(Self::Into),
+            "VALUES" => Some(Self::Values),
+            "UPDATE" => Some(Self::Update),
+            "SET" => Some(Self::Set),
+            "DELETE" => Some(Self::Delete),
+            "CREATE" => Some(Self::Create),
+            "DROP" => Some(Self::Drop),
+            "TABLE" => Some(Self::Table),
+            "INDEX" => Some(Self::Index),
+            "UNIQUE" => Some(Self::Unique),
+            "ON" => Some(Self::On),
+            "AS" => Some(Self::As),
+            "JOIN" => Some(Self::Join),
+            "INNER" => Some(Self::Inner),
+            "LEFT" => Some(Self::Left),
+            "OUTER" => Some(Self::Outer),
+            "AND" => Some(Self::And),
+            "OR" => Some(Self::Or),
+            "NOT" => Some(Self::Not),
+            "IS" => Some(Self::Is),
+            "NULL" => Some(Self::Null),
+            "TRUE" => Some(Self::True),
+            "FALSE" => Some(Self::False),
+            "GROUP" => Some(Self::Group),
+            "BY" => Some(Self::By),
+            "HAVING" => Some(Self::Having),
+            "ORDER" => Some(Self::Order),
+            "ASC" => Some(Self::Asc),
+            "DESC" => Some(Self::Desc),
+            "LIMIT" => Some(Self::Limit),
+            "OFFSET" => Some(Self::Offset),
+            "DISTINCT" => Some(Self::Distinct),
+            "PRIMARY" => Some(Self::Primary),
+            "KEY" => Some(Self::Key),
+            "BEGIN" => Some(Self::Begin),
+            "COMMIT" => Some(Self::Commit),
+            "ROLLBACK" => Some(Self::Rollback),
+            "TRANSACTION" => Some(Self::Transaction),
+            "EXPLAIN" => Some(Self::Explain),
+            "PRAGMA" => Some(Self::Pragma),
+            "IF" => Some(Self::If),
+            "EXISTS" => Some(Self::Exists),
+            "LIKE" => Some(Self::Like),
+            _ if SQLITE_KEYWORDS.binary_search(&upper.as_str()).is_ok() => {
+                Some(Self::ReservedKeyword(upper))
+            }
+            _ => None,
+        }
+    }
+}
+```
+
+以上实现的三个返回路径：
+
+| 原始输入 | 词法 Token | 是否允许用于本项目名称位置 |
+| :--- | :--- | :--- |
+| `hello` | Ident("hello") | 是 |
+| `SeLeCt` | Select | 否，语法关键字 |
+| `between` | ReservedKeyword("BETWEEN") | 否，尚未实现的关键词 |
+| `DEFAULT` | ReservedKeyword("DEFAULT") | 否 |
+| `"between"` | QuotedIdent("between") | 是，被明确引用 |
+| `[default]` | QuotedIdent("default") | 是，被明确引用 |
+| `'default'` | String("default") | 否，是字符串而非名称 |
+
+ReservedKeyword 保留标准化的大写表示；原始拼写、大小写与引号还可以通过 Span 访问。这种区分不会改变 SQLite 的名称匹配规则：一旦得到 AST 中的名称，仍然按 ASCII 大小写不敏感比较。但是，在词法与语法层，引用状态必须保留到 Parser 执行名称规则之后。若在 Lexer 就把 `"default"` 和裸的 `default` 混为 Ident，后续就无法区分合法标识符与不合法的关键字误用。
+
+
 
 > **💡 SQLite 内核揭秘：为什么 `Eof` 要显式放进 Token 列表末尾？**
 > 许多初学者喜欢让 `Parser::peek()` 返回 `Option<&Token>`，结果语法分析器里到处都是 `match self.peek() { Some(Token::Comma) => ..., None => return Err(...) }`。把哨兵节点 `Token::Eof` 附在 `Vec<SpannedToken>` 末尾后，`peek_tok()` 永远返回 `&Token`，任何期望特定 Token 的 `expect()` 在文件提前结束时会自动报出 `"expected ')', found Eof"` 并附带精确的末尾行列号！
@@ -183,6 +276,22 @@ pub enum Token {
 ```rust
 pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>> {
     let bytes = input.as_bytes();
+    // A NUL is not a valid character in SQLite SQL text. Allowing it inside
+    // raw CREATE text can create a sqlite_schema statement SQLite cannot parse.
+    if let Some(offset) = bytes.iter().position(|&b| b == 0) {
+        let line = bytes[..offset].iter().filter(|&&b| b == b'\n').count() + 1;
+        let column = offset
+            - bytes[..offset]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |n| n + 1)
+            + 1;
+        return Err(Error::Syntax {
+            line,
+            column,
+            message: "NUL in SQL input".into(),
+        });
+    }
     let mut pos = 0usize;
     let mut line = 1usize;
     let mut col = 1usize;
@@ -198,6 +307,8 @@ pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>> {
         *p += 1;
     };
 ```
+
+正式扫描前新增 NUL 检查。即使 NUL 位于引号内部，也不能把它保存到 CREATE SQL：SQLite 的 SQL 接口不接受这样的原始文本，字段中的二进制 0 应使用合法 Blob 或外部值绑定机制表达，而不能嵌入 SQL 中。NUL 预检报告原始字节的行列位置。
 
 主循环的第一步是跳过所有空白符与两类 SQL 注释：
 1. **空白符**：`ch.is_ascii_whitespace()`（空格、`\t`、`\n`、`\r`、`\x0c`）；
@@ -387,25 +498,40 @@ SQL 字符串中的单引号转义规则是 `''` 表示一个字面量 `'`。更
 除了后面扫描的裸标识符（`[A-Za-z_][A-Za-z0-9_]*`），SQLite 还允许用双引号 `"..."`、反引号 `` `...` `` 或方括号 `[...]` 包裹包含空格或与关键字同名的标识符（例如 `CREATE TABLE "select" ([user id] INT)`）：
 
 ```rust
-        // Quoted identifier ("..." or `...` or [...])
+        // Quoted identifier: "..." / `...` / [...]. SQLite doubles the
+        // closing quote inside double-quoted and backtick identifiers, but
+        // bracket identifiers end at the first ']'.
         if matches!(ch, b'"' | b'`' | b'[') {
             let end_byte = if ch == b'[' { b']' } else { ch };
             advance(&mut pos, &mut line, &mut col);
-            let id_start = pos;
-            while pos < bytes.len() && bytes[pos] != end_byte {
-                advance(&mut pos, &mut line, &mut col);
+            let mut ident = String::new();
+            let mut closed = false;
+            while pos < bytes.len() {
+                if bytes[pos] == end_byte {
+                    advance(&mut pos, &mut line, &mut col);
+                    if ch != b'[' && bytes.get(pos) == Some(&end_byte) {
+                        ident.push(end_byte as char);
+                        advance(&mut pos, &mut line, &mut col);
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                let c = input[pos..].chars().next().expect("UTF-8 char boundary");
+                ident.push(c);
+                for _ in 0..c.len_utf8() {
+                    advance(&mut pos, &mut line, &mut col);
+                }
             }
-            if pos >= bytes.len() {
+            if !closed {
                 return Err(Error::Syntax {
                     line: start_line,
                     column: start_col,
                     message: "unterminated quoted identifier".into(),
                 });
             }
-            let ident = input[id_start..pos].to_string();
-            advance(&mut pos, &mut line, &mut col);
             out.push(SpannedToken {
-                token: Token::Ident(ident),
+                token: Token::QuotedIdent(ident),
                 span: Span {
                     line: start_line,
                     column: start_col,
@@ -417,7 +543,7 @@ SQL 字符串中的单引号转义规则是 `''` 表示一个字面量 `'`。更
         }
 ```
 
-因为 UTF-8 的设计保证任何多字节字符的后续字节高位都是 `10xxxxxx`（`>= 0x80`），永远不会与 ASCII 闭引号 `"` / `` ` `` / `]` 冲突，所以 `bytes[pos] != end_byte` 同样天然满足 UTF-8 边界安全！而且被引号包裹的词永远生成 `Token::Ident`，绝不触发关键字查表。
+因为 UTF-8 的设计保证任何多字节字符的后续字节高位都是 `10xxxxxx`（`>= 0x80`），永远不会与 ASCII 闭引号冲突；本版进一步用逐字符解码保留 Unicode 名称。而且被引号包裹的词永远生成 `Token::QuotedIdent`，绝不触发关键字查表。新的闭符号状态机在双引号或反引号连续出现两次时向名称写入一个闭符号，在仅出现一次时结束；方括号则在第一次 ] 结束，不支持 ]] 转义。按完整 UTF-8 字符复制非闭符号内容，保留原始 Span。
 
 ### 4. 数值字面量：整数、小数、科学计数法与溢出退化
 
@@ -587,7 +713,7 @@ SQL 字符串中的单引号转义规则是 `''` 表示一个字面量 `'`。更
 
 | 序号 | 刁钻输入 | 潜在翻车点 | `mini-sqlite` 处理结果 |
 | :--- | :--- | :--- | :--- |
-| **1** | `SELECT -9223372036854775808` | 词法阶段 `-` 与数字分离，`9223372036854775808` 超过 `i64::MAX` | 词法器先产出 `Minus` + `Float(9223372036854775808.0)`，避免整数解析报错（见练习 2 进一步精确处理 `i64::MIN`） |
+| **1** | `SELECT -9223372036854775808` | 词法阶段 `-` 与数字分离，`9223372036854775808` 超过 `i64::MAX` | 词法器先产出 `Minus` + `Float(9223372036854775808.0)`，避免整数解析报错（第 12 章结合原始整数 token 字面拼写精确处理 `i64::MIN`） |
 | **2** | `SELECT ''''` | 4 个单引号极易写错状态机 | 外层开闭引号各吃 1 个，中间 `''` 转义为 1 个 `'` → `Token::String("'")` |
 | **3** | `SELECT '你好，世界!'` | 多字节 UTF-8 导致列号错位或字符切碎 | `chars().next()` 完整读取每个中文字符，按 `len_utf8()` 同步推进 `pos` |
 | **4** | `SELECT X'ABC'` | 奇数长度十六进制 | `decode_hex` 检查 `!s.len().is_multiple_of(2)`，返回精确行列的 `Error::Syntax` |
@@ -619,6 +745,7 @@ SQL 字符串中的单引号转义规则是 `''` 表示一个字面量 `'`。更
 ```rust
 #[test]
 fn lexer_handles_sqlite_literals_quotes_comments_and_spans() {
+    use mini_sqlite::sql::lexer::Token;
     let sql = "SELECT 'It''s 中文', X'DEADBEEF', [col 1], `col 2`, \"col 3\" -- tail\nWHERE a <> 1.5e2 /* ok */ AND b <= 10;";
     let tokens = mini_sqlite::sql::lexer::tokenize(sql).unwrap();
 
@@ -628,9 +755,9 @@ fn lexer_handles_sqlite_literals_quotes_comments_and_spans() {
 
     assert_eq!(tokens[1].token, Token::String("It's 中文".into()));
     assert_eq!(tokens[3].token, Token::Blob(vec![0xDE, 0xAD, 0xBE, 0xEF]));
-    assert_eq!(tokens[5].token, Token::Ident("col 1".into()));
-    assert_eq!(tokens[7].token, Token::Ident("col 2".into()));
-    assert_eq!(tokens[9].token, Token::Ident("col 3".into()));
+    assert_eq!(tokens[5].token, Token::QuotedIdent("col 1".into()));
+    assert_eq!(tokens[7].token, Token::QuotedIdent("col 2".into()));
+    assert_eq!(tokens[9].token, Token::QuotedIdent("col 3".into()));
 
     // Second line starts at WHERE
     let where_tok = tokens.iter().find(|t| t.token == Token::Where).unwrap();
@@ -655,6 +782,16 @@ fn lexer_handles_sqlite_literals_quotes_comments_and_spans() {
 
 ---
 
+### 11.9.1 关键字与引用状态回归实验
+
+```bash
+cargo test --offline --locked --test identifier_regression lexer_preserves_quoteness_and_decodes_escaped_delimiters
+cargo test --offline --locked --test identifier_regression keywords_cannot_be_emitted_as_unquoted_schema_identifiers
+cargo test --offline --locked --test identifier_regression quoted_keywords_and_escaped_names_roundtrip_through_sqlite_schema
+```
+
+第一项验证 Token 类型、`"a""b"` 解码为内部名称 a"b、反引号转义、方括号引用、NUL 与未闭合输入拒绝。第二项在真实临时库尝试多个关键字作为表、列、索引名称，每项应拒绝；交接后官方 integrity_check 仍为 ok，原有表读取不变。第三项验证通过引用后的同名关键词可完整创建、写入、查询、排序、更新和删除，包含 Unicode 名称和内部引号，官方 SQLite 重开与完整性检查均通过。
+
 ## 11.10 本章小结与延伸思考
 
 本章对应仓库初版历史 Git Tag：**`ch11-lexer`**。我们从零构建了 `src/sql/lexer.rs`：
@@ -667,15 +804,15 @@ fn lexer_handles_sqlite_literals_quotes_comments_and_spans() {
 ### 延伸练习
 
 1. **用 `Cow<'a, str>` 减少堆分配**：尝试将 `Token::Ident(String)` 和 `Token::String(String)` 改写为 `Cow<'a, str>`。只有在字符串内真正出现 `''` 转义时才调用 `.to_mut()` 分配新内存，普通无转义字符串与标识符实现零拷贝切片。
-2. **双引号标识符内部的 `""` 转义**：SQLite 允许在双引号标识符内部用 `""` 表示字面量双引号（例如 `"a""b"` 解析为 `a"b`）。参考单引号字符串的写法，为 `src/sql/lexer.rs` 的双引号标识符分支补上 `""` 转义支持。
+2. **双引号标识符内部的 `""` 转义**：本版已实现，请研究如何保留原始 Span 的完整边界，并在无转义时尝试零拷贝、需要转义时构造独立字符串。
 3. **支持十六进制整数字面量 `0x1A`**：SQLite 3.8.6+ 支持 `0x` / `0X` 前缀的十六进制整数（如 `SELECT 0xFF;` 返回 `255`）。如何在不破坏普通数字扫描的前提下，将其加入到数值字面量分支中？
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch11-lexer`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch11-lexer`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch11-lexer
+git switch --detach v4-ch11-lexer
 cargo test --offline --locked --test chapter_11
 ```
 
@@ -690,6 +827,20 @@ fn quote_and_token() {
     assert!(matches!(&t[1].token,Token::String(x) if x=="don't"));
     assert!(tokenize("SELECT 'unfinished").is_err());
 }
+
+#[test]
+fn lexer_distinguishes_quoted_identifiers_from_reserved_words() {
+    let tokens =
+        tokenize(r#""default" "a""b" [group] `esc``ape` DEFAULT between plain SELECT"#).unwrap();
+    assert!(matches!(&tokens[0].token,Token::QuotedIdent(s) if s=="default"));
+    assert!(matches!(&tokens[1].token,Token::QuotedIdent(s) if s=="a\"b"));
+    assert!(matches!(&tokens[2].token,Token::QuotedIdent(s) if s=="group"));
+    assert!(matches!(&tokens[3].token,Token::QuotedIdent(s) if s=="esc`ape"));
+    assert!(matches!(&tokens[4].token,Token::ReservedKeyword(s) if s=="DEFAULT"));
+    assert!(matches!(&tokens[5].token,Token::ReservedKeyword(s) if s=="BETWEEN"));
+    assert!(matches!(&tokens[6].token,Token::Ident(s) if s=="plain"));
+    assert!(matches!(tokens[7].token, Token::Select));
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

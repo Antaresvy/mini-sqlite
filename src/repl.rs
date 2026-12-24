@@ -8,7 +8,8 @@ use crate::format::header::{DatabaseHeader, HEADER_SIZE, SUPPORTED_PAGE_SIZE, fo
 use crate::transaction::CheckpointMode;
 use crate::types::PageId;
 
-/// Interactive REPL loop for `mini-sqlite`.
+/// Interactive REPL loop for `mini-sqlite`. The caller owns the database
+/// and must perform a checked close_for_handoff after the loop if needed.
 pub fn run_repl(db: &Database, db_path: Option<&PathBuf>) -> anyhow::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -28,7 +29,6 @@ pub fn run_repl(db: &Database, db_path: Option<&PathBuf>) -> anyhow::Result<()> 
             eprintln!("Error: {err}");
         }
     }
-    db.prepare_for_sqlite3()?;
     Ok(())
 }
 

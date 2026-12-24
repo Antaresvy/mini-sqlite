@@ -583,7 +583,7 @@ fn assert_ordered_with_ties(mini_rows: &[String], ref_rows: &[String], key_col: 
 | :--- | :--- | :--- | :--- |
 | C1 | 语句级 `ABORT` | 多行 `INSERT` 第 3 行违反主键唯一约束 | `StatementGuard` 撤销第 1~2 行，保留同事务前序已成功语句 |
 | C2 | Rollback Journal | 写入日志备份页中途断电（未到第 4 步 Hot-Journal 点） | 重开检测到零头/未就绪头，忽略日志，主库保持原状 |
-| C3 | Rollback Journal | 日志头仅写入前 10 字节即断电（Torn Header） | `decode_journal_header` 返回 `None`，安全截断日志，主库保持原状 |
+| C3 | Rollback Journal | 日志头仅写入前 10 字节即断电（Torn Header） | 仅支持历史短初始头测试情形，清理并 sync；有效 HOT 头后的缺失记录不得丢弃 |
 | C4 | Rollback Journal | 第 4 步 Hot-Journal `sync` 后、第 5 步写主库中途失败 | 重开触发 `recover_hot_journal`，按 CRC32 校验后回放原始页并截断回 `orig_db_pages` |
 | C5 | Rollback Journal | **双重崩溃（Double Crash）**：Hot-Journal 恢复写主库中途再次断电 | 恢复在 `main_db.sync()` 前绝不清零日志，二次重开幂等重试仍完美恢复 |
 | C6 | Rollback Journal | 第 6 步主库 `sync` 后、第 7 步清零日志前断电 | 日志仍为 Hot，重开回滚至旧一致状态（宁可丢未确认提交，绝不撕裂数据库） |
@@ -648,6 +648,26 @@ cargo test --offline --locked --test wal_recovery_extended -- --nocapture
 实际运行：两项原始 WAL 审核用例通过；扩展套件 7/7 通过，其中 Checkpoint 写入失败后的 40 个字节前缀变体与长度/同步失败后的 40 个页面片段变体均通过。
 
 与第 22 章一致：完整异常帧或非空短头既可能是撕裂写，也可能是介质破坏曾经确认的提交；在没有额外外部持久水位的自有格式中，不猜测并删除。这样有时会拒绝一份原本可以通过人工判断修复的日志，但不会把存在的字节证据悄悄清除。这个行为特意区分了可用性与数据安全。
+
+### 第五轮补强：失效屏障后的故障状态，而不只是一次崩溃
+
+单次故障矩阵不能证明连续事务之间的故障状态传播正确。审查中的 Rollback Journal 反例说明，一次最终 sync 失败如果留下易失空日志，但持久日志仍 HOT，后面的 WAL 提交即使完全成功也可能在下一次断电时被旧日志撤销。`tests/journal_recovery_extended.rs` 新增六组测试：
+
+| 测试族 | 独立变化 | 验证条件 |
+| :--- | :--- | :--- |
+| 最终日志失效失败 | 写零头、set_len、最后 sync 各失败，分别直接重开和先断电（6 种序列） | 旧句柄禁读写、切模式、Checkpoint、交接；新句柄先持久清理旧日志，再确认 WAL 新事务能跨断电保留 |
+| 连续清理失败 | volatile 已空、durable 仍 HOT，新打开的 sync 连续失败三次，轮换请求的日志模式 | 无一次失败打开被接受为 Ready；成功同步后才可执行新事务 |
+| HOT 记录截断 | 在有效头之后改变多处记录边界与边界前后长度 | 报错并保持主库、日志 durable/volatile 字节原样 |
+| HOT 内容损坏 | 分别翻转完整头及每条记录的页号、CRC、页内容等字节 | 所有记录校验结束前无任何主库重放，错误不清日志 |
+| 连续恢复故障 | 读取各记录、长度查询、回放各备份页过程中失败并重复重启 | 旧 HOT 保留、恢复可幂等重试，最后完成一笔新的 WAL 提交并再次验证 |
+| 私有日志并存 | 有效 HOT、零占位、短头各与有效 WAL 同时非空，分别以两种模式尝试打开 | 不猜测历史顺序，拒绝打开；两个日志与主库均逐字节保留 |
+
+```bash
+cargo test --offline --locked --test v4_review journal_
+cargo test --offline --locked --test journal_recovery_extended
+```
+
+本次实际运行通过 2/2 原始 journal 审核与 6/6 扩展测试；此前的 4 项崩溃、10 项耐久矩阵仍通过。测试范围是明确的 volatile/durable 模型、持续失败与交叉日志模式，而不是对真实磁盘介质全部损坏的形式证明。
 
 ## 24.7 拒绝 `thread::sleep`：基于 `Barrier` 的确定性并发与 MVCC 验证
 
@@ -823,7 +843,7 @@ cargo test --offline --locked --all-targets
 > **最后一句寄语**
 > 造轮子的意义从来不是取代 SQLite——SQLite 是计算机工程史上经受过数十亿台设备考验的奇迹。造轮子的意义在于：从此以后，当你再写下一条 `SELECT ... LEFT JOIN ... GROUP BY` 或开启一个 `WAL` 事务时，你脑海里浮现的不再是模糊的八股名词，而是一页页真实、精密、清晰运转的 4096 字节。
 
-全书正文完。本版最终完整教学工程对应 `v3-ch24-final`；`ch24-final`、`v2-engine-verified` 和 `v2-ch24-final` 是保留的历史版本。
+全书正文完。本版最终完整教学工程对应 `v4-ch24-final`；v1、v2 和 v3 是保留的历史版本。
 
 
 ## 24.10 第四轮审核：为什么 65 项测试通过仍然不够？
@@ -863,12 +883,45 @@ cargo test --offline --locked --test v3_integration
 
 结果只说明这些已执行测试场景全部通过，不是对 SQLite 所有语法、每种实际文件系统异常或并发协议的形式化证明。书及引擎仍为待独立复审的教学候选版本，不要直接使用真实业务数据试验故障注入。
 
-## 阶段源码实验（v3）
 
-以下是从**独立的教学源码标签 `v3-ch24-final`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+## 24.11 第五轮审核：把验证从单个操作推广到状态序列
+
+候选版已经通过 105 项测试，仍被新的 9 项独立针对性测试推翻。最危险的反例并不是某一条 UPDATE 的值不对，而是一次提交报错后的状态不安全，随后不同协议下已确认的提交在断电重启后回退。这说明测试应覆盖 **连续事务、模式切换、断电、恢复、对外交接** 的状态序列。
+
+| 新反例 | 不变量 | 新实验 |
+|---|---|---|
+| 最后一次 journal sync 失败之后继续写 WAL | 不确定的旧日志不能与后续确认写入共享同一 Ready 状态 | journal_recovery_extended |
+| 有效 HOT 头的记录体不完整 | 验证全部证据后才能重放，禁止暴露半事务 | journal_recovery_extended |
+| 启动检查之后 WAL 发生损坏 | 每次实际使用帧均复核 CRC 和已验证的元数据，缓存不例外 | wal_live_integrity |
+| DDL 关键字被作为未引用标识符 | 支持的 Schema 必须可被官方解析，不支持的合法回退明确拒绝 | identifier_regression |
+| SQLite ALTER ADD COLUMN 后短 Record | 在访问列之前按 Schema 验证并物化安全行值 | dml_v4 |
+| 重复 UPDATE 列及 rowid 上限 | 仅最后有效赋值约束检查；自动 rowid 碰撞不得覆盖原记录 | dml_v4 |
+| File Drop 与跨引擎交接混为一谈 | 只有显式成功确认的关闭才授权交接 | close_handoff_v4 |
+
+### 实际新增验证
 
 ```bash
-git switch --detach v3-ch24-final
+cargo test --offline --locked --test v4_review
+cargo test --offline --locked --test journal_recovery_extended
+cargo test --offline --locked --test wal_live_integrity
+cargo test --offline --locked --test identifier_regression
+cargo test --offline --locked --test dml_v4
+cargo test --offline --locked --test close_handoff_v4
+cargo test --offline --locked --all-targets
+```
+
+特别地，非正常退出实验不再把普通 `drop(db)` 当断电；它用真实子进程直接 exit，绕过析构，验证磁盘上的私有 WAL 经重开恢复后仍能正确提交和交给官方 SQLite。日志介质损坏实验先保存确认状态，再在冷、热缓存条件下修改某一物理字节或重算错误元数据，验证 Checkpoint 在主库写入前拒绝并保留日志。其中每次确认提交后的持久状态是独立预期值，而不是简单地用同一个解码器自证。
+
+本次原始 9 项测试未经更改全部通过；完整主线 144 项（上一轮 105 ＋本轮原始 9 ＋30 项专项）通过。Clippy 严格检查与格式检查成功。教学标签也针对引入算法的阶段编译执行相应实验。不要把这些可复现的结果当作对不受支持的 Schema、真实硬件所有故障或所有时序的证明。
+
+本版仍标记为修订候选，待下一轮独立复审。
+
+## 阶段源码实验（v4）
+
+以下是从**独立教学标签 `v4-ch24-final`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+
+```bash
+git switch --detach v4-ch24-final
 cargo test --offline --locked --test chapter_24
 ```
 
@@ -911,8 +964,7 @@ fn end_to_end_sqlite_handoff() {
     );
     drop(a);
     drop(b);
-    db.prepare_for_sqlite3().unwrap();
-    drop(db);
+    db.close_for_handoff().unwrap();
 
     let out = Command::new("sqlite3")
         .args(["-init", "/dev/null", "-bail", "-batch"])
@@ -929,4 +981,4 @@ fn end_to_end_sqlite_handoff() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

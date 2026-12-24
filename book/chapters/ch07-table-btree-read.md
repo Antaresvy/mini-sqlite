@@ -627,6 +627,13 @@ pub fn max_table_rowid(reader: &impl PageReader, root_page: PageId) -> Result<Op
 
 看看这个效率：哪怕表里有 1000 万行，查找最大 `rowid` 只需要读 **3 个页面**（树高 = 3），且在叶页中直接 $O(1)$ 读取 `count - 1` 槽位，完全不需要二分查找！此外，我们在第 10 章删除合并节点后刷新父节点分隔键时，也会反复用到 `max_table_rowid()`。
 
+
+### 3. 两种极值状态：最大值存在与行号空间饱和
+
+自动 rowid 分配依赖这个最大值查询，但 `None` 表示空表，而某个最大值无法加一不表示空表。第 15 章 V4 修复将它们拆开。若最大值等于 i64::MAX，则改用最多 100 次随机正整数探测；游标的 `seek_ge` 与 `current_rowid` 可以在不解码整条 Record 载荷的情况下判定候选是否已占用。生成随机候选不应直接取代唯一性检查。探测预算与错误传播参见第 15 章的 `allocate_table_rowid`。
+
+此外，当前 `TableBtreeCursor::current_row` 返回的是**物理 Record**，不保证和更晚变更后的 schema 列数完全一致。SQLite 的 ADD COLUMN 可能让多个历史 Record 拥有更短尾部。第 14、15 章根据快照 TableMeta 思考逻辑行物化，绝不为了适配新 schema 在底层偷偷伪造字段或改变物理编码。
+
 ---
 
 ## 7.7 端到端追踪：在 2 级 B+Tree 上推演 `rewind()` → `advance()`
@@ -774,12 +781,12 @@ mod tests {
 4. **思考题**：
    在第 7.8 节的测试里，我们是通过 `scan_table_all(&pager, PageId::ROOT)` 读出 `sqlite_schema` 的第 0 行、再硬编码取 `cols[3]` 才拿到了 `items` 表的 `rootpage`。如果数据库里有几十张表、索引、视图和触发器，我们怎么知道每张表有哪些列、每列是什么类型亲和度、哪一列是 `rowid` 别名？答案就在第 8 章——**`sqlite_schema` 自举与 Catalog 元数据引擎**！
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch07-table-btree-read`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch07-table-btree-read`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch07-table-btree-read
+git switch --detach v4-ch07-table-btree-read
 cargo test --offline --locked --test chapter_07
 ```
 
@@ -809,6 +816,18 @@ fn read_sqlite_table() {
         2
     );
 }
+
+#[test]
+fn allocate_after_max_rowid_finds_positive_gap() {
+    use mini_sqlite::storage::btree::table::{allocate_table_rowid, seek_table_rowid};
+    let f = NamedTempFile::new().unwrap();
+    assert!(Command::new("sqlite3").arg(f.path()).arg("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1),(9223372036854775807)").status().unwrap().success());
+    let p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let root = PageId::new(2).unwrap();
+    let chosen = allocate_table_rowid(&p, root).unwrap();
+    assert!(chosen.get() > 0);
+    assert!(seek_table_rowid(&p, root, chosen).unwrap().is_none());
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

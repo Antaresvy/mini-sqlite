@@ -2,14 +2,14 @@
 
 `mini-sqlite` 是《用 Rust 实现 SQLite：从字节到并发事务》配套的教学型关系数据库内核实现，行文与工程组织致敬 Tokio 官方教程 `mini-redis`。
 
-> **审核状态：v3 整改候选稿，待独立复审。** 教学工程，不能将测试通过等同于正式发布或生产安全保证。
+> **审核状态：v4 整改候选稿，待独立复审。** 教学工程，不能将测试通过等同于正式发布或生产安全保证。
 
 ## 核心特性
 
 1. **真实 SQLite 3 文件格式离线双向互操作（Level 2）**
    - 兼容 100 字节文件头、4096 字节 Slotted Page、SQLite 1–9 字节大端 Varint、完整 Serial Type Record（含 24/48-bit 整数与常量 0/1）、Payload Overflow Page 溢出页链表与 Freelist 空闲页链表。
    - 严格区分 **Table B+Tree（`0x0D`/`0x05`）** 与 **Index B-Tree（`0x0A`/`0x02` 中序遍历与内部键存储）**，Table 树支持 N-Way 字节感知变长记录分裂；Index 树采用字节容量验证的提升分裂。
-   - 关闭连接（完成 Checkpoint 与同步）后生成的 `.db` 文件可直接用系统官方 `sqlite3` 打开并执行 `PRAGMA integrity_check;` 及双向 CRUD。
+   - 显式 `close_for_handoff()` 成功（完成校验、Checkpoint 与同步，并释放所有句柄）后生成的 `.db` 文件可直接用系统官方 `sqlite3` 打开并执行 `PRAGMA integrity_check;` 及双向 CRUD。
 2. **SQL 子集编译与 VDBE 虚拟机**
    - `SELECT`: `Lexer → Pratt/递归下降 Parser → Binder → LogicalPlan → PhysicalPlan → BytecodeCompiler → VDBE`。
    - `INSERT / UPDATE / DELETE`：经独立的 `DmlProgram` 编译和 `DmlVm::step()` 字节码循环执行，覆盖值求值、亲和性转换、旧行筛选与暂存、表和索引逐项变更；`EXPLAIN` 使用同一程序。DDL 仍使用事务内的直接实现。
@@ -37,22 +37,22 @@ python3 book/build_pdf.py
 
 ## 逐章代码版本导航
 
-本仓库保留 v1、v2 历史，并在独立 `v3-chapters` 分支重建第 1–24 章不同的可编译代码增量，每个阶段含真实实验。
+本仓库保留 v1、v2、v3 历史，并在独立 `v4-chapters` 分支重建第 1–24 章不同的可编译代码增量，每个阶段含真实实验。
 
 ```bash
-git tag -l "v3-ch*"
-git diff v3-ch08-sqlite-schema..v3-ch09-btree-insert
-git show v3-ch09-btree-insert:tests/chapter_09.rs
-python3 book/verify_chapter_versions.py --edition v3
+git tag -l "v4-ch*"
+git diff v4-ch08-sqlite-schema..v4-ch09-btree-insert
+git show v4-ch09-btree-insert:tests/chapter_09.rs
+python3 book/verify_chapter_versions.py --edition v4
 ```
 
-详细架构与兼容性边界请参阅 [`docs/`](./docs/)；逐章提交和真实测试统计见 [v3 章节验收清单](docs/chapter-versions-v3.md)；[v2 记录](docs/chapter-versions.md)保留供历史对照。
+详细架构与兼容性边界请参阅 [`docs/`](./docs/)；逐章提交和真实测试统计见 [v4 章节验收清单](docs/chapter-versions-v4.md)；[v3 记录](docs/chapter-versions-v3.md) 与 [v2 记录](docs/chapter-versions.md) 保留供历史对照。
 
 ## 阅读与验证边界
 
-- 本项目是兼容真实 SQLite 3 文件格式的**教学子集**，不是官方 SQLite 的 Rust 移植。只在支持的 Schema、页大小、编码和日志交接条件下进行离线双向互操作。禁止同时让官方 SQLite 与本项目写同一个文件。
+- 本项目是兼容真实 SQLite 3 文件格式的**教学子集**，不是官方 SQLite 的 Rust 移植。只在支持的 Schema、页大小、编码和日志交接条件下进行离线双向互操作。请检查 `db.close_for_handoff()?` 成功，普通 Drop 无法报告 I/O 失败；禁止同时让官方 SQLite 与本项目写同一个文件。
 - 书中代码片段用于讲解某个实现步骤；以仓库中的完整模块、对应测试和可运行实验为准。旧 `chXX-*` 是 v1 里程碑标签，历史上有若干章共用一个提交，不等同于每章独立的最新源代码。
 - PDF 使用 Chrome 生成，目录页码读取 PDF 的实际命名跳转目标；`python3 book/verify_book.py --run` 会验证 PDF 页数和目录目标，并检查书中的 Cargo 测试命令确实命中测试。
 - 生成 PDF 依赖 Python Markdown、Chrome/Chromium（可通过 `CHROME_BIN` 指定）、Poppler 的 `pdfinfo` 与中文字体。完整实现不依赖 Python 或 Chrome。
 
-本次整改记录与交付验收见 [v3 审核整改记录](docs/v3-review-remediation.md)。上一轮记录 [v2 验收报告](docs/takeover-verification.md) 仅用于历史对比。
+本次整改记录与交付验收见 [v4 审核整改记录](docs/v4-review-remediation.md)；[v3 审核整改记录](docs/v3-review-remediation.md) 保留。上一轮记录 [v2 验收报告](docs/takeover-verification.md) 仅用于历史对比。

@@ -103,7 +103,7 @@ impl<'a> Parser<'a> {
     fn expect_ident(&mut self) -> Result<String> {
         let st = self.bump();
         match st.token {
-            Token::Ident(name) => Ok(name),
+            Token::Ident(name) | Token::QuotedIdent(name) => Ok(name),
             other => Err(Error::Syntax {
                 line: st.span.line,
                 column: st.span.column,
@@ -160,7 +160,7 @@ impl<'a> Parser<'a> {
         let value = if self.eat(&Token::Eq) {
             let st = self.bump();
             Some(match st.token {
-                Token::Ident(s) | Token::String(s) => s,
+                Token::Ident(s) | Token::QuotedIdent(s) | Token::String(s) => s,
                 Token::Integer(i) => i.to_string(),
                 other => return Err(self.syntax_err(format!("invalid PRAGMA value {other:?}"))),
             })
@@ -170,15 +170,10 @@ impl<'a> Parser<'a> {
         Ok(Statement::Pragma { name, value })
     }
 
-    /// DDL words not reserved by the shared SQL lexer. A quoted identifier such
-    /// as "constraint" is always a name, never a keyword.
+    /// Recognize a grammar-only keyword not given its own Token variant;
+    /// a QuotedIdent with the same text remains a name.
     fn at_ddl_word(&self, word: &str) -> bool {
-        let token = self.peek();
-        matches!(&token.token, Token::Ident(s) if s.eq_ignore_ascii_case(word))
-            && !matches!(
-                self.src.as_bytes().get(token.span.start),
-                Some(b'"' | b'`' | b'[')
-            )
+        matches!(self.peek_tok(), Token::ReservedKeyword(s) if s.eq_ignore_ascii_case(word))
     }
 
     fn eat_ddl_word(&mut self, word: &str) -> bool {
@@ -225,7 +220,7 @@ impl<'a> Parser<'a> {
 
     fn parse_declared_type(&mut self) -> Result<String> {
         let mut type_parts = Vec::new();
-        while matches!(self.peek_tok(), Token::Ident(_))
+        while self.peek_tok().is_identifier()
             && !self.at_ddl_word("CONSTRAINT")
             && !self.at_ddl_word("COLLATE")
             && !self.at_unsupported_column_clause()
@@ -509,7 +504,7 @@ impl<'a> Parser<'a> {
         loop {
             if self.eat(&Token::Star) {
                 projection.push(SelectItem::Wildcard);
-            } else if matches!(self.peek_tok(), Token::Ident(_))
+            } else if self.peek_tok().is_identifier()
                 && *self.peek_ahead(1) == Token::Dot
                 && *self.peek_ahead(2) == Token::Star
             {
@@ -519,7 +514,7 @@ impl<'a> Parser<'a> {
                 projection.push(SelectItem::TableWildcard(tbl));
             } else {
                 let expr = self.parse_expr(0)?;
-                let alias = if self.eat(&Token::As) || matches!(self.peek_tok(), Token::Ident(_)) {
+                let alias = if self.eat(&Token::As) || self.peek_tok().is_identifier() {
                     Some(self.expect_ident()?)
                 } else {
                     None
@@ -625,7 +620,7 @@ impl<'a> Parser<'a> {
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
         let name = self.expect_ident()?;
-        let alias = if self.eat(&Token::As) || matches!(self.peek_tok(), Token::Ident(_)) {
+        let alias = if self.eat(&Token::As) || self.peek_tok().is_identifier() {
             Some(self.expect_ident()?)
         } else {
             None
@@ -743,7 +738,7 @@ impl<'a> Parser<'a> {
                 self.expect(&Token::RParen, "')'")?;
                 inner
             }
-            Token::Ident(name) => {
+            Token::Ident(name) | Token::QuotedIdent(name) => {
                 self.bump();
                 if self.eat(&Token::LParen) {
                     let distinct = self.eat(&Token::Distinct);

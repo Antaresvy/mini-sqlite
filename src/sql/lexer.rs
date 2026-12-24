@@ -23,6 +23,10 @@ pub enum Token {
     String(String),
     Blob(Vec<u8>),
     Ident(String),
+    /// Delimited identifier, never interpreted as a keyword or string literal.
+    QuotedIdent(String),
+    /// SQLite keyword without a dedicated grammar token in our SQL subset.
+    ReservedKeyword(String),
 
     // Keywords
     Select,
@@ -94,9 +98,170 @@ pub enum Token {
     Eof,
 }
 
+// The upstream SQLite language keyword list (147 entries as of SQLite 3.55):
+// https://www.sqlite.org/lang_keywords.html
+// The parser deliberately requires quoting ALL these words in identifier
+// positions, including those SQLite's full grammar permits via fallback.
+// Keep sorted for binary search; validate against sqlite3_keyword_name when
+// updating the supported SQLite language version.
+const SQLITE_KEYWORDS: &[&str] = &[
+    "ABORT",
+    "ACTION",
+    "ADD",
+    "AFTER",
+    "ALL",
+    "ALTER",
+    "ALWAYS",
+    "ANALYZE",
+    "AND",
+    "AS",
+    "ASC",
+    "ATTACH",
+    "AUTOINCREMENT",
+    "BEFORE",
+    "BEGIN",
+    "BETWEEN",
+    "BY",
+    "CASCADE",
+    "CASE",
+    "CAST",
+    "CHECK",
+    "COLLATE",
+    "COLUMN",
+    "COMMIT",
+    "CONFLICT",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "CURRENT",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "DATABASE",
+    "DEFAULT",
+    "DEFERRABLE",
+    "DEFERRED",
+    "DELETE",
+    "DESC",
+    "DETACH",
+    "DISTINCT",
+    "DO",
+    "DROP",
+    "EACH",
+    "ELSE",
+    "END",
+    "ESCAPE",
+    "EXCEPT",
+    "EXCLUDE",
+    "EXCLUSIVE",
+    "EXISTS",
+    "EXPLAIN",
+    "FAIL",
+    "FILTER",
+    "FIRST",
+    "FOLLOWING",
+    "FOR",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "GENERATED",
+    "GLOB",
+    "GROUP",
+    "GROUPS",
+    "HAVING",
+    "IF",
+    "IGNORE",
+    "IMMEDIATE",
+    "IN",
+    "INDEX",
+    "INDEXED",
+    "INITIALLY",
+    "INNER",
+    "INSERT",
+    "INSTEAD",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "KEY",
+    "LAST",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "MATCH",
+    "MATERIALIZED",
+    "NATURAL",
+    "NO",
+    "NOT",
+    "NOTHING",
+    "NOTNULL",
+    "NULL",
+    "NULLS",
+    "OF",
+    "OFFSET",
+    "ON",
+    "OR",
+    "ORDER",
+    "OTHERS",
+    "OUTER",
+    "OVER",
+    "PARTITION",
+    "PLAN",
+    "PRAGMA",
+    "PRECEDING",
+    "PRIMARY",
+    "QUERY",
+    "RAISE",
+    "RANGE",
+    "RECURSIVE",
+    "REFERENCES",
+    "REGEXP",
+    "REINDEX",
+    "RELEASE",
+    "RENAME",
+    "REPLACE",
+    "RESTRICT",
+    "RETURNING",
+    "RIGHT",
+    "ROLLBACK",
+    "ROW",
+    "ROWS",
+    "SAVEPOINT",
+    "SELECT",
+    "SET",
+    "TABLE",
+    "TEMP",
+    "TEMPORARY",
+    "THEN",
+    "TIES",
+    "TO",
+    "TRANSACTION",
+    "TRIGGER",
+    "UNBOUNDED",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "USING",
+    "VACUUM",
+    "VALUES",
+    "VIEW",
+    "VIRTUAL",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+    "WITHOUT",
+];
+
 impl Token {
+    pub(crate) fn is_identifier(&self) -> bool {
+        matches!(self, Self::Ident(_) | Self::QuotedIdent(_))
+    }
+
     fn from_keyword(word: &str) -> Option<Self> {
-        match word.to_ascii_uppercase().as_str() {
+        let upper = word.to_ascii_uppercase();
+        match upper.as_str() {
             "SELECT" => Some(Self::Select),
             "FROM" => Some(Self::From),
             "WHERE" => Some(Self::Where),
@@ -144,6 +309,9 @@ impl Token {
             "IF" => Some(Self::If),
             "EXISTS" => Some(Self::Exists),
             "LIKE" => Some(Self::Like),
+            _ if SQLITE_KEYWORDS.binary_search(&upper.as_str()).is_ok() => {
+                Some(Self::ReservedKeyword(upper))
+            }
             _ => None,
         }
     }
@@ -152,6 +320,22 @@ impl Token {
 /// Zero-regex hand-written SQL lexer with line/column diagnostics.
 pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>> {
     let bytes = input.as_bytes();
+    // A NUL is not a valid character in SQLite SQL text. Allowing it inside
+    // raw CREATE text can create a sqlite_schema statement SQLite cannot parse.
+    if let Some(offset) = bytes.iter().position(|&b| b == 0) {
+        let line = bytes[..offset].iter().filter(|&&b| b == b'\n').count() + 1;
+        let column = offset
+            - bytes[..offset]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |n| n + 1)
+            + 1;
+        return Err(Error::Syntax {
+            line,
+            column,
+            message: "NUL in SQL input".into(),
+        });
+    }
     let mut pos = 0usize;
     let mut line = 1usize;
     let mut col = 1usize;
@@ -286,25 +470,40 @@ pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>> {
             continue;
         }
 
-        // Quoted identifier ("..." or `...` or [...])
+        // Quoted identifier: "..." / `...` / [...]. SQLite doubles the
+        // closing quote inside double-quoted and backtick identifiers, but
+        // bracket identifiers end at the first ']'.
         if matches!(ch, b'"' | b'`' | b'[') {
             let end_byte = if ch == b'[' { b']' } else { ch };
             advance(&mut pos, &mut line, &mut col);
-            let id_start = pos;
-            while pos < bytes.len() && bytes[pos] != end_byte {
-                advance(&mut pos, &mut line, &mut col);
+            let mut ident = String::new();
+            let mut closed = false;
+            while pos < bytes.len() {
+                if bytes[pos] == end_byte {
+                    advance(&mut pos, &mut line, &mut col);
+                    if ch != b'[' && bytes.get(pos) == Some(&end_byte) {
+                        ident.push(end_byte as char);
+                        advance(&mut pos, &mut line, &mut col);
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                let c = input[pos..].chars().next().expect("UTF-8 char boundary");
+                ident.push(c);
+                for _ in 0..c.len_utf8() {
+                    advance(&mut pos, &mut line, &mut col);
+                }
             }
-            if pos >= bytes.len() {
+            if !closed {
                 return Err(Error::Syntax {
                     line: start_line,
                     column: start_col,
                     message: "unterminated quoted identifier".into(),
                 });
             }
-            let ident = input[id_start..pos].to_string();
-            advance(&mut pos, &mut line, &mut col);
             out.push(SpannedToken {
-                token: Token::Ident(ident),
+                token: Token::QuotedIdent(ident),
                 span: Span {
                     line: start_line,
                     column: start_col,

@@ -217,9 +217,8 @@ pub fn sync_parent_dir(file_path: &Path) -> Result<()> {
         } else {
             parent
         };
-        if let Ok(dir) = File::open(dir_path) {
-            let _ = dir.sync_all();
-        }
+        let dir = File::open(dir_path)?;
+        dir.sync_all()?;
     }
     Ok(())
 }
@@ -230,7 +229,7 @@ Drop 解开持有的 advisory lock，文件描述符随后由 File 字段关闭�
 
 unsafe 调用 libc::flock 的局部安全理由是 file.as_raw_fd 返回由仍存活的 File 持有的有效描述符。它没有把磁盘字节强转成 Rust 的引用，也没有透出一个长寿命裸指针。这是为了建立 OS 互操作边界而做的一次短小的 unsafe，不是对算法正确性的全面证明。
 
-`sync_parent_dir` 的存在是因为创建或删除日志文件时，不只是文件内容，目录项也是状态的一部分。当前片段中采用了 best-effort 方式尝试目录同步：若目录打开或同步失败，其错误没有向上传播。这是一个应当谨慎对待的当前实现边界。更严格的耐久性协议需要将目录同步失败纳入错误状态机，不能仅依据这个辅助函数返回 Ok 就声称真实磁盘上的目录项一定持久化。后续恢复章会明确这种实现与故障模型之间的差距。
+`sync_parent_dir` 的存在是因为创建或删除日志文件时，不只是文件内容，目录项也是状态的一部分。最终版打开主库、创建私有日志后，在数据库允许事务前同步父目录；目录打开或同步失败均返回错误，禁止将其当成成功。显式交接亦同步父目录。该模型仍以操作系统可靠实现 sync 语义为前提，后续恢复章将区分模拟的存储边界与设备实际行为。
 
 ### 小实验：为什么“没有 sidecar”不是并发许可证
 
@@ -1140,12 +1139,12 @@ sqlite3 "$d/fresh.db" 'PRAGMA integrity_check; PRAGMA page_count;'
 
 本章对应历史标签 `ch03-pager-storage`，配套源码中的接口在后续章节逐步扩展。我们现在有了可靠的页面读取边界、可替换的存储设备以及不会把未提交数据混入干净缓存的写集。下一章我们进入页面里真正的数据内容：用 SQLite 的特殊 Varint 编码表示小整数，用 Record header 与 serial type 将一行变化多端的 SQLite Value 变成跨语言可读的字节。
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch03-pager-storage`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch03-pager-storage`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch03-pager-storage
+git switch --detach v4-ch03-pager-storage
 cargo test --offline --locked --test chapter_03
 ```
 
@@ -1163,4 +1162,4 @@ fn root_and_bounds() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

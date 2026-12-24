@@ -52,7 +52,10 @@ pub fn run_integrity_check(reader: &impl PageReader) -> Result<Vec<String>> {
     for tbl in &catalog.tables {
         let tag = format!("table '{}'", tbl.name);
         walk_table_pages(reader, tbl.root_page, &tag, 0, &mut owners, &mut problems)?;
-        let table_rows = scan_table_all(reader, tbl.root_page)?;
+        let table_rows = scan_table_all(reader, tbl.root_page)?
+            .into_iter()
+            .map(|(rid, values)| Ok((rid, tbl.materialize_row(values)?)))
+            .collect::<Result<Vec<_>>>()?;
         if table_rows.windows(2).any(|w| w[0].0 >= w[1].0) {
             problems.push(format!(
                 "out-of-order or duplicate rowid in table {}",

@@ -682,12 +682,12 @@ cargo test storage::slotted::tests
 4. **思考题：如果允许单条 Record 超过 4088 字节怎么办？**
    仔细观察 `cells_fit_in_page()`：哪怕一个页里只放 1 条记录，单页可用空间最多也只有 `4088` 字节（Page 1 甚至只有 `3988` 字节）。当用户执行 `INSERT INTO articles VALUES (1, '<10KB 长文章>')` 时，Slotted Page 本身已经无能为力。这正是我们下一章要解决的问题——**Overflow Page（溢出页链）**！
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch05-slotted-page`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch05-slotted-page`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch05-slotted-page
+git switch --detach v4-ch05-slotted-page
 cargo test --offline --locked --test chapter_05
 ```
 
@@ -709,4 +709,4 @@ fn empty_root() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

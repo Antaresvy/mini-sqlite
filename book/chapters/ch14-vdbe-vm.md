@@ -213,15 +213,18 @@ impl RegisterFile {
 }
 ```
 
-而 `CompiledProgram`（`src/vdbe/compiler.rs`）则是编译器向虚拟机交付的唯一产物，它同时携带输出列名 `columns`、线性指令数组 `ops` 和寄存器数量 `num_registers`：
+而 `CompiledProgram`（`src/vdbe/compiler.rs`）则是编译器向虚拟机交付的唯一产物，它同时携带输出列名 `columns`、线性指令数组 `ops` 、寄存器数量 `num_registers` 以及快照表 schema 映射 `table_schemas`：
 
 ```rust
-// src/vdbe/compiler.rs
+/// Compiled VDBE program ready for `Vm::step()` / `Vm::run()` AND `EXPLAIN`.
 #[derive(Debug, Clone)]
 pub struct CompiledProgram {
     pub columns: Vec<String>,
     pub ops: Vec<Opcode>,
     pub num_registers: usize,
+    /// Snapshot schema for each table root opened by this program, so physical
+    /// short records can be interpreted safely without consulting another epoch.
+    pub table_schemas: BTreeMap<PageId, TableMeta>,
 }
 ```
 
@@ -257,10 +260,7 @@ PhysicalPlan::TableScan {
 } => {
     let cur = self.alloc_cursor();
     self.scope_cursors[*scope_idx] = Some(cur);
-    self.emit(Opcode::OpenReadTable {
-        cursor: cur,
-        root_page: table.root_page,
-    });
+    self.emit_open_read_table(cur, table);
     let rewind_addr = self.emit(Opcode::Rewind {
         cursor: cur,
         jump_if_empty: 0, // 占位：尚不知道 Close 的地址
@@ -381,6 +381,34 @@ pub struct Vm<'r, R: PageReader> {
 - 无论是只读的 MVCC 快照 `WalReadSnapshot`（独立 `SELECT`），还是包含未提交脏页叠加层的 `WriteTransaction`（显式事务内的 `SELECT`），只要实现了 `PageReader` trait，就能直接喂给 `Vm::new(program, reader)` 执行。
 - `trace_pcs: Vec<usize>` 公开暴露给测试与诊断工具，记录每一次取指的真实 PC 轨迹。如果虚拟机在偷懒绕过字节码，`trace_pcs` 会立刻暴露破绽。
 
+#### V4：快照 schema 与短 Record 的读取边界
+
+在官方 SQLite 文件中，ADD COLUMN 不必重写已有 Record；因此同样一张表的物理字段数可能不同。编译器 `emit_open_read_table` 同时发射 OpenReadTable 与保存该快照的 TableMeta。VM 在 Rewind、Next、SeekRowid 成功时使用同一 `materialize_cursor_row`：nullable 尾部缺失字段补成 NULL，列数超界、required 字段缺失和错误 rowid 占位则返回 Corrupt。不能简单以 Vec.get 缺失即 NULL 作为完整性规则。
+
+```rust
+fn emit_open_read_table(&mut self, cursor: usize, table: &TableMeta) {
+    self.table_schemas.insert(table.root_page, table.clone());
+    self.emit(Opcode::OpenReadTable {
+        cursor,
+        root_page: table.root_page,
+    });
+}
+
+fn materialize_cursor_row(
+    program: &CompiledProgram,
+    root_page: PageId,
+    values: Vec<Value>,
+) -> Result<Vec<Value>> {
+    program
+        .table_schemas
+        .get(&root_page)
+        .ok_or_else(|| Error::Execution(format!("missing schema for table root {root_page}")))?
+        .materialize_row(values)
+}
+```
+
+索引扫描和参数化索引 JOIN 最终都使用 SeekRowid 回表，因此无需引入另一个解释规则。WalReadSnapshot 保留旧表视图，程序携带来自同一个快照的 schema，不应在执行中读取另一个连接的新 schema。实际 ALTER 后的读取、回表、更新与快照隔离交叉验证见第 15 章。
+
 ### 14.5.2 逐段走查 `Vm::step()` 分发循环
 
 `Vm::step()` 的设计哲学与 `sqlite3_step()` 完全一致：**在一个无限 `loop` 中持续取指执行，直到遇到 `Opcode::ResultRow`（立即挂起并返回 `Ok(StepResult::Row(...))`，此时 `self.pc` 已经指向下一条指令，下次调用 `step()` 会无缝续跑）或遇到 `Opcode::Halt`（返回 `Ok(StepResult::Done)`）**。
@@ -411,40 +439,80 @@ pub fn step(&mut self) -> Result<StepResult> {
                     null_row: false,
                 };
             }
-            Opcode::Rewind { cursor, jump_if_empty } => {
-                let VmCursor::Table { cursor: cur, current, null_row, .. } = &mut self.cursors[cursor] else {
+            Opcode::Rewind {
+                cursor,
+                jump_if_empty,
+            } => {
+                let VmCursor::Table {
+                    cursor: cur,
+                    root_page,
+                    current,
+                    null_row,
+                } = &mut self.cursors[cursor]
+                else {
                     return Err(Error::Execution("Rewind on non-table cursor".into()));
                 };
                 *null_row = false;
                 if cur.rewind(self.reader)? {
-                    *current = Some(cur.current_row(self.reader)?);
+                    let (rid, vals) = cur.current_row(self.reader)?;
+                    *current = Some((
+                        rid,
+                        materialize_cursor_row(&self.program, *root_page, vals)?,
+                    ));
                 } else {
                     *current = None;
                     self.pc = jump_if_empty;
                 }
             }
             Opcode::Next { cursor, jump_to } => {
-                let VmCursor::Table { cursor: cur, current, null_row, .. } = &mut self.cursors[cursor] else {
+                let VmCursor::Table {
+                    cursor: cur,
+                    root_page,
+                    current,
+                    null_row,
+                } = &mut self.cursors[cursor]
+                else {
                     return Err(Error::Execution("Next on non-table cursor".into()));
                 };
                 *null_row = false;
                 if cur.advance(self.reader)? {
-                    *current = Some(cur.current_row(self.reader)?);
+                    let (rid, vals) = cur.current_row(self.reader)?;
+                    *current = Some((
+                        rid,
+                        materialize_cursor_row(&self.program, *root_page, vals)?,
+                    ));
                     self.pc = jump_to;
                 } else {
                     *current = None;
                 }
             }
-            Opcode::SeekRowid { cursor, rowid_reg, jump_if_missing } => {
+            Opcode::SeekRowid {
+                cursor,
+                rowid_reg,
+                jump_if_missing,
+            } => {
                 let key_val = self.registers.get(rowid_reg).clone();
-                let VmCursor::Table { root_page, current, null_row, .. } = &mut self.cursors[cursor] else {
+                let VmCursor::Table {
+                    root_page,
+                    current,
+                    null_row,
+                    ..
+                } = &mut self.cursors[cursor]
+                else {
                     return Err(Error::Execution("SeekRowid on non-table cursor".into()));
                 };
                 *null_row = false;
-                if let Value::Integer(raw_id) = key_val
-                    && let Some(vals) = seek_table_rowid(self.reader, *root_page, RowId(raw_id))?
-                {
-                    *current = Some((RowId(raw_id), vals));
+                if let Value::Integer(raw_id) = key_val {
+                    let rid = RowId(raw_id);
+                    if let Some(vals) = seek_table_rowid(self.reader, *root_page, rid)? {
+                        *current = Some((
+                            rid,
+                            materialize_cursor_row(&self.program, *root_page, vals)?,
+                        ));
+                    } else {
+                        *current = None;
+                        self.pc = jump_if_missing;
+                    }
                 } else {
                     *current = None;
                     self.pc = jump_if_missing;
@@ -715,12 +783,12 @@ fn vdbe_vm_step_executes_real_bytecode_and_matches_explain() {
 3. **思考题（寄存器生命周期复用）**：目前 `Compiler::alloc_reg()` 只增不减（类似 SSA 虚拟寄存器分配）。如果一个复杂查询包含 20 层嵌套 `Filter`，会分配 20 个 `pred_reg`。请思考：在什么情况下可以安全复用同一个临时寄存器？为什么 `matched_reg`（JOIN 匹配标志）和 `counter_reg`（LIMIT 计数器）在循环内绝对不能被其他表达式覆盖？
 4. **思考题（错误中断与资源清理）**：如果 `Vm::step()` 在执行到第 50 行时，因为某条记录底层磁盘页损坏而返回 `Err(Error::Corrupt(...))`，此时 `Vm` 中已经打开的 `cursors` 和 `sorters` 会发生资源泄漏吗？请结合 Rust 的所有权与 `Drop` 机制给出分析。
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch14-vdbe-vm`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch14-vdbe-vm`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch14-vdbe-vm
+git switch --detach v4-ch14-vdbe-vm
 cargo test --offline --locked --test chapter_14
 ```
 
@@ -780,4 +848,4 @@ fn arithmetic_extremes_match_sqlite() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

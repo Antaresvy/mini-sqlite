@@ -148,9 +148,8 @@ pub fn sync_parent_dir(file_path: &Path) -> Result<()> {
         } else {
             parent
         };
-        if let Ok(dir) = File::open(dir_path) {
-            let _ = dir.sync_all();
-        }
+        let dir = File::open(dir_path)?;
+        dir.sync_all()?;
     }
     Ok(())
 }

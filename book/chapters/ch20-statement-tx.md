@@ -678,12 +678,12 @@ fn independent_connections_isolate_explicit_transactions() {
 4. **未提交连接的自动清理**：
    如果一个持有 `BEGIN` 活跃事务的 `Connection` 在另一个线程中意外 `panic` 退出，请追踪 `Connection` → `ActiveTxHandle` → `WriteTransaction` → `Arc<WalReadSnapshot>` 的完整 `Drop` 链条，确认它是否会泄露任何锁或活跃读者注册表条目。
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch20-statement-tx`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch20-statement-tx`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch20-statement-tx
+git switch --detach v4-ch20-statement-tx
 cargo test --offline --locked --test chapter_20
 ```
 
@@ -709,4 +709,4 @@ fn discarded_statement() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

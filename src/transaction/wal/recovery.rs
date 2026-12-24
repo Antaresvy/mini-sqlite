@@ -73,12 +73,15 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
         if fhdr.cumulative_crc != expected_crc {
             return Err(corrupt("cumulative CRC mismatch"));
         }
+        let previous_crc = prev_crc;
         prev_crc = expected_crc;
         pending.push((
             fhdr.page_id,
             FrameEntry {
                 frame_no: fno,
                 file_offset: off,
+                header: fhdr,
+                previous_crc,
             },
             fhdr.db_pages_on_commit,
         ));

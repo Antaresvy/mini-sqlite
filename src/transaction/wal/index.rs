@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::transaction::wal::format::WalFrameHeader;
 use crate::types::PageId;
 
 pub type FrameNo = u64;
@@ -8,6 +9,12 @@ pub type FrameNo = u64;
 pub struct FrameEntry {
     pub frame_no: FrameNo,
     pub file_offset: u64,
+    /// Previously validated frame metadata, including cumulative CRC and salts.
+    /// It is retained even after recovery so a later disk read cannot silently
+    /// substitute a different page, commit marker, or self-consistent CRC.
+    pub header: WalFrameHeader,
+    /// Cumulative CRC of the preceding frame (0 for the first frame).
+    pub previous_crc: u32,
 }
 
 /// Multi-version in-memory WAL frame index mapping `PageId -> ascending Vec<FrameEntry>`.
@@ -52,6 +59,18 @@ impl WalIndex {
                 }
             }
         }
+        out
+    }
+
+    /// Enumerate the complete committed history, including superseded versions.
+    /// Checkpoint and append must verify these before destroying/reusing the WAL.
+    pub fn entries_through(&self, mark: FrameNo) -> Vec<FrameEntry> {
+        let mut out: Vec<_> = self
+            .pages
+            .values()
+            .flat_map(|entries| entries.iter().take_while(|e| e.frame_no <= mark).copied())
+            .collect();
+        out.sort_unstable_by_key(|e| e.frame_no);
         out
     }
 

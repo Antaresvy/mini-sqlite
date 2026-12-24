@@ -893,12 +893,12 @@ cargo test --offline --locked --test index_integrity_v3
 3. **思考题（覆盖索引与回表优化）**：在 `IndexBtreeCursor` 中，每条索引项已经包含了 `[col_0, ..., col_{k-1}, rowid]`。如果用户执行 `SELECT v FROM b WHERE v >= 100 AND v <= 200`（查询所需的所有列都已经在索引里了），当前执行计划仍然会做一次 `IdxRowid -> SeekRowid` 回表。请思考：在什么条件下可以安全跳过 `SeekRowid` 实现 **Covering Index（覆盖索引）**？如果 `b` 表还有额外的 `WHERE other_col > 0` 呢？
 4. **思考题（前驱替换导致内节点溢出）**：在 `index_delete_local` 的内节点替换中，我们构造候选的新父页 Cell 列表，而不是先修改源叶再检查容量。如果被删的键很短（比如 10 字节），而拉上来的前驱键很长（比如 900 字节），导致替换后的 `0x02` 内节点超过了 4096 字节怎么办？现有实现会改试后继或进行同根重建。请结合 `cells_fit_in_page` 设计局部兄弟页重平衡或分裂补救流程。
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch16-index-btree`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch16-index-btree`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch16-index-btree
+git switch --detach v4-ch16-index-btree
 cargo test --offline --locked --test chapter_16
 ```
 
@@ -987,4 +987,4 @@ fn unique_promoted_key_and_interior_delete() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

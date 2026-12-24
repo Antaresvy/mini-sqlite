@@ -66,7 +66,7 @@ def verify_stage_snippets():
         if not 1 <= n <= 24:
             continue
         text = chapter.read_text()
-        stage = re.search(r"## 阶段源码实验（v[23]）[\s\S]+?git switch --detach (v[23]-ch\d\d-[-a-z0-9]+)[\s\S]+?```rust\n([\s\S]+?)\n```", text)
+        stage = re.search(r"## 阶段源码实验（v[234]）[\s\S]+?git switch --detach (v[234]-ch\d\d-[-a-z0-9]+)[\s\S]+?```rust\n([\s\S]+?)\n```", text)
         if not stage:
             raise RuntimeError(f"{chapter.name} lacks a complete stage experiment")
         tag, displayed = stage.groups()

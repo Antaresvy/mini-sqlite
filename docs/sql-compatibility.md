@@ -29,3 +29,11 @@
 - 普通重复 INSERT 目标列按照 SQLite 的首次匹配决定存储值；`INTEGER PRIMARY KEY` RowId 别名使用最后一次匹配的特殊规则；被覆盖的表达式仍须绑定和求值。
 - UNIQUE 索引的重复检查以索引列前缀为依据，不包含最终 RowId；含任意 NULL 的前缀允许重复。数值比较中的负零与正零等价。
 - 表与索引名称统一检查；重复主键声明在解析和元数据校验处拒绝；普通索引不因名称含 UNIQUE 就变成唯一索引。
+
+
+## 标识符与 SQL 文本（v4）
+
+- 按[SQLite 官方关键字清单](https://www.sqlite.org/lang_keywords.html)区分普通 Ident、语法关键字/ReservedKeyword 和 QuotedIdent。名称位置要求所有关键字必须被引用，即使官方 SQLite 的完整上下文语法可能接受某些裸关键字；这些外部 Schema 明确拒绝写入，不做猜测性解释。
+- 双引号、反引号和方括号引用名称；双引号和反引号内部以双写闭符号表示一个实际字符，方括号在第一次右方括号结束。单引号仅用于字符串。引用名称中的 Unicode 通过 UTF-8 字符解码，原始 SQL Span 保留合法引用与转义。
+- DDL 与 Catalog 共用同一 token parser，使用解码后的对象名验证目录身份；拒绝 NUL 字节和未完整解析的 SQL，防止生成官方 SQLite 无法重开的 Schema。
+- 本子集不宣称完整 SQLite 上下文关键字回退或所有标识符、类型与约束语法均受支持；回归测试使用官方 sqlite3 验证可接受与拒绝路径后的真实完整性。

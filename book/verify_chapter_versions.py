@@ -18,8 +18,8 @@ def out(*args, cwd=ROOT):
 def main():
     os.environ.setdefault("CARGO_BUILD_JOBS", "2")
     parser = argparse.ArgumentParser(description=__doc__)
-    default = "v3" if out("git", "tag", "--list", "v3-ch*") else "v2"
-    parser.add_argument("--edition", choices=("v2", "v3"), default=default)
+    default = next((v for v in ("v4", "v3", "v2") if out("git", "tag", "--list", f"{v}-ch*")), "v2")
+    parser.add_argument("--edition", choices=("v2", "v3", "v4"), default=default)
     edition = parser.parse_args().edition
     tags = sorted(t for t in out("git", "tag", "--list", f"{edition}-ch*").splitlines()
                   if re.fullmatch(rf"{edition}-ch\d\d-.+", t))

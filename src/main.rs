@@ -33,9 +33,11 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(cmd) = matches.get_one::<String>("cmd") {
         execute_repl_command(&db, db_path.as_ref(), cmd)?;
-        db.prepare_for_sqlite3()?;
+        db.close_for_handoff()?;
         return Ok(());
     }
 
-    run_repl(&db, db_path.as_ref())
+    run_repl(&db, db_path.as_ref())?;
+    db.close_for_handoff()?;
+    Ok(())
 }

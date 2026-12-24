@@ -158,16 +158,20 @@ impl<'r, R: PageReader> Vm<'r, R> {
                 } => {
                     let VmCursor::Table {
                         cursor: cur,
+                        root_page,
                         current,
                         null_row,
-                        ..
                     } = &mut self.cursors[cursor]
                     else {
                         return Err(Error::Execution("Rewind on non-table cursor".into()));
                     };
                     *null_row = false;
                     if cur.rewind(self.reader)? {
-                        *current = Some(cur.current_row(self.reader)?);
+                        let (rid, vals) = cur.current_row(self.reader)?;
+                        *current = Some((
+                            rid,
+                            materialize_cursor_row(&self.program, *root_page, vals)?,
+                        ));
                     } else {
                         *current = None;
                         self.pc = jump_if_empty;
@@ -176,16 +180,20 @@ impl<'r, R: PageReader> Vm<'r, R> {
                 Opcode::Next { cursor, jump_to } => {
                     let VmCursor::Table {
                         cursor: cur,
+                        root_page,
                         current,
                         null_row,
-                        ..
                     } = &mut self.cursors[cursor]
                     else {
                         return Err(Error::Execution("Next on non-table cursor".into()));
                     };
                     *null_row = false;
                     if cur.advance(self.reader)? {
-                        *current = Some(cur.current_row(self.reader)?);
+                        let (rid, vals) = cur.current_row(self.reader)?;
+                        *current = Some((
+                            rid,
+                            materialize_cursor_row(&self.program, *root_page, vals)?,
+                        ));
                         self.pc = jump_to;
                     } else {
                         *current = None;
@@ -210,7 +218,10 @@ impl<'r, R: PageReader> Vm<'r, R> {
                     if let Value::Integer(raw_id) = key_val {
                         let rid = RowId(raw_id);
                         if let Some(vals) = seek_table_rowid(self.reader, *root_page, rid)? {
-                            *current = Some((rid, vals));
+                            *current = Some((
+                                rid,
+                                materialize_cursor_row(&self.program, *root_page, vals)?,
+                            ));
                         } else {
                             *current = None;
                             self.pc = jump_if_missing;
@@ -582,6 +593,18 @@ impl<'r, R: PageReader> Vm<'r, R> {
             })
             .collect()
     }
+}
+
+fn materialize_cursor_row(
+    program: &CompiledProgram,
+    root_page: PageId,
+    values: Vec<Value>,
+) -> Result<Vec<Value>> {
+    program
+        .table_schemas
+        .get(&root_page)
+        .ok_or_else(|| Error::Execution(format!("missing schema for table root {root_page}")))?
+        .materialize_row(values)
 }
 
 /// Compile `PhysicalPlan` into VDBE bytecode AND execute it through `Vm::run()`.

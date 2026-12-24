@@ -162,76 +162,79 @@ impl Drop for WalReadSnapshot {
 
 ```rust
 // src/transaction/wal/engine.rs
-pub fn checkpoint(&self, mode: CheckpointMode) -> Result<CheckpointResult> {
-    let _wg = self.write_lock.lock();
+    pub fn checkpoint(&self, mode: CheckpointMode) -> Result<CheckpointResult> {
+        let _wg = self.write_lock.lock();
 
-    let (committed, already_cp, safe_limit, to_flush, no_readers, db_pages) = {
-        let st = self.state.read();
-        let safe_limit = st.checkpoint_safe_limit();
-        let latest_per_page = st
-            .index
-            .latest_frames_in_range(st.checkpointed_frame, safe_limit);
-        (
-            st.committed_frame,
-            st.checkpointed_frame,
-            safe_limit,
-            latest_per_page,
-            st.readers.is_empty(),
-            st.commit_db_pages
-                .range(..=safe_limit)
-                .next_back()
-                .map(|(_, &p)| p)
-                .unwrap_or(st.db_pages_at_commit),
-        )
-    };
+        let (committed, already_cp, safe_limit, to_flush, no_readers, db_pages) = {
+            let st = self.state.read();
+            let safe_limit = st.checkpoint_safe_limit();
+            let latest_per_page = st
+                .index
+                .latest_frames_in_range(st.checkpointed_frame, safe_limit);
+            (
+                st.committed_frame,
+                st.checkpointed_frame,
+                safe_limit,
+                latest_per_page,
+                st.readers.is_empty(),
+                st.commit_db_pages
+                    .range(..=safe_limit)
+                    .next_back()
+                    .map(|(_, &p)| p)
+                    .unwrap_or(st.db_pages_at_commit),
+            )
+        };
 
-    let target_cp = safe_limit.max(already_cp);
-    if !to_flush.is_empty() || target_cp > already_cp {
-        let wal_gen = self.state.read().generation;
-        for (&pid, entry) in &to_flush {
-            if pid.get() > db_pages {
-                continue;
+        let target_cp = safe_limit.max(already_cp);
+        // Validate the whole committed prefix before ANY main-file writes,
+        // even if the requested operation only truncates an already
+        // checkpointed log. An older overwritten frame may still poison
+        // restart or be needed by a snapshot. Retain exactly the verified
+        // page images we intend to write, avoiding a second unchecked read.
+        let mut wanted = to_flush;
+        wanted.retain(|pid, _| pid.get() <= db_pages);
+        let verified = self.verify_committed_prefix(Some(&wanted))?;
+        if !verified.is_empty() || target_cp > already_cp {
+            for (pid, page) in verified {
+                self.main_db
+                    .write_at(pid.file_offset(PAGE_SIZE), page.as_ref())?;
+                self.main_cache.put_clean(pid, page);
             }
-            let page = self.read_wal_frame_page(wal_gen, *entry)?;
             self.main_db
-                .write_at(pid.file_offset(PAGE_SIZE), page.as_ref())?;
-            self.main_cache.put_clean(pid, page);
+                .set_len((db_pages as u64) * (PAGE_SIZE as u64))?;
+            self.main_db.sync()?;
+
+            self.state.write().checkpointed_frame = target_cp;
         }
-        self.main_db
-            .set_len((db_pages as u64) * (PAGE_SIZE as u64))?;
-        self.main_db.sync()?;
 
-        self.state.write().checkpointed_frame = target_cp;
-    }
-
-    let blocked = target_cp < committed;
-    if mode == CheckpointMode::Truncate && !blocked && no_readers {
-        let mut st = self.state.write();
-        // Double-check under write lock that no new reader registered concurrently.
-        if st.readers.is_empty() && st.checkpointed_frame == st.committed_frame {
-            self.wal_storage.set_len(0)?;
-            // Once the volatile WAL is truncated, never leave the index
-            // pointing at missing bytes, even if the following sync fails.
-            // The main database is already durable. On power loss, the
-            // previous durable WAL is safe to replay against it.
-            self.wal_cache.clear();
-            let final_pages = st.db_pages_at_commit;
-            st.reset_after_full_checkpoint(final_pages);
-            self.wal_storage.sync()?;
-            return Ok(CheckpointResult {
-                busy: false,
-                log_frames: 0,
-                checkpointed_frames: 0,
-            });
+        let blocked = target_cp < committed;
+        if mode == CheckpointMode::Truncate && !blocked && no_readers {
+            let mut st = self.state.write();
+            // Double-check under write lock that no new reader registered concurrently.
+            if st.readers.is_empty() && st.checkpointed_frame == st.committed_frame {
+                self.wal_storage.set_len(0)?;
+                // Once the volatile WAL is truncated, never leave the index
+                // pointing at missing bytes, even if the following sync fails.
+                // The main database is already durable. On power loss, the
+                // previous durable WAL is safe to replay against it.
+                self.wal_cache.clear();
+                let final_pages = st.db_pages_at_commit;
+                st.reset_after_full_checkpoint(final_pages);
+                self.wal_storage.sync()?;
+                return Ok(CheckpointResult {
+                    busy: false,
+                    log_frames: 0,
+                    checkpointed_frames: 0,
+                });
+            }
         }
-    }
 
-    Ok(CheckpointResult {
-        busy: blocked || (mode == CheckpointMode::Truncate && !no_readers),
-        log_frames: committed,
-        checkpointed_frames: target_cp,
-    })
-}
+        Ok(CheckpointResult {
+            busy: blocked || (mode == CheckpointMode::Truncate && !no_readers),
+            log_frames: committed,
+            checkpointed_frames: target_cp,
+        })
+    }
 ```
 
 请细品这段代码中两处堪称教科书级的并发防错设计：
@@ -264,6 +267,88 @@ pub fn reset_after_full_checkpoint(&mut self, final_db_pages: u32) {
     self.index.clear();
 }
 ```
+
+### 第五轮补强：先完整预检，再回写，不以缓存或曾经回写成功为校验凭据
+
+注意修订后 Checkpoint 中 `to_flush` 与 `verified` 不再混为一谈。to_flush 只描述安全水位内每一页的最新待回写版本，它不是完整 WAL 日志。假设 Frame 2 的 Page 5 已被 Frame 8 覆盖，且没有需要 Frame 2 的旧读者，照常 SELECT 能读取 Frame 8；如果 Frame 2 发生介质损坏，单看 to_flush 就可能完全漏掉这一损坏。但重启 scanner 仍需遍历 Frame 2，Truncate 若直接销毁该日志，将悄悄丢掉损坏证据。我们要求 Checkpoint 验证所有已经确认的完整帧，包含被覆盖的帧，甚至此前已经 Passive 同步到主库且本次仅需 Truncate 的日志。
+
+做法是在 `write_lock` 门闩内先获取预期头、提交上界以及 WalIndex 中按 frame_no 重新排列的全部 FrameEntry，验证其数量连续、不重复并且 previous_crc、salt、累计 CRC 与预期状态一致；读取并验证当前日志每一个帧的真正存储字节。在同一趟扫描中，只保留本次 to_flush 需要的页镜像（Arc<PageBuf>），其余页不占长驻内存。只有整个预检成功，才允许从这些已验证的缓冲区回写主库。这里故意避免“验证一次，再进行第二次未检查的 I/O”。
+
+```rust
+// src/transaction/wal/engine.rs
+    fn verify_committed_prefix(
+        &self,
+        retain: Option<&BTreeMap<PageId, FrameEntry>>,
+    ) -> Result<BTreeMap<PageId, Arc<PageBuf>>> {
+        let (expected_header, committed, last_crc, entries) = {
+            let st = self.state.read();
+            (
+                WalHeader {
+                    generation: st.generation,
+                    page_size: PAGE_SIZE as u32,
+                    salt1: st.salt1,
+                    salt2: st.salt2,
+                },
+                st.committed_frame,
+                st.last_crc,
+                st.index.entries_through(st.committed_frame),
+            )
+        };
+        let mut verified = BTreeMap::new();
+        if committed == 0 {
+            return Ok(verified);
+        }
+        if entries.len() as u64 != committed {
+            return Err(Error::Corrupt(
+                "WAL in-memory index has missing or duplicate frames".into(),
+            ));
+        }
+        if self.wal_storage.len()? < frame_offset(committed + 1) {
+            return Err(Error::Corrupt(
+                "truncated committed WAL; preserving remaining log".into(),
+            ));
+        }
+        verify_header(self.wal_storage.as_ref(), expected_header)?;
+        let mut previous_crc = 0;
+        for (pos, entry) in entries.into_iter().enumerate() {
+            if entry.frame_no != pos as u64 + 1
+                || entry.previous_crc != previous_crc
+                || entry.header.salt1 != expected_header.salt1
+                || entry.header.salt2 != expected_header.salt2
+            {
+                return Err(Error::Corrupt("WAL in-memory frame chain mismatch".into()));
+            }
+            let page = read_verified_frame(self.wal_storage.as_ref(), entry)?;
+            previous_crc = entry.header.cumulative_crc;
+            let pid = entry.header.page_id;
+            if retain.is_some_and(|entries| {
+                entries
+                    .get(&pid)
+                    .is_some_and(|e| e.frame_no == entry.frame_no)
+            }) {
+                verified.insert(pid, Arc::new(page));
+            }
+        }
+        if previous_crc != last_crc || retain.is_some_and(|wanted| verified.len() != wanted.len()) {
+            return Err(Error::Corrupt(
+                "WAL committed state disagrees with frame index".into(),
+            ));
+        }
+        Ok(verified)
+    }
+```
+
+所以即使验证最后一帧时发生 transient I/O error，主库也尚未发生任何回写，WAL 原字节和内存水位均保留。这项原子门禁不同于真正的主库写入阶段：如果后者在已经通过验证后遇到硬件 I/O 失败，仍可能留下未同步的主库部分修改；完整 WAL 保留，启动时通过第 22.5 节的合并视图恢复。但在已知损坏 WAL 或读取验证失败时，不应该连主库的一页都发布出去。
+
+主库全部写入并 sync 成功后才推进 `checkpointed_frame`。当安全允许 Truncate，volatile 文件截断成功时内存索引已经不能继续指向不存在的帧，因此先重置代际和索引，再对空 WAL 进行 sync。若最后一次 sync 失败，旧 durable WAL 可能在重启后出现，但其数据已同步到主库；在当前进程中切换到 Rollback Journal **仍须重新 Truncate 并确认 sync 成功**（即使 committed_frame 已经是 0）。否则旧 durable WAL 可能覆盖之后已确认的原地提交。专项测试连续两次模拟截断 sync 失败，要求切模式拒绝，直到第三次同步真正成功；再提交 Rollback Journal 更新、断电并重启，结果仍为最后一次更新。
+
+```bash
+cargo test --offline --locked --test wal_live_integrity checkpoint_validates_superseded_frames_even_if_previously_checkpointed
+cargo test --offline --locked --test wal_live_integrity checkpoint_preflight_read_error_has_no_partial_main_writes_and_can_retry
+cargo test --offline --locked --test wal_live_integrity wal_truncate_sync_failure_cannot_replay_over_acknowledged_rollback_commit
+```
+
+代价要如实说明：每次非空 WAL 提交与 Checkpoint 预检当前完整提交前缀，需要重读 O(F) 个历史帧，并为索引序列排序（F 为当前代际提交帧数）；长时间不 Checkpoint 时累计开销显著。本教学实现选择确定性的保守校验，而非宣称已有生产级快速完整性保障。缓存仍能支持版本隔离和相同 Arc 复用，但不能代替持久介质检查。真实系统可以讨论周期性 scrub、带可信介质校验的数据布局、日志生命周期管理或更高级错误检测策略，不应在未建立正确性边界前简单删掉预检。
 
 ### Checkpoint 的另一个崩溃窗口：Page 1 已落盘，物理文件还没长大
 
@@ -400,20 +485,35 @@ let _ = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
 ```rust
 // src/database.rs
 pub fn set_journal_mode(&self, mode: JournalMode) -> Result<()> {
+    // Check RecoveryRequired while holding the writer gate. Otherwise a
+    // failed commit could change state between the check and acquiring it.
+    let writer_busy = self.inner.writer_busy.lock();
     if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
         return Err(Error::Transaction(
             "database requires recovery; journal mode switch blocked".into(),
         ));
     }
-    // Journal mode is a database-wide setting; a live writer must not
-    // change persistence protocol halfway through its transaction.
-    let writer_busy = self.inner.writer_busy.lock();
     if *writer_busy {
         return Err(Error::DatabaseLocked);
     }
     let mut cur = self.inner.mode.lock();
-    if *cur != mode && self.inner.wal.active_reader_count() > 0 {
-        return Err(Error::DatabaseLocked);
+    if *cur != mode {
+        if self.inner.wal.active_reader_count() > 0 {
+            return Err(Error::DatabaseLocked);
+        }
+        // Mode switching must never carry a previous HOT rollback log
+        // into a new persistence protocol.
+        let clean = self.inner.journal_storage.len().and_then(|len| {
+            if len != 0 {
+                Err(Error::Transaction("rollback journal requires recovery".into()))
+            } else {
+                self.inner.journal_storage.sync()
+            }
+        });
+        if let Err(error) = clean {
+            *self.inner.db_state.lock() = DatabaseState::RecoveryRequired;
+            return Err(error);
+        }
     }
     if *cur == JournalMode::Wal && mode == JournalMode::RollbackJournal {
         // P0-4 fix: NEVER switch away from WAL while active readers block Truncate Checkpoint!
@@ -426,27 +526,72 @@ pub fn set_journal_mode(&self, mode: JournalMode) -> Result<()> {
     Ok(())
 }
 
-pub fn prepare_for_sqlite3(&self) -> Result<()> {
-    if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+// DbInner 的内部共享屏障
+fn prepare_handoff(&self) -> Result<()> {
+    let writer_busy = self.writer_busy.lock();
+    // Check recovery state under the writer gate: an earlier writer may
+    // have failed while we were waiting to acquire it.
+    if *self.db_state.lock() == DatabaseState::RecoveryRequired {
         return Err(Error::Transaction(
-            "database is in RecoveryRequired state; handoff blocked until recovered".into(),
+            "database requires recovery; handoff blocked".into(),
         ));
     }
-    let writer_busy = self.inner.writer_busy.lock();
-    if *writer_busy || self.inner.wal.active_reader_count() > 0 {
+    if *writer_busy || self.wal.active_reader_count() > 0 {
         return Err(Error::DatabaseLocked);
     }
-    let res = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
-    if res.busy || res.log_frames > 0 {
+    // An observed zero-length rollback journal alone does not prove the
+    // truncation reached durable media. Never hand off if a hot journal
+    // remains, and sync the empty log before any competing log protocol.
+    if self.journal_storage.len()? != 0 {
+        return Err(Error::Transaction(
+            "rollback journal is not empty; reopen mini-sqlite for recovery".into(),
+        ));
+    }
+    self.journal_storage.sync()?;
+    let res = self.wal.checkpoint(CheckpointMode::Truncate)?;
+    if res.busy || res.log_frames > 0 || self.wal.active_reader_count() > 0 {
         return Err(Error::DatabaseLocked);
     }
-    self.inner.main_db.sync()?;
-    if let Some(ref p) = self.inner.db_path {
-        let _ = sync_parent_dir(p);
+    self.main_db.sync()?;
+    if let Some(ref p) = self.db_path {
+        sync_parent_dir(p)?;
     }
     Ok(())
 }
+
+// Database 对外接口
+pub fn prepare_for_sqlite3(&self) -> Result<()> {
+    self.inner.prepare_handoff()
+}
+
+pub fn close_for_handoff(self) -> Result<()> {
+    let mut inner = Arc::try_unwrap(self.inner).map_err(|_| Error::DatabaseLocked)?;
+    // Do not silently retry a failed explicit close in Drop. Reopening
+    // mini-sqlite later will recover its private logs.
+    inner.auto_handoff_on_drop = false;
+    if inner.active_tx.get_mut().is_some() {
+        return Err(Error::DatabaseLocked);
+    }
+    inner.prepare_handoff()
+}
 ```
+
+
+### 为什么普通 Drop 不能作为交接成功的凭据？
+
+第五轮审查还发现：在 WAL 模式已经确认提交后只调用 `drop(db)`，官方 SQLite 可能只读到旧主库。提交所持久化的是私有 WAL；关闭 Rust 对象不天然代表 Checkpoint、日志失效和文件同步都成功。
+
+当前文件-backed 最后所有者析构会回滚未提交的默认事务，并尝试交接清理。故障注入及自定义 Storage 则明确保持 Drop 不自动 Checkpoint；这样模拟断电的测试不会意外变成正常关闭。由于析构函数不能携带 I/O Result，正确的跨引擎调用方式必须检查 `close_for_handoff(self)`；仅需准备文件时可以检查 `prepare_for_sqlite3()`，但之后须释放所有连接与快照，并确保没有后续写入。发生 RecoveryRequired、坏日志、忙快照或同步失败，要保留日志并在 mini-sqlite 中重新恢复，不能直接打开主库。
+
+### 可运行的关闭与重启实验
+
+```bash
+cargo test --offline --locked --test close_handoff_v4
+cargo test --offline --locked --test v4_review documented_normal_close_must_handoff_or_require_explicit_close
+```
+
+前一个测试组不仅检查显式 close 之后的 SQLite 完整性，还启动独立子进程，在 WAL 提交后直接退出进程，绕过 Rust Drop。父进程先确认私有 WAL 尚有数据，再重开数据库、提交新值、显式交接，并让官方 SQLite 检查结果。再通过持有旧快照、额外连接、故意失败的 journal sync 验证拒绝路径。只有调用者收到成功结果才授权对外交接。
+
 
 ---
 
@@ -461,10 +606,10 @@ pub fn prepare_for_sqlite3(&self) -> Result<()> {
 | 缓存层级 | 数据结构 | 缓存键 | 存放内容与不变量 |
 | :---: | :--- | :--- | :--- |
 | **L1：事务私有写集** | `WriteTransaction::dirty_pages` | `PageId` | 仅当前未提交写事务可见；事务回滚直接丢弃，**永不污染全局缓存** |
-| **L2：WAL 帧缓存** | `WalFrameCache` | **`(wal_generation, frame_no)`** | 某一代 WAL 内的帧一旦写入即**永久不可变**！不同 `read_mark` 的并发读者安全共享，绝不串版本 |
+| **L2：WAL 帧缓存** | `WalFrameCache` | **`(wal_generation, frame_no)`** | 正常引擎操作中某代已发布帧不会被覆盖；不同 read_mark 共享版本，介质字节仍可能损坏，必须重新读取校验 |
 | **L3：主库净页缓存** | `MainDbCache` | `PageId` | **仅存主 `.db` 中已提交的干净页**；驱逐（Eviction）永不触发写盘，绝不破坏事务原子性 |
 
-来看 `src/storage/cache.rs` 中 `MainDbCache` 与 `WalFrameCache` 的极简高效实现——两者均以 `Arc<PageBuf>` 为值，并发读者命中缓存时只需原子引用计数 `+1`，彻底消灭 4KB 内存拷贝：
+来看 `src/storage/cache.rs` 中 `MainDbCache` 与 `WalFrameCache` 的极简高效实现——两者均以 `Arc<PageBuf>` 为值，主库缓存可以直接复用 Arc；WAL 缓存命中时也要核验当前磁盘字节，只有相等才复用 Arc：
 
 ```rust
 // src/storage/cache.rs
@@ -501,7 +646,7 @@ impl WalFrameCache {
 }
 ```
 
-看看 `WalReadSnapshot::read_page`（位于 `src/transaction/wal/engine.rs`）如何按 `WAL Index -> WalFrameCache -> wal_storage -> MainDbCache -> main_db` 的清晰层次穿透读取：
+看看 `WalReadSnapshot::read_page`（位于 `src/transaction/wal/engine.rs`）如何按 `WAL Index -> 真实 wal_storage 完整验证 -> 相等的 WalFrameCache Arc -> 无 WAL 版本时才回退 MainDbCache / main_db` 的清晰层次穿透读取：
 
 ```rust
 // src/transaction/wal/engine.rs
@@ -515,15 +660,15 @@ impl PageReader for WalReadSnapshot {
         }
         let found = self.state.read().lookup_frame(id, self.read_mark);
         if let Some((wal_gen, entry)) = found {
-            if let Some(cached) = self.wal_cache.get(wal_gen, entry.frame_no) {
-                return Ok(cached);
+            if entry.header.page_id != id {
+                return Err(Error::Corrupt("WAL frame index page id mismatch".into()));
             }
-            let mut buf = [0u8; PAGE_SIZE];
-            self.wal_storage
-                .read_at(entry.file_offset + (WAL_FRAME_HEADER_SIZE as u64), &mut buf)?;
-            let arc = Arc::new(buf);
-            self.wal_cache.put(wal_gen, entry.frame_no, Arc::clone(&arc));
-            return Ok(arc);
+            return read_verified_cached_frame(
+                self.wal_storage.as_ref(),
+                self.wal_cache.as_ref(),
+                wal_gen,
+                entry,
+            );
         }
         if let Some(cached) = self.main_cache.get(id) {
             return Ok(cached);
@@ -534,7 +679,53 @@ impl PageReader for WalReadSnapshot {
         self.main_cache.put_clean(id, Arc::clone(&arc));
         Ok(arc)
     }
+
+    fn page_count(&self) -> u32 {
+        self.db_pages
+    }
+
+    fn header(&self) -> &DatabaseHeader {
+        &self.header
+    }
 }
+```
+
+修订后的共享入口验证实际存储并处理缓存复用，完整源码如下：
+
+```rust
+// src/transaction/wal/engine.rs
+fn read_verified_cached_frame(
+    storage: &dyn Storage,
+    cache: &WalFrameCache,
+    generation: u64,
+    entry: FrameEntry,
+) -> Result<Arc<PageBuf>> {
+    verify_header(
+        storage,
+        WalHeader {
+            generation,
+            page_size: PAGE_SIZE as u32,
+            salt1: entry.header.salt1,
+            salt2: entry.header.salt2,
+        },
+    )?;
+    let page = read_verified_frame(storage, entry)?;
+    if let Some(cached) = cache.get(generation, entry.frame_no) {
+        // Reuse an Arc only when it equals the freshly verified bytes.
+        if cached.as_ref() == &page {
+            return Ok(cached);
+        }
+    }
+    let page = Arc::new(page);
+    cache.put(generation, entry.frame_no, Arc::clone(&page));
+    Ok(page)
+}
+```
+
+本次验收专门让旧快照先读取 v=1 以填充缓存，新事务提交 v=2，然后损坏第一笔提交的旧表页。最新快照仍可正常读 v=2（当前帧有效），旧快照不能用缓存掩盖已损坏的历史帧，查询必须明确失败；Checkpoint 也不得销毁这条已发现损坏的历史。
+
+```bash
+cargo test --offline --locked --test wal_live_integrity old_snapshot_cache_cannot_bypass_validation_after_durable_damage
 ```
 
 ### 2. `Error::BusySnapshot`：防止“陈旧读快照升级写入”引发写偏斜与覆盖丢失
@@ -747,12 +938,12 @@ pub fn begin_read(&self) -> Result<WalReadSnapshot> {
 4. **多写者冲突与 `BUSY` 重试策略**：
    当两个 `Connection` 同时开启 `BEGIN;`、各自读完快照后都尝试 `UPDATE` 并 `COMMIT;` 时，后提交的那个会收到 `Error::BusySnapshot`。请仿照 SQLite 的 `BEGIN IMMEDIATE`（在事务开始时就抢占写锁），思考如何在 `Connection` 中增加 `BEGIN IMMEDIATE` 语法，把写冲突提前到事务起始阶段而非提交阶段！
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch23-mvcc-snapshot`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch23-mvcc-snapshot`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch23-mvcc-snapshot
+git switch --detach v4-ch23-mvcc-snapshot
 cargo test --offline --locked --test chapter_23
 ```
 
@@ -808,6 +999,46 @@ fn damaged_committed_frame_never_truncates_wal() {
     );
     assert_eq!(wal.len().unwrap(), len);
 }
+
+#[test]
+fn checkpoint_revalidates_cold_wal_after_startup() {
+    use mini_sqlite::{
+        storage::{MainDbCache, MemoryStorage, PageReader, Pager, Storage, WalFrameCache},
+        transaction::{CheckpointMode, WalEngine},
+        types::PageId,
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+    let main = Arc::new(MemoryStorage::new());
+    let wal = Arc::new(MemoryStorage::new());
+    let p = Pager::open(main.clone()).unwrap();
+    let open = || {
+        WalEngine::open(
+            main.clone(),
+            wal.clone(),
+            Arc::new(MainDbCache::new(16)),
+            Arc::new(WalFrameCache::new(16)),
+            1,
+        )
+    };
+    let e = open().unwrap();
+    let mut page = *p.read_page(PageId::ROOT).unwrap();
+    page[1000] = 5;
+    let pages = BTreeMap::from([(PageId::ROOT, Arc::new(page))]);
+    e.commit_pages(None, &pages, 1).unwrap();
+    drop(e);
+    let e = open().unwrap();
+    let n = wal.len().unwrap();
+    let mut byte = [0];
+    wal.read_at(n - 1, &mut byte).unwrap();
+    byte[0] ^= 1;
+    wal.write_at(n - 1, &byte).unwrap();
+    wal.sync().unwrap();
+    let before = main.snapshot_bytes();
+    let wbefore = wal.snapshot_bytes();
+    assert!(e.checkpoint(CheckpointMode::Truncate).is_err());
+    assert_eq!(main.snapshot_bytes(), before);
+    assert_eq!(wal.snapshot_bytes(), wbefore);
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

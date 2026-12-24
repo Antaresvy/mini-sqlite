@@ -239,7 +239,7 @@ pub fn format_hex_dump(bytes: &[u8], base_offset: usize) -> String {
 
 - `mini-sqlite`：不传参数，直接打开纯内存库 `:memory:` 并进入交互式 REPL。
 - `mini-sqlite /tmp/demo.db`：打开或创建指定文件库并进入交互式 REPL。
-- `mini-sqlite /tmp/demo.db ".hex 1 128"` 或 `mini-sqlite /tmp/demo.db "SELECT * FROM users;"`：执行单条元命令或 SQL，自动调用 `prepare_for_sqlite3()` 将 WAL 刷回主库后立刻退出。
+- `mini-sqlite /tmp/demo.db ".hex 1 128"` 或 `mini-sqlite /tmp/demo.db "SELECT * FROM users;"`：执行单条元命令或 SQL，在成功执行后由 `main` 调用可返回错误的 `close_for_handoff()`，确认交接屏障再退出。
 
 来看 `src/main.rs` 的完整真实源码：
 
@@ -269,7 +269,10 @@ fn main() -> anyhow::Result<()> {
         )
         .get_matches();
 
-    let db_path = matches.get_one::<String>("db").map(PathBuf::from);
+    let db_path = matches
+        .get_one::<String>("db")
+        .filter(|path| path.as_str() != ":memory:")
+        .map(PathBuf::from);
     let db = match &db_path {
         Some(p) => Database::open(p)?,
         None => Database::open_in_memory()?,
@@ -277,18 +280,22 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(cmd) = matches.get_one::<String>("cmd") {
         execute_repl_command(&db, db_path.as_ref(), cmd)?;
-        db.prepare_for_sqlite3()?;
+        db.close_for_handoff()?;
         return Ok(());
     }
 
-    run_repl(&db, db_path.as_ref())
+    run_repl(&db, db_path.as_ref())?;
+    db.close_for_handoff()?;
+    Ok(())
 }
 ```
 
 这里有两处看似细小却极具工程考量之处：
 
 1. **刻意使用 Builder API 而非 `#[derive(Parser)]`**：回顾序言中的 `Cargo.toml`，我们显式禁用了 `clap` 的默认 `derive` 特性（不需要编译 `syn`、`quote`、`proc-macro2` 和 `clap_derive`）。对于只有两个参数的 CLI，15 行 Builder 代码换来了更快的增量编译速度和更干净的依赖树。
-2. **退出前强制调用 `db.prepare_for_sqlite3()?`**：无论是单条命令模式（第 33 行）还是交互式 REPL 退出时（`repl.rs` 第 31 行），只要用户正常结束会话，引擎都会自动执行一次 `CheckpointMode::Truncate` 与主库 `sync()`。这意味着你在终端里敲完 `mini-sqlite /tmp/demo.db "INSERT ..."`，下一秒就能无缝切到官方 `sqlite3 /tmp/demo.db "PRAGMA integrity_check;"`，无需手动操心侧车 WAL 文件残留。
+2. **由 CLI 所有者检查关闭结果**：双路径都调用 `db.close_for_handoff()?`。它消费最后一个数据库所有者，拒绝未释放的连接、读快照与未结束事务，确保持久化屏障成功才以成功状态退出。失败意味着不能把主库交给官方 SQLite。普通 Rust Drop 无法返回错误，文件-backed 最终所有者析构仅作 best-effort 清理；不能把析构等同于交接确认。详见第 23 章。
+
+早期第 1 章阶段源码仅实现原始页的十六进制工具，不含此处最终工程的 SQL 和事务。这里展示最终 CLI 的演进方向。
 
 ## 生产级实现三：交互式 REPL 与元命令分发 (`src/repl.rs`)
 
@@ -306,7 +313,8 @@ use crate::format::header::{DatabaseHeader, HEADER_SIZE, SUPPORTED_PAGE_SIZE, fo
 use crate::transaction::CheckpointMode;
 use crate::types::PageId;
 
-/// Interactive REPL loop for `mini-sqlite`.
+/// Interactive REPL loop for `mini-sqlite`. The caller owns the database
+/// and must perform a checked close_for_handoff after the loop if needed.
 pub fn run_repl(db: &Database, db_path: Option<&PathBuf>) -> anyhow::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -326,7 +334,6 @@ pub fn run_repl(db: &Database, db_path: Option<&PathBuf>) -> anyhow::Result<()> 
             eprintln!("Error: {err}");
         }
     }
-    db.prepare_for_sqlite3()?;
     Ok(())
 }
 
@@ -538,12 +545,12 @@ fn format_hex_dump_alignment_and_ascii_sanitization() {
 
 下一章，我们将正式把显微镜对准 Page 1 最前面的 100 个字节，用 Rust 强类型系统把 `PageId(NonZeroU32)`、`RowId`、`Value` 与 `DatabaseHeader` 锻造成坚不可摧的类型基石。
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch01-hex-repl`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch01-hex-repl`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch01-hex-repl
+git switch --detach v4-ch01-hex-repl
 cargo test --offline --locked --test chapter_01
 ```
 
@@ -562,4 +569,4 @@ fn read_second_page_and_reject_zero() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

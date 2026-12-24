@@ -489,6 +489,36 @@ fn parse_schema_statement(sql: &str, name: &str) -> Result<Statement> {
 
 这个统一接口的代价是 Parser 类型必须进入第 8 章的源码环境。相应的教学顺序是：先使用它处理目录，稍后第 11、12 章再学习如何从 lexer 和递归下降规则实现该接口。不要为了章节顺序上的便利，复制一份近似的 CREATE 规则。
 
+### 8.6.2.1 为什么词法上的关键字误判会变成文件格式问题
+
+在关系数据库中，SQL 语法不是存储格式之外的一个附属功能：SQLite 将原始 CREATE SQL 存放在系统目录里，重开数据库时必须重新解析它。因此错误地接受一条 DDL，即使它尚未修改任何用户数据，也可能让官方 SQLite 无法正常读取整份 Schema。
+
+v4 的实际回归使用两个例子：`CREATE TABLE t(default TEXT)` 以及 `CREATE INDEX between ON existing(v)`。早期 Lexer 仅识别自己支持的语法关键字，DEFAULT 和 BETWEEN 被误当作名称，最终存入目录的 CREATE SQL 在官方 SQLite 中报语法错误。v4 维护 SQLite 官方关键字表，并在名称位置要求这些词必须明确引用。对于合法的 `CREATE TABLE "select"("default" INTEGER)`，Lexer 识别成 QuotedIdent 而非 SELECT/DEFAULT 关键字。
+
+只要 Catalog 与普通 DDL 使用同一个 Parser，即使外部库中有损坏的未引用关键字 SQL，或者合法 SQLite 库使用本项目未实现的关键字回退机制，也会拒绝继续写入。不是所有合法 SQLite DDL 都属于我们的明确子集；安全拒绝优于静默解释。
+
+下表概括目录身份规则的扩充：
+
+| 场景 | 本项目行为 |
+| :--- | :--- |
+| 裸 `default`、`between` 等关键词作为新名称 | 语法拒绝，主库未变 |
+| 引用关键词 `"select"`、`[group]` | 支持 |
+| 双引号内 `"a""b"` 或反引号内双写闭符号 | 解码逻辑名称，对应原始 Span 不变 |
+| 引号中的 Unicode 名称 | 逐 UTF-8 字符读取，目录名称与 SQL 身份一致 |
+| 外部库允许裸关键词的上下文回退 | 明确不支持，不试图猜测 |
+| 原始 SQL 文本含 NUL | 语法拒绝，避免 C 端解析截断 |
+
+原始 raw_sql 保留合法的引号和内部转义，而目录 `name` 字段存储解码后的名称；例如 `CREATE TABLE "a""b"(v INTEGER)` 的 name 字段为实际的 a"b，不带外侧引号、内部只保留一个双引号。重开时共享 Parser 解码同样的名称，再和目录字段做交叉验证。这就是为何不能通过简单的字符串 replace 去掉所有引号：那会改变真实对象名。
+
+可在最终版本运行：
+
+```bash
+cargo test --offline --locked --test identifier_regression quoted_keywords_and_escaped_names_roundtrip_through_sqlite_schema
+cargo test --offline --locked --test identifier_regression external_quoted_schema_and_keyword_fallback_are_handled_fail_closed
+```
+
+这两项实际使用 SQLite CLI 创建和重开数据库，验证引用后关键词、含双引号和反引号的名称、方括号名称、Unicode 名称的 DDL 与 DML 往返，以及外部库在未支持的上下文回退情况下主文件保持原字节不变。
+
 ### 8.6.3 将 CREATE TABLE AST 转换为列元数据
 
 列 AST 的 `primary_key` 不能仅靠最后检查 bool 计数。比如 `a INTEGER PRIMARY KEY PRIMARY KEY` 只有一列，两次声明最终都会令同一个布尔值为 true；事后计算一共有几列 primary_key 根本发现不了重复声明。因此 parser 在读取每个 PRIMARY KEY token 时维护全表状态 `primary_declared`。重复出现时在 AST 完成前立刻报错。列级和表级 PRIMARY KEY 共用该状态，且表级单列 PRIMARY KEY 解析结束后还必须查找实际存在的目标列。
@@ -782,12 +812,12 @@ mod tests {
 4. **动手把官方库里的任意表打印成漂亮表格**：
    结合第 7 章和第 8 章，写一个小工具函数：给定任意官方 `sqlite3` 文件路径，调用 `Catalog::load()` 列出所有表，然后对每张表调用 `scan_table_all()`，当 `table.rowid_alias_col == Some(idx)` 时把 `rowid` 填回 `cols[idx]`，打印出与 `sqlite3 .mode box` 一模一样的表头与行数据！
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch08-sqlite-schema`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch08-sqlite-schema`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch08-sqlite-schema
+git switch --detach v4-ch08-sqlite-schema
 cargo test --offline --locked --test chapter_08
 ```
 
@@ -824,6 +854,24 @@ fn ordinary_index_name_does_not_imply_unique() {
     assert_eq!(catalog.indexes[0].name, "nonunique_idx");
     assert!(!catalog.indexes[0].unique);
 }
+
+#[test]
+fn catalog_materializes_short_records_after_add_column() {
+    use mini_sqlite::{storage::btree::scan_table_all, types::Value};
+    let f = NamedTempFile::new().unwrap();
+    assert!(Command::new("sqlite3").arg(f.path()).arg("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); ALTER TABLE t ADD COLUMN b TEXT").status().unwrap().success());
+    let p = Pager::open(Arc::new(FileStorage::open_main_db(f.path()).unwrap())).unwrap();
+    let cat = Catalog::load(&p).unwrap();
+    let table = &cat.tables[0];
+    let rows = scan_table_all(&p, table.root_page).unwrap();
+    let raw = rows[0].1.clone();
+    assert_eq!(raw.len(), 1, "ALTER TABLE need not rewrite old records");
+    let logical = table.materialize_row(raw).unwrap();
+    assert_eq!(logical.len(), 2);
+    assert!(logical[0].bit_identical(&Value::Integer(1)));
+    assert!(logical[1].is_null());
+    assert!(table.materialize_row(vec![Value::Null; 3]).is_err());
+}
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

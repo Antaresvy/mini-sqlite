@@ -167,122 +167,128 @@ pub fn frame_offset(frame_no: u64) -> u64 {
 
 ```rust
 // src/transaction/wal/engine.rs
-pub fn commit_pages(
-    &self,
-    expected_base_frame: Option<FrameNo>,
-    dirty_pages: &BTreeMap<PageId, Arc<PageBuf>>,
-    new_db_pages: u32,
-) -> Result<FrameNo> {
-    let _wg = self.write_lock.lock();
-    if dirty_pages.is_empty() {
-        return Ok(self.state.read().committed_frame);
-    }
-    if new_db_pages == 0 || dirty_pages.keys().any(|pid| pid.get() > new_db_pages) {
-        return Err(Error::Corrupt("invalid WAL write set page count".into()));
-    }
+    pub fn commit_pages(
+        &self,
+        expected_base_frame: Option<FrameNo>,
+        dirty_pages: &BTreeMap<PageId, Arc<PageBuf>>,
+        new_db_pages: u32,
+    ) -> Result<FrameNo> {
+        let _wg = self.write_lock.lock();
+        if dirty_pages.is_empty() {
+            return Ok(self.state.read().committed_frame);
+        }
+        if new_db_pages == 0 || dirty_pages.keys().any(|pid| pid.get() > new_db_pages) {
+            return Err(Error::Corrupt("invalid WAL write set page count".into()));
+        }
 
-    let (generation, salt1, salt2, mut prev_crc, mut next_fno) = {
-        let st = self.state.read();
-        if let Some(base) = expected_base_frame
-            && base < st.committed_frame
+        let (generation, salt1, salt2, mut prev_crc, mut next_fno) = {
+            let st = self.state.read();
+            if let Some(base) = expected_base_frame
+                && base < st.committed_frame
+            {
+                return Err(Error::BusySnapshot);
+            }
+            (
+                st.generation,
+                st.salt1,
+                st.salt2,
+                st.last_crc,
+                st.committed_frame + 1,
+            )
+        };
+
+        // Never acknowledge a new transaction on top of a known-corrupt
+        // committed prefix. In particular, verify superseded versions too;
+        // crash recovery would otherwise reject the resulting WAL.
+        self.verify_committed_prefix(None)?;
+
+        // Remove bytes left by an earlier failed append before writing a new one.
+        // A committed prefix is never truncated here. A sync error may have
+        // persisted some tail bytes; subsequent success must not publish them.
+        let prefix_len = if next_fno == 1 {
+            0
+        } else {
+            frame_offset(next_fno)
+        };
+        if self.wal_storage.len()? > prefix_len {
+            self.wal_storage.set_len(prefix_len)?;
+        }
+
+        // Ensure WAL header is written when starting a new generation.
+        if next_fno == 1 {
+            let wh = WalHeader {
+                generation,
+                page_size: PAGE_SIZE as u32,
+                salt1,
+                salt2,
+            };
+            self.wal_storage.write_at(0, &wh.encode())?;
+        }
+
+        let total = dirty_pages.len();
+        let mut new_entries = Vec::with_capacity(total);
+
+        for (idx, (&pid, page_buf)) in dirty_pages.iter().enumerate() {
+            let is_commit_frame = idx + 1 == total;
+            let commit_pages = if is_commit_frame { new_db_pages } else { 0 };
+            let previous_crc = prev_crc;
+            let crc = WalFrameHeader::compute_cumulative_crc(
+                previous_crc,
+                pid,
+                commit_pages,
+                salt1,
+                salt2,
+                page_buf.as_ref(),
+            );
+            prev_crc = crc;
+            let fhdr = WalFrameHeader {
+                page_id: pid,
+                db_pages_on_commit: commit_pages,
+                salt1,
+                salt2,
+                cumulative_crc: crc,
+            };
+            let off = frame_offset(next_fno);
+            let mut frame = vec![0u8; WAL_FRAME_SIZE];
+            frame[..WAL_FRAME_HEADER_SIZE].copy_from_slice(&fhdr.encode());
+            frame[WAL_FRAME_HEADER_SIZE..].copy_from_slice(page_buf.as_ref());
+            self.wal_storage.write_at(off, &frame)?;
+
+            new_entries.push((
+                pid,
+                FrameEntry {
+                    frame_no: next_fno,
+                    file_offset: off,
+                    header: fhdr,
+                    previous_crc,
+                },
+            ));
+            next_fno += 1;
+        }
+
+        // Durable barrier BEFORE publishing frames to `WalState::index`!
+        self.wal_storage.sync()?;
+
+        let final_committed = next_fno - 1;
         {
-            return Err(Error::BusySnapshot);
+            let mut st = self.state.write();
+            for (pid, entry) in new_entries {
+                st.index.push(pid, entry);
+            }
+            st.committed_frame = final_committed;
+            st.last_crc = prev_crc;
+            st.db_pages_at_commit = new_db_pages;
+            st.commit_db_pages.insert(final_committed, new_db_pages);
         }
-        (
-            st.generation,
-            st.salt1,
-            st.salt2,
-            st.last_crc,
-            st.committed_frame + 1,
-        )
-    };
-
-    // Remove bytes left by an earlier failed append before writing a new one.
-    // A committed prefix is never truncated here. A sync error may have
-    // persisted some tail bytes; subsequent success must not publish them.
-    let prefix_len = if next_fno == 1 {
-        0
-    } else {
-        frame_offset(next_fno)
-    };
-    if self.wal_storage.len()? > prefix_len {
-        self.wal_storage.set_len(prefix_len)?;
+        Ok(final_committed)
     }
-
-    // Ensure WAL header is written when starting a new generation.
-    if next_fno == 1 {
-        let wh = WalHeader {
-            generation,
-            page_size: PAGE_SIZE as u32,
-            salt1,
-            salt2,
-        };
-        self.wal_storage.write_at(0, &wh.encode())?;
-    }
-
-    let total = dirty_pages.len();
-    let mut new_entries = Vec::with_capacity(total);
-
-    for (idx, (&pid, page_buf)) in dirty_pages.iter().enumerate() {
-        let is_commit_frame = idx + 1 == total;
-        let commit_pages = if is_commit_frame { new_db_pages } else { 0 };
-        let crc = WalFrameHeader::compute_cumulative_crc(
-            prev_crc,
-            pid,
-            commit_pages,
-            salt1,
-            salt2,
-            page_buf.as_ref(),
-        );
-        prev_crc = crc;
-        let fhdr = WalFrameHeader {
-            page_id: pid,
-            db_pages_on_commit: commit_pages,
-            salt1,
-            salt2,
-            cumulative_crc: crc,
-        };
-        let off = frame_offset(next_fno);
-        let mut frame = vec![0u8; WAL_FRAME_SIZE];
-        frame[..WAL_FRAME_HEADER_SIZE].copy_from_slice(&fhdr.encode());
-        frame[WAL_FRAME_HEADER_SIZE..].copy_from_slice(page_buf.as_ref());
-        self.wal_storage.write_at(off, &frame)?;
-
-        self.wal_cache
-            .put(generation, next_fno, Arc::clone(page_buf));
-        new_entries.push((
-            pid,
-            FrameEntry {
-                frame_no: next_fno,
-                file_offset: off,
-            },
-        ));
-        next_fno += 1;
-    }
-
-    // Durable barrier BEFORE publishing frames to `WalState::index`!
-    self.wal_storage.sync()?;
-
-    let final_committed = next_fno - 1;
-    {
-        let mut st = self.state.write();
-        for (pid, entry) in new_entries {
-            st.index.push(pid, entry);
-        }
-        st.committed_frame = final_committed;
-        st.last_crc = prev_crc;
-        st.db_pages_at_commit = new_db_pages;
-        st.commit_db_pages.insert(final_committed, new_db_pages);
-    }
-    Ok(final_committed)
-}
 ```
 
 请留意四个关键顺序：
-0. **确认提交前缀边界**：`frame_offset(next_fno)` 是下一帧起点，若首帧则以 0 为前缀长度。若上次 fsync 失败后残留较长尾部，先截断尾部再追加新提交，使新提交较短时也不会把旧尾帧随新同步持久化。
+0. **确认提交前缀仍然有效**：在任何截断尾部或追加前运行 `verify_committed_prefix(None)`，重读并验证此前所有已提交帧。仅当成功才确认前缀边界。`frame_offset(next_fno)` 是下一帧起点，若首帧则以 0 为前缀长度。若上次 fsync 失败后残留较长尾部，先截断尾部再追加新提交，使新提交较短时也不会把旧尾帧随新同步持久化。
 1. **全程不持 `state.write()` 做磁盘 I/O**：整个 `write_at` 和最耗时的 `wal_storage.sync()` 都在 `write_lock`（单写者互斥锁）下进行，而**不持有 `state` 的读写锁**！这意味着在写事务苦等 `fsync` 落盘的几毫秒内，已注册的读者仍能获取 `state.read()` 查询历史帧；为了与 Rollback Journal 原地写入和 Truncate 的代际切换共享一致的门闩，新读者注册需要短暂等待 `write_lock`。
 2. **先 `wal_storage.sync()?`，后发布到内存 `WalState::index`**：绝不允许其他读者看到尚未落盘的新帧；万一 `sync()` 失败，内存 `WalState` 纹丝不动，未同步的尾帧不能通过内存索引访问；重启是否接受尾帧取决于实际落盘字节与有效提交边界，而同进程下一次提交会先截去未发布的尾部。。
-3. **一次性原子发布整批 `new_entries` 并推进 `committed_frame`**：在极短的 `self.state.write()` 临界区内，把本事务的所有帧一次性挂入 `st.index` 并更新 `st.committed_frame`。任何新开启的读事务，要么看到这笔事务的全部页，要么一个页也看不到！
+3. **一次性原子发布整批 `new_entries` 并推进 `committed_frame`**：在极短的 `self.state.write()` 临界区内，把本事务的所有帧一次性挂入 `st.index` 并更新 `st.committed_frame`。每条 FrameEntry 还保存已验证的真实帧头和 previous_crc。任何新开启的读事务，要么看到这笔事务的全部页，要么一个页也看不到！
 
 ---
 
@@ -354,12 +360,15 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
         if fhdr.cumulative_crc != expected_crc {
             return Err(corrupt("cumulative CRC mismatch"));
         }
+        let previous_crc = prev_crc;
         prev_crc = expected_crc;
         pending.push((
             fhdr.page_id,
             FrameEntry {
                 frame_no: fno,
                 file_offset: off,
+                header: fhdr,
+                previous_crc,
             },
             fhdr.db_pages_on_commit,
         ));
@@ -632,6 +641,87 @@ cargo test --offline --locked --test wal_recovery_extended confirmed_uncommitted
 
 ---
 
+### 第五轮审核：启动时校验过的 WAL，读到磁盘时还能信任吗？
+
+第四轮恢复整改证明了“冷启动时扫描整条链，不截断任何坏完整帧”。但在第五轮独立验收中，又复现了一个时间维度上的漏洞。假设数据库冷启动时 WAL 完好，恢复 scanner 已确认提交后 v=2。随后磁盘模拟器将最后一帧的一个字节改为 3 并同步。旧执行器在实际读取帧时只从 `file_offset + 24` 读取 4096 字节 payload，既不比较帧头，也不重算 CRC；Checkpoint 因此把损坏的页回写主库，随后截断日志。重启后实际 SELECT 结果变成了 3，而原来已确认的是 2。这不是 WAL 恢复扫描本身出了错，而是扫描结果和稍后实际 I/O 之间缺少一致性保证。
+
+正确的思路是在每个 FrameEntry 中保存恢复时已经校验的“预期身份”：
+
+```rust
+// src/transaction/wal/index.rs
+#[derive(Debug, Clone, Copy)]
+pub struct FrameEntry {
+    pub frame_no: FrameNo,
+    pub file_offset: u64,
+    /// Previously validated frame metadata, including cumulative CRC and salts.
+    /// It is retained even after recovery so a later disk read cannot silently
+    /// substitute a different page, commit marker, or self-consistent CRC.
+    pub header: WalFrameHeader,
+    /// Cumulative CRC of the preceding frame (0 for the first frame).
+    pub previous_crc: u32,
+}
+```
+
+FrameEntry 不再只有 frame_no 与 file_offset；header 是经过恢复 scanner 校验或成功提交时确立的完整元数据，previous_crc 是该帧在累积校验链中的真实前一 CRC。它们存储于内存多版本索引，不改变 MSWAL001 文件布局。提交批次成功前不发布这些条目；重启后从完整日志重新验证并重建。
+
+现在真实读取有两个层次：先验证当前 32 字节 WAL 头必须逐字节等于预期代际、页大小、salt 与 CRC；再读完整的 4120 字节帧，从原始 24 字节头到 payload。头必须与保存的 FrameEntry.header 所编码的精确字节一致，包含页号、提交标记、salt、累积 CRC 及保留位。最后用保存在 entry 中的 previous_crc 重新计算 payload 累积校验和，不能用磁盘中刚刚读到却未经历史身份核对的 CRC 作为信任基准。
+
+```rust
+// src/transaction/wal/engine.rs
+fn verify_header(storage: &dyn Storage, expected: WalHeader) -> Result<()> {
+    let mut raw = [0u8; WAL_HEADER_SIZE];
+    storage.read_at(0, &mut raw)?;
+    if raw != expected.encode() {
+        return Err(Error::Corrupt(
+            "WAL header changed after validation; preserving log".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_verified_frame(storage: &dyn Storage, entry: FrameEntry) -> Result<PageBuf> {
+    if entry.file_offset != frame_offset(entry.frame_no) {
+        return Err(Error::Corrupt("invalid WAL frame offset in index".into()));
+    }
+    let mut raw = [0u8; WAL_FRAME_SIZE];
+    storage.read_at(entry.file_offset, &mut raw)?;
+    if raw[..WAL_FRAME_HEADER_SIZE] != entry.header.encode() {
+        return Err(Error::Corrupt(format!(
+            "WAL frame {} metadata changed after validation; preserving log",
+            entry.frame_no
+        )));
+    }
+    let page = &raw[WAL_FRAME_HEADER_SIZE..];
+    let h = entry.header;
+    let crc = WalFrameHeader::compute_cumulative_crc(
+        entry.previous_crc,
+        h.page_id,
+        h.db_pages_on_commit,
+        h.salt1,
+        h.salt2,
+        page,
+    );
+    if crc != h.cumulative_crc {
+        return Err(Error::Corrupt(format!(
+            "WAL frame {} payload checksum mismatch after validation; preserving log",
+            entry.frame_no
+        )));
+    }
+    Ok(page.try_into().expect("fixed-size WAL page payload"))
+}
+```
+
+即便介质上的新 CRC 与新 payload 自洽，当前进程仍会拒绝其与已知 FrameEntry 不一致的头；验证并不是只检查“自己是否能解释自己”。正常磁盘位翻转、元数据修改以及当前进程的不同代际内容都无法通过这两层身份核对。CRC32 只是非加密完整性校验，明确不能用于对抗能制造校验碰撞的恶意写入者；对于重启前就被外部完整重写成一条自洽日志且没有其他持久可信状态的场景，本教学格式也无法做认证。
+
+缓存同样不可以跳过验证。第 23.5 节将讲解为何仍保留版本感知 Arc 缓存，却在命中时也必须核实真正的 WAL 存储字节。本章另一处整改是在任何新 WAL 追加前重新验证当前所有已提交前缀，包含被后续帧覆盖的旧页版本。否则即使当前最新 SELECT 正常，也可能在下次重启时由于旧链损坏导致新确认事务不可恢复。
+
+```bash
+cargo test --offline --locked --test v4_review checkpoint_must_not_publish_corruption_after_recovery_scan
+cargo test --offline --locked --test wal_live_integrity
+```
+
+这两个测试入口分别保留独立审核的精确反例和新的回归集。扩展测试有 26 个冷、暖缓存组合的现场破坏变体（WAL 文件头、帧头各字段、保留区和实际 payload），另外检查重算有效 CRC 后仍与过去身份不同的头/帧、被覆盖版本、旧读快照缓存、Checkpoint 验证读失败以及截断同步错误后的切模式。测试使用隔离可模拟持久介质，不操作读者的真实数据库。
+
 ## 22.7 端到端测试与验证
 
 除了上面两项 P0 级回归测试，`tests/crash_recovery.rs` 中还验证了 WAL 对撕裂尾帧的精准截断与恢复：
@@ -722,12 +812,12 @@ fn wal_recovery_truncates_uncommitted_and_torn_trailing_frames() {
 4. **Group Commit（组提交）构想**：
    目前 `WalEngine::commit_pages` 每次提交调一次 `wal_storage.sync()`。在高并发多线程写入场景下，如果在 `write_lock` 排队等待的 5 个写事务把各自的帧连续写入 `-mini-wal` 后，合并成**一次** `wal_storage.sync()` 再一起返回成功，写吞吐量（TPS）能提升多少？实现 Group Commit 时，`db_pages_on_commit` 应该打在哪些帧上？
 
-## 阶段源码实验（v3）
+## 阶段源码实验（v4）
 
-以下是从**独立的教学源码标签 `v3-ch22-wal-format`** 直接读取的完整阶段测试文件。本版保留 v1 与 v2 历史标签，v3 另建可编译源码演进。后文引用的最终 SQL 或综合审核实验在 `v3-ch24-final` 中运行；阶段源码与整库最终版功能不是同一边界。在学习副本中切换标签，不要切换有未提交修改的工作区。
+以下是从**独立教学标签 `v4-ch22-wal-format`** 读取的完整阶段测试。保留 v1–v3 历史，新建 v4 教学演进。本章较晚出现的完整 SQL 或整库审核实验在 `v4-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v3-ch22-wal-format
+git switch --detach v4-ch22-wal-format
 cargo test --offline --locked --test chapter_22
 ```
 
@@ -750,4 +840,4 @@ fn decode_checksummed_header() {
 }
 ```
 
-阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v3`。
+阶段全部测试：`cargo test --offline --locked`。全书阶段复核：`python3 book/verify_chapter_versions.py --edition v4`。

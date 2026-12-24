@@ -107,6 +107,48 @@ pub fn max_table_rowid(reader: &impl PageReader, root_page: PageId) -> Result<Op
     ))
 }
 
+const MAX_ROWID_PROBES: usize = 100;
+
+/// Allocate an SQLite-compatible automatic rowid without AUTOINCREMENT.
+/// Normally the maximum rowid plus one is used (including negative and zero
+/// results), or 1 for an empty table. At i64::MAX, use up to 100 random
+/// positive candidates as SQLite does; an occupied candidate is never used.
+/// Exhausted probes produce an error rather than wrapping or overwriting.
+pub fn allocate_table_rowid(reader: &impl PageReader, root_page: PageId) -> Result<RowId> {
+    let Some(max) = max_table_rowid(reader, root_page)? else {
+        return Ok(RowId::FIRST);
+    };
+    if let Some(next) = max.next_after() {
+        return Ok(next);
+    }
+
+    // RandomState seeds its hash function independently for each allocation.
+    // This is a collision-probing policy, not a security token generator.
+    use std::hash::{BuildHasher, RandomState};
+    let random = RandomState::new();
+    let candidates = (0..MAX_ROWID_PROBES)
+        .map(|attempt| RowId(((random.hash_one(attempt) & i64::MAX as u64).max(1)) as i64));
+    probe_positive_rowid(reader, root_page, candidates)
+}
+
+fn probe_positive_rowid(
+    reader: &impl PageReader,
+    root_page: PageId,
+    candidates: impl IntoIterator<Item = RowId>,
+) -> Result<RowId> {
+    let mut cursor = TableBtreeCursor::new(root_page);
+    for candidate in candidates.into_iter().take(MAX_ROWID_PROBES) {
+        if candidate.get() > 0
+            && (!cursor.seek_ge(reader, candidate)? || cursor.current_rowid()? != candidate)
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::Execution(
+        "database or disk is full: automatic rowid probes exhausted".into(),
+    ))
+}
+
 /// Measure height of the Table B+Tree rooted at `root_page` (leaf-only = 1, root + leaves = 2, etc.).
 pub fn table_tree_height(reader: &impl PageReader, root_page: PageId) -> Result<usize> {
     let mut cur_id = root_page;
@@ -142,6 +184,32 @@ mod tests {
     use super::*;
     use crate::storage::io::FileStorage;
     use crate::storage::pager::Pager;
+
+    #[test]
+    fn random_rowid_probe_budget_and_collision_are_enforced() {
+        let tmp = NamedTempFile::new().unwrap();
+        let status = Command::new("sqlite3")
+            .arg(tmp.path())
+            .arg("PRAGMA page_size=4096;CREATE TABLE t(id INTEGER PRIMARY KEY);INSERT INTO t VALUES(1),(9223372036854775807)")
+            .status().unwrap();
+        assert!(status.success());
+        let pager = Pager::open(Arc::new(FileStorage::open_main_db(tmp.path()).unwrap())).unwrap();
+        let rows = scan_table_all(&pager, PageId::ROOT).unwrap();
+        let Value::Integer(root) = rows[0].1[3] else {
+            panic!("missing test table root");
+        };
+        let root = PageId::new(root as u32).unwrap();
+        assert_eq!(
+            probe_positive_rowid(&pager, root, [RowId(1), RowId(i64::MAX), RowId(2)]).unwrap(),
+            RowId(2)
+        );
+        let probes = std::iter::repeat_n(RowId(1), MAX_ROWID_PROBES).chain([RowId(2)]);
+        assert!(matches!(
+            probe_positive_rowid(&pager, root, probes),
+            Err(Error::Execution(_))
+        ));
+        assert!(seek_table_rowid(&pager, root, RowId(2)).unwrap().is_none());
+    }
 
     #[test]
     fn read_multilevel_official_sqlite3_table_with_overflow_and_negative_rowids() {

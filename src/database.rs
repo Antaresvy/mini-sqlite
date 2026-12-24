@@ -17,11 +17,13 @@ use crate::storage::btree::balance::{
     free_table_btree, init_empty_table_root, table_btree_delete, table_btree_insert,
 };
 use crate::storage::btree::index::{free_index_btree, index_btree_insert, init_empty_index_root};
-use crate::storage::btree::table::{max_table_rowid, scan_table_all};
+use crate::storage::btree::table::{allocate_table_rowid, scan_table_all};
 use crate::storage::cache::{MainDbCache, WalFrameCache};
 use crate::storage::io::{FileStorage, MemoryStorage, PAGE_SIZE, Storage, sync_parent_dir};
 use crate::storage::pager::{PageReader, PageWriter, Pager};
-use crate::transaction::journal::{commit_with_rollback_journal, recover_hot_journal};
+use crate::transaction::journal::{
+    RollbackCommitFailure, commit_with_rollback_journal_staged, recover_hot_journal,
+};
 use crate::transaction::statement::{StatementGuard, WriteTransaction};
 use crate::transaction::wal::{
     CheckpointMode, CheckpointResult, FrameNo, WalEngine, WalReadSnapshot,
@@ -85,6 +87,57 @@ struct DbInner {
     writer_busy: Arc<Mutex<bool>>,
     committed_version: AtomicU64,
     active_tx: Mutex<Option<ActiveTx>>,
+    // Allow best-effort final-owner file handoff on drop, except when a
+    // consuming checked close has already attempted it.
+    auto_handoff_on_drop: bool,
+}
+
+impl DbInner {
+    fn prepare_handoff(&self) -> Result<()> {
+        let writer_busy = self.writer_busy.lock();
+        // Check recovery state under the writer gate: an earlier writer may
+        // have failed while we were waiting to acquire it.
+        if *self.db_state.lock() == DatabaseState::RecoveryRequired {
+            return Err(Error::Transaction(
+                "database requires recovery; handoff blocked".into(),
+            ));
+        }
+        if *writer_busy || self.wal.active_reader_count() > 0 {
+            return Err(Error::DatabaseLocked);
+        }
+        // An observed zero-length rollback journal alone does not prove the
+        // truncation reached durable media. Never hand off if a hot journal
+        // remains, and sync the empty log before any competing log protocol.
+        if self.journal_storage.len()? != 0 {
+            return Err(Error::Transaction(
+                "rollback journal is not empty; reopen mini-sqlite for recovery".into(),
+            ));
+        }
+        self.journal_storage.sync()?;
+        let res = self.wal.checkpoint(CheckpointMode::Truncate)?;
+        if res.busy || res.log_frames > 0 || self.wal.active_reader_count() > 0 {
+            return Err(Error::DatabaseLocked);
+        }
+        self.main_db.sync()?;
+        if let Some(ref p) = self.db_path {
+            sync_parent_dir(p)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DbInner {
+    fn drop(&mut self) {
+        // Drop of the last owner rolls back the default session; it must
+        // never auto-commit. Detached snapshots may still keep logs needed.
+        self.active_tx.get_mut().take();
+        // A normal file-backed close attempts the handoff as a convenience,
+        // but Drop cannot report I/O failures. Caller-supplied storages retain
+        // explicit crash-test/embedding semantics (no implicit checkpoint).
+        if self.auto_handoff_on_drop && self.db_path.is_some() {
+            let _ = self.prepare_handoff();
+        }
+    }
 }
 
 impl Database {
@@ -98,6 +151,9 @@ impl Database {
         let journal_storage: Arc<dyn Storage> = Arc::new(FileStorage::open_sidecar(&j_path)?);
         let wal_storage: Arc<dyn Storage> = Arc::new(FileStorage::open_sidecar(&w_path)?);
 
+        // Establish the directory entries for the main file and both private
+        // logs before acknowledging any write to them.
+        sync_parent_dir(&db_path)?;
         Self::init_with_storages(
             Some(db_path),
             main_db,
@@ -136,9 +192,18 @@ impl Database {
         mode: JournalMode,
     ) -> Result<Self> {
         // 1. Recover any leftover Hot Rollback Journal BEFORE reading Page 1!
-        if main_db.len()? > 0 {
-            let _ = recover_hot_journal(main_db.as_ref(), journal_storage.as_ref())?;
+        // A legal mode transition clears and syncs the old log before the
+        // new persistence protocol can write. Simultaneous nonempty logs
+        // mean ambiguous history (e.g. an older buggy executable); never
+        // guess their relative ordering or modify either before diagnosis.
+        if wal_storage.len()? > 0 && journal_storage.len()? > 0 {
+            return Err(Error::Corrupt(
+                "both rollback journal and WAL are nonempty; preserving both logs".into(),
+            ));
         }
+        // Always establish durable journal cleanliness: even a currently
+        // empty main file must not bypass a potentially HOT journal.
+        let _ = recover_hot_journal(main_db.as_ref(), journal_storage.as_ref())?;
 
         // 2. Recover WAL first, using only the count of complete main pages.
         // The physical main file may contain Page 1 from a newer checkpoint
@@ -193,25 +258,43 @@ impl Database {
                 writer_busy: Arc::new(Mutex::new(false)),
                 committed_version: AtomicU64::new(0),
                 active_tx: Mutex::new(None),
+                auto_handoff_on_drop: true,
             }),
         })
     }
 
     pub fn set_journal_mode(&self, mode: JournalMode) -> Result<()> {
+        // Check RecoveryRequired while holding the writer gate. Otherwise a
+        // failed commit could change state between the check and acquiring it.
+        let writer_busy = self.inner.writer_busy.lock();
         if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
             return Err(Error::Transaction(
                 "database requires recovery; journal mode switch blocked".into(),
             ));
         }
-        // Journal mode is a database-wide setting; a live writer must not
-        // change persistence protocol halfway through its transaction.
-        let writer_busy = self.inner.writer_busy.lock();
         if *writer_busy {
             return Err(Error::DatabaseLocked);
         }
         let mut cur = self.inner.mode.lock();
-        if *cur != mode && self.inner.wal.active_reader_count() > 0 {
-            return Err(Error::DatabaseLocked);
+        if *cur != mode {
+            if self.inner.wal.active_reader_count() > 0 {
+                return Err(Error::DatabaseLocked);
+            }
+            // Mode switching must never carry a previous HOT rollback log
+            // into a new persistence protocol.
+            let clean = self.inner.journal_storage.len().and_then(|len| {
+                if len != 0 {
+                    Err(Error::Transaction(
+                        "rollback journal requires recovery".into(),
+                    ))
+                } else {
+                    self.inner.journal_storage.sync()
+                }
+            });
+            if let Err(error) = clean {
+                *self.inner.db_state.lock() = DatabaseState::RecoveryRequired;
+                return Err(error);
+            }
         }
         if *cur == JournalMode::Wal && mode == JournalMode::RollbackJournal {
             // P0-4 fix: NEVER switch away from WAL while active readers block Truncate Checkpoint!
@@ -255,6 +338,11 @@ impl Database {
         }
         {
             let mut busy = self.inner.writer_busy.lock();
+            if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+                return Err(Error::Transaction(
+                    "database is in RecoveryRequired state; writes blocked".into(),
+                ));
+            }
             if *busy {
                 return Err(Error::DatabaseLocked);
             }
@@ -280,6 +368,11 @@ impl Database {
         handle: &mut ActiveTxHandle,
         stmt: &Statement,
     ) -> Result<QueryResult> {
+        if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+            return Err(Error::Transaction(
+                "database is in RecoveryRequired state; session SQL blocked".into(),
+            ));
+        }
         match stmt {
             Statement::Select(sel) => {
                 let bound = bind_select(&handle.tx.catalog, sel)?;
@@ -339,6 +432,11 @@ impl Database {
 
     /// Acquire an isolated MVCC read snapshot (automatically unregistered on `Drop`).
     pub fn begin_read_snapshot(&self) -> Result<WalReadSnapshot> {
+        if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+            return Err(Error::Transaction(
+                "database is in RecoveryRequired state; reopen before reading".into(),
+            ));
+        }
         let snapshot = self.inner.wal.begin_read()?;
         // Check after registration, so a rollback writer cannot poison the
         // database between this check and acquiring a snapshot (its commit
@@ -359,10 +457,14 @@ impl Database {
 
     /// Perform a WAL checkpoint respecting all active readers in the Snapshot Registry.
     pub fn wal_checkpoint(&self, mode: CheckpointMode) -> Result<CheckpointResult> {
+        let writer_busy = self.inner.writer_busy.lock();
         if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
             return Err(Error::Transaction(
                 "database requires recovery; checkpoint blocked".into(),
             ));
+        }
+        if *writer_busy {
+            return Err(Error::DatabaseLocked);
         }
         self.inner.wal.checkpoint(mode)
     }
@@ -371,27 +473,27 @@ impl Database {
         self.inner.wal.active_reader_count()
     }
 
-    /// Checkpoint and clean up internal sidecar files so the main `.db` file is ready for official `sqlite3`.
-    /// Returns `Err(Error::DatabaseLocked)` if active readers still block a full Truncate Checkpoint!
+    /// Synchronize the committed main database and both private logs. This
+    /// is only a preparation barrier: callers must release ALL handles and
+    /// snapshots before opening the file with official SQLite.
+    /// Use close_for_handoff when an exclusive checked close is required.
     pub fn prepare_for_sqlite3(&self) -> Result<()> {
-        if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
-            return Err(Error::Transaction(
-                "database is in RecoveryRequired state; handoff blocked until recovered".into(),
-            ));
-        }
-        let writer_busy = self.inner.writer_busy.lock();
-        if *writer_busy || self.inner.wal.active_reader_count() > 0 {
+        self.inner.prepare_handoff()
+    }
+
+    /// Consume the last Database or Connection-owned handle and return any
+    /// handoff failure. Active transactions, readers and other Database
+    /// owners are rejected; no uncommitted transaction is ever committed.
+    /// A failure does not authorize opening the file in SQLite.
+    pub fn close_for_handoff(self) -> Result<()> {
+        let mut inner = Arc::try_unwrap(self.inner).map_err(|_| Error::DatabaseLocked)?;
+        // Do not silently retry a failed explicit close in Drop. Reopening
+        // mini-sqlite later will recover its private logs.
+        inner.auto_handoff_on_drop = false;
+        if inner.active_tx.get_mut().is_some() {
             return Err(Error::DatabaseLocked);
         }
-        let res = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
-        if res.busy || res.log_frames > 0 {
-            return Err(Error::DatabaseLocked);
-        }
-        self.inner.main_db.sync()?;
-        if let Some(ref p) = self.inner.db_path {
-            let _ = sync_parent_dir(p);
-        }
-        Ok(())
+        inner.prepare_handoff()
     }
 
     /// Execute one or more semicolon-delimited SQL statements, returning the last non-empty `QueryResult`.
@@ -529,7 +631,7 @@ impl Database {
                 // rollback mode cannot overwrite the main DB while another
                 // session still reads its old page versions.
                 let _commit_guard = self.inner.wal.lock_main_db_for_commit()?;
-                let res = commit_with_rollback_journal(
+                let res = commit_with_rollback_journal_staged(
                     self.inner.main_db.as_ref(),
                     self.inner.journal_storage.as_ref(),
                     tx.orig_db_pages(),
@@ -537,25 +639,35 @@ impl Database {
                     &dirty,
                     tx.header.db_size_pages,
                 );
-                if let Err(commit_err) = res {
-                    // P0-3 fix: rollback partial main_db writes immediately via Hot Journal,
-                    // invalidate clean cache, or lock connection in RecoveryRequired state!
+                if let Err(failure) = res {
                     self.inner.main_cache.clear();
-                    match recover_hot_journal(
-                        self.inner.main_db.as_ref(),
-                        self.inner.journal_storage.as_ref(),
-                    ) {
-                        Ok(_) => {
-                            let len = self.inner.main_db.len().unwrap_or(PAGE_SIZE as u64);
-                            self.inner
-                                .wal
-                                .sync_main_db_pages((len / PAGE_SIZE as u64) as u32);
-                        }
-                        Err(_) => {
-                            *self.inner.db_state.lock() = DatabaseState::RecoveryRequired;
-                        }
+                    // Recover a failed data-write phase if possible, but never
+                    // infer durability from a volatile empty journal after
+                    // the final invalidation barrier failed.
+                    let recovered = match &failure {
+                        RollbackCommitFailure::BeforeInvalidation(_) => recover_hot_journal(
+                            self.inner.main_db.as_ref(),
+                            self.inner.journal_storage.as_ref(),
+                        )
+                        .and_then(|_| {
+                            let len = self.inner.main_db.len()?;
+                            if len == 0 || len % PAGE_SIZE as u64 != 0 {
+                                return Err(Error::Corrupt("invalid recovered main length".into()));
+                            }
+                            let pages = u32::try_from(len / PAGE_SIZE as u64).map_err(|_| {
+                                Error::Corrupt("recovered page count exceeds u32".into())
+                            })?;
+                            self.inner.wal.sync_main_db_pages(pages);
+                            Ok(())
+                        }),
+                        RollbackCommitFailure::RequiresRecovery(_) => Err(Error::Transaction(
+                            "ambiguous journal invalidation; reopen to resolve".into(),
+                        )),
+                    };
+                    if recovered.is_err() {
+                        *self.inner.db_state.lock() = DatabaseState::RecoveryRequired;
                     }
-                    return Err(commit_err);
+                    return Err(failure.into_error());
                 }
                 for (&pid, buf) in &dirty {
                     if pid.get() <= tx.header.db_size_pages {
@@ -568,9 +680,9 @@ impl Database {
                 self.inner
                     .committed_version
                     .fetch_add(1, AtomicOrdering::SeqCst);
-                if let Some(ref p) = self.inner.db_path {
-                    let _ = sync_parent_dir(p);
-                }
+                // File-backed open already durably established the main
+                // and sidecar names. The commit protocol synchronizes their
+                // file contents before returning success.
                 Ok(())
             }
             JournalMode::Wal => {
@@ -689,9 +801,7 @@ fn exec_create_table(tx: &mut WriteTransaction, stmt: &CreateTableStmt) -> Resul
         }
     }
     let root = init_empty_table_root(tx)?;
-    let schema_rowid = max_table_rowid(tx, PageId::ROOT)?
-        .and_then(RowId::next_after)
-        .unwrap_or(RowId::FIRST);
+    let schema_rowid = allocate_table_rowid(tx, PageId::ROOT)?;
 
     let schema_rec = encode_record(&[
         Value::Text("table".into()),
@@ -742,9 +852,7 @@ fn exec_create_index(tx: &mut WriteTransaction, stmt: &CreateIndexStmt) -> Resul
     }
 
     let root = init_empty_index_root(tx)?;
-    let schema_rowid = max_table_rowid(tx, PageId::ROOT)?
-        .and_then(RowId::next_after)
-        .unwrap_or(RowId::FIRST);
+    let schema_rowid = allocate_table_rowid(tx, PageId::ROOT)?;
     let schema_rec = encode_record(&[
         Value::Text("index".into()),
         Value::Text(stmt.name.clone()),
@@ -767,6 +875,7 @@ fn exec_create_index(tx: &mut WriteTransaction, stmt: &CreateIndexStmt) -> Resul
     let orders: Vec<SortOrder> = idx_meta.columns.iter().map(|c| c.order).collect();
     let existing = scan_table_all(tx, table.root_page)?;
     for (rid, row_vals) in existing {
+        let row_vals = table.materialize_row(row_vals)?;
         let key_cols = extract_index_cols(&table, &idx_meta.columns, rid, &row_vals);
         index_btree_insert(tx, root, &key_cols, rid, &orders, idx_meta.unique)?;
     }
