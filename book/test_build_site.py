@@ -65,6 +65,7 @@ class MdBookTests(unittest.TestCase):
         for i, path in enumerate(sorted((ROOT / "book/chapters").glob("*.md"))):
             page = self.pages[path.stem + ".html"]
             self.assertIn(f'id="chap-{i:02d}"', page)
+            self.assertNotRegex(path.read_text(), r'v5-ch(?:apters|\d{2}-)|--edition\s+v5')
             if 1 <= i <= 24:
                 self.assertIn(f"https://github.com/KrvyFT/mini-sqlite/tree/ch{i}", page)
                 self.assertIn("阶段源码实验", page)
