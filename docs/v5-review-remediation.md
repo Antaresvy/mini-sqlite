@@ -17,11 +17,13 @@
 
 ## 复验
 
+当前公开教学分支为 `chapters`（旧称 `v5-chapters`），对应短标签 `ch1` 至 `ch24`；仅重命名公开入口，代码提交和测试不变。
+
 ```bash
 cargo fmt --all -- --check
 cargo clippy --offline --locked --all-targets -- -D warnings
 cargo test --offline --locked --all-targets
-python3 book/verify_chapter_versions.py --edition v5
+python3 book/verify_chapter_versions.py
 python3 book/verify_book.py --run
 ```
 
@@ -29,7 +31,7 @@ python3 book/verify_book.py --run
 |---|---|
 | 主线 | 144 项既有测试、10 项原始审核、10 项新增回归，共 164 项通过 |
 | [教学版本](chapter-versions-v5.md) | 24 个独立提交逐章通过格式、严格 Clippy 和测试。最终教学版含 41 项阶段测试，共 205 项通过 |
-| [电子书](../dist/mini-sqlite-book.pdf) | 589 页，326 个目录页码逐项匹配 PDF 命名目标。24 章阶段测试与各自标签中的文件一致 |
+| [电子书](../dist/mini-sqlite-book.pdf) | 589 页（短标签版重新生成），326 个目录页码逐项匹配 PDF 命名目标。24 章阶段测试与各自短标签中的文件一致 |
 | 额外抽样 | 使用固定种子 67 生成 50,000 个浮点位模式，并检查 10 的整数次幂附近的值。共 54,290 个有限值与本机 SQLite 3.55.0 的 `CAST(? AS TEXT)` 结果一致。该抽样未计入主线测试 |
 
 ## 使用边界

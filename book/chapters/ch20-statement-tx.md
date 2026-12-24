@@ -663,7 +663,7 @@ fn independent_connections_isolate_explicit_transactions() {
 | **I-20.4** | `original_pages` 仅在每个既有页（`pid <= orig_db_pages`）首次修改时记录一次原始镜像 | `src/transaction/statement.rs` |
 | **I-20.5** | 每个 `Connection` 独占 `session_tx`，与其它会话的未提交修改完全隔离 | `src/connection.rs` |
 
-然而，内存终究是易失的——如果在 `COMMIT` 写磁盘写到一半时突然拔掉电源，内存里的 `WriteTransaction` 瞬间灰飞烟灭，磁盘上却留下了写了一半的残破 B-Tree！下一章，我们就用 **Rollback Journal 11 步持久化协议** 迎战真正的断电崩溃！本章对应初版历史 Git Tag：`ch20-statement-tx`。
+然而，内存终究是易失的——如果在 `COMMIT` 写磁盘写到一半时突然拔掉电源，内存里的 `WriteTransaction` 瞬间灰飞烟灭，磁盘上却留下了写了一半的残破 B-Tree！下一章，我们就用 **Rollback Journal 11 步持久化协议** 迎战真正的断电崩溃！本章对应教学标签：`ch20`。
 
 ---
 
@@ -678,12 +678,12 @@ fn independent_connections_isolate_explicit_transactions() {
 4. **未提交连接的自动清理**：
    如果一个持有 `BEGIN` 活跃事务的 `Connection` 在另一个线程中意外 `panic` 退出，请追踪 `Connection` → `ActiveTxHandle` → `WriteTransaction` → `Arc<WalReadSnapshot>` 的完整 `Drop` 链条，确认它是否会泄露任何锁或活跃读者注册表条目。
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch20-statement-tx`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch20`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch20-statement-tx
+git switch --detach ch20
 cargo test --offline --locked --test chapter_20
 ```
 

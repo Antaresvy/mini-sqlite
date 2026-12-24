@@ -859,7 +859,7 @@ fn rollback_journal_ignores_unsynced_torn_journal_header() {
 | **I-21.4** | 提交失败清缓存；失效阶段前尝试可靠在线恢复，失效阶段错误、已有日志或恢复失败均进入 `RecoveryRequired` | `src/database.rs` |
 | **I-21.5** | `FaultInjectionStorage` 严格隔离 `volatile` 与 `durable`，所有崩溃测试必须覆盖真正的 Double Crash | `src/storage/io.rs`, `tests/crash_recovery.rs` |
 
-本章对应初版历史 Git Tag：`ch21-rollback-journal`。虽然 Rollback Journal 已经实现了本教学模型下的事务原子性与持久化协议，但细心的读者一定发现了它的两大性能与并发痛点——每次提交包含 4 次 `sync` + 主库随机写 + 读写互斥。下一章，我们将用 **WAL（Write-Ahead Logging）** 把这套架构彻底翻转过来！
+本章对应教学标签：`ch21`。虽然 Rollback Journal 已经实现了本教学模型下的事务原子性与持久化协议，但细心的读者一定发现了它的两大性能与并发痛点——每次提交包含 4 次 `sync` + 主库随机写 + 读写互斥。下一章，我们将用 **WAL（Write-Ahead Logging）** 把这套架构彻底翻转过来！
 
 ---
 
@@ -878,12 +878,12 @@ fn rollback_journal_ignores_unsynced_torn_journal_header() {
 
 从回滚日志切到 WAL 之前，需要确认旧回滚日志已经持久失效。反过来同样成立。若 WAL 截断成功但同步报错，立即重开时操作系统可能仍然报告长度为零。这一刻切换到回滚日志并提交，下一次掉电可能让旧 WAL 重现。第 22 章将把空 WAL 的同步也纳入打开协议。
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch21-rollback-journal`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch21`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch21-rollback-journal
+git switch --detach ch21
 cargo test --offline --locked --test chapter_21
 ```
 

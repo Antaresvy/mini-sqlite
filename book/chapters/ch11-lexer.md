@@ -794,7 +794,7 @@ cargo test --offline --locked --test identifier_regression quoted_keywords_and_e
 
 ## 11.10 本章小结与延伸思考
 
-本章对应仓库初版历史 Git Tag：**`ch11-lexer`**。我们从零构建了 `src/sql/lexer.rs`：
+本章对应教学标签：**`ch11`**。我们从零构建了 `src/sql/lexer.rs`：
 - 用 `Span { line, column, start, end }` 同时服务于精准报错与 `CREATE` 语句源码切片；
 - 正确处理了 SQL 独有的 `''` 单引号转义、`X'...'` 十六进制 Blob、4 种标识符风格、超大整数向 `f64` 退化、双字符前瞻运算符以及 `--` / `/* ... */` 注释；
 - 在纯字节扫描与 UTF-8 字符解码之间建立了严格不变量，保证中文与 Emoji 绝不 panic 或乱码。
@@ -807,12 +807,12 @@ cargo test --offline --locked --test identifier_regression quoted_keywords_and_e
 2. **双引号标识符内部的 `""` 转义**：本版已实现，请研究如何保留原始 Span 的完整边界，并在无转义时尝试零拷贝、需要转义时构造独立字符串。
 3. **支持十六进制整数字面量 `0x1A`**：SQLite 3.8.6+ 支持 `0x` / `0X` 前缀的十六进制整数（如 `SELECT 0xFF;` 返回 `255`）。如何在不破坏普通数字扫描的前提下，将其加入到数值字面量分支中？
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch11-lexer`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch11`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch11-lexer
+git switch --detach ch11
 cargo test --offline --locked --test chapter_11
 ```
 

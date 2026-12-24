@@ -922,7 +922,7 @@ mod tests {
 
 ## 13.8 本章小结与延伸思考
 
-本章对应仓库初版历史 Git Tag：**`ch13-binder-3vl`**。至此，整个 **第三篇（M3 SQL 前端与语义层）** 全部竣工：
+本章对应教学标签：**`ch13`**。至此，整个 **第三篇（M3 SQL 前端与语义层）** 全部竣工：
 - 我们用 `TruthValue` 彻底替代了 `bool`，实现了 Kleene 三值逻辑；
 - 实现了 SQLite 5 步 `TypeAffinity` 与比较亲和性对称矩阵，修复了 `2^63` 溢出与 `'nan'`/`'inf'` 解析陷阱；
 - 用 `i128` 写出了无损的 `cmp_int_real`，并清晰分离了三值逻辑表达式比较 `eval_sql_comparison` 与 B-Tree 全序比较 `compare_storage_values`；
@@ -936,12 +936,12 @@ mod tests {
 2. **支持 `SELECT` 别名在 `ORDER BY` 中引用**：目前 `bind_select` 仅在表作用域 `tables` 中解析 `ORDER BY` 表达式。尝试扩展 `bind_select`，使 `SELECT a + b AS total FROM t ORDER BY total DESC;` 也能正确绑定到投影列的表达式。
 3. **思考题**：SQLite 中 `SELECT '10' < 2;` 与 `SELECT '10' < '2';` 各自返回什么？为什么当列 `c` 声明为 `TEXT` 且存有 `'10'` 时，`WHERE c < 2` 和 `WHERE '10' < 2` 的结果竟然相反？用本章的比较亲和性转换矩阵推演一遍，再用官方 `sqlite3` 验证你的推演！
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch13-binder-3vl`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch13`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch13-binder-3vl
+git switch --detach ch13
 cargo test --offline --locked --test chapter_13
 ```
 

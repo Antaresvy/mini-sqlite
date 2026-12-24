@@ -1,7 +1,7 @@
 # 第 15 章：DDL 与 DML 执行：从 `CREATE TABLE` 到驯服万圣节问题
 
 > **对应代码模块**：`src/database.rs`、`src/vdbe/dml.rs`、`tests/dml_bytecode.rs`、`src/storage/btree/balance.rs`、`src/storage/btree/index.rs`、`tests/acceptance_review.rs`  
-> **对应初版历史 Git Tag**：`ch15-crud-compiler`
+> **对应教学标签**：`ch15`
 
 ---
 
@@ -1460,12 +1460,12 @@ ok
 3. **思考题（大表 `UPDATE` 的内存开销）**：目前 DML VM 将数据读入 `source: VecDeque`，再将所有匹配行的旧行与新行收集到内存 `staged: VecDeque<CurrentRow>` 中。如果一张 1000 万行的表执行全表 `UPDATE`，内存会发生什么？真实 SQLite 是如何借助**临时表（Ephemeral Table / Temp B-Tree）**在有限内存下解决万圣节问题的？
 4. **思考题（自增 `rowid` 溢出）**：当表中已经存在 `rowid = i64::MAX` 时，`RowId::next_after` 会返回 `None`。查阅 SQLite 官方文档，了解 SQLite 在遇到 `i64::MAX` 时如何尝试随机探测空闲 `rowid`，以及为什么 `AUTOINCREMENT` 与普通 `INTEGER PRIMARY KEY` 在此处的行为不同。
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch15-crud-compiler`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch15`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch15-crud-compiler
+git switch --detach ch15
 cargo test --offline --locked --test chapter_15
 ```
 

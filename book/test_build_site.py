@@ -1,6 +1,5 @@
-"""Regression coverage for the generated, portable online edition."""
+"""Verify that the official mdBook renderer publishes the complete online book."""
 import hashlib
-import json
 import re
 import subprocess
 import sys
@@ -26,11 +25,11 @@ class Document(HTMLParser):
             self.ids.append(a["id"])
         if tag in ("a", "link") and "href" in a:
             self.links.append(a["href"])
-        if tag == "script" and "src" in a:
+        if tag in ("script", "iframe", "img") and "src" in a and a["src"]:
             self.links.append(a["src"])
 
 
-class OnlineBookTests(unittest.TestCase):
+class MdBookTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
@@ -43,20 +42,51 @@ class OnlineBookTests(unittest.TestCase):
         cls.pages = {p.name: p.read_text() for p in cls.out.glob("*.html")}
         cls.docs = {name: Document(page) for name, page in cls.pages.items()}
 
-    def test_all_chapters_and_download(self):
+    def test_official_mdbook_interface(self):
+        for name in ("index.html", "ch01-hex-repl.html", "ch24-testing-beyond.html"):
+            page = self.pages[name]
+            self.assertIn('id="mdbook-sidebar-toggle"', page)
+            self.assertIn('id="mdbook-theme-toggle"', page)
+            self.assertIn('id="mdbook-search-toggle"', page)
+            self.assertIn('id="mdbook-content"', page)
+            self.assertNotIn('class="book-cover"', page)
+        self.assertTrue(list(self.out.glob("book-*.js")))
+        self.assertTrue(list(self.out.glob("searchindex-*.js")))
+
+    def test_all_chapters_and_pdf(self):
         names = {p.stem + ".html" for p in (ROOT / "book/chapters").glob("*.md")}
-        self.assertEqual(set(self.pages), names | {"index.html"})
         self.assertEqual(len(names), 27)
-        pdf = self.out / "mini-sqlite-book.pdf"
-        self.assertEqual(hashlib.sha256(pdf.read_bytes()).digest(),
+        self.assertLessEqual(names | {"index.html", "print.html", "toc.html"}, set(self.pages))
+        actual = self.out / "mini-sqlite-book.pdf"
+        self.assertEqual(hashlib.sha256(actual.read_bytes()).digest(),
                          hashlib.sha256((ROOT / "dist/mini-sqlite-book.pdf").read_bytes()).digest())
 
-    def test_internal_link_resolution_and_unique_ids(self):
-        for name, doc in self.docs.items():
-            self.assertEqual(len(doc.ids), len(set(doc.ids)), name)
-            for link in doc.links:
+    def test_chapter_source_links_match_actual_number(self):
+        for i, path in enumerate(sorted((ROOT / "book/chapters").glob("*.md"))):
+            page = self.pages[path.stem + ".html"]
+            self.assertIn(f'id="chap-{i:02d}"', page)
+            if 1 <= i <= 24:
+                self.assertIn(f"https://github.com/KrvyFT/mini-sqlite/tree/ch{i}", page)
+                self.assertIn("阶段源码实验", page)
+                self.assertNotRegex(page, r'href="[^"]*v5-ch\d{2}-')
+                self.assertIn(f"id=\"chap-{i:02d}-s1\"", page)
+            self.assertNotIn("[[DIAGRAM:", page)
+
+    def test_diagrams_kept_and_markdown_lists(self):
+        for path in sorted((ROOT / "book/chapters").glob("*.md")):
+            page = self.pages[path.stem + ".html"]
+            self.assertEqual(page.count('class="diagram-box"'), path.read_text().count("[[DIAGRAM:"))
+        excerpt = self.pages["ch23-mvcc-snapshot.html"].split("轻而易举：", 1)[1].split("听起来天衣无缝", 1)[0]
+        self.assertIn("<ul>", excerpt)
+        self.assertEqual(excerpt.count("<li>"), 3)
+
+    def test_internal_links_and_deep_links(self):
+        for name, page in self.pages.items():
+            if name in ("print.html", "404.html"):
+                continue
+            for link in self.docs[name].links:
                 u = urlsplit(link)
-                if u.scheme or u.netloc:
+                if u.scheme or u.netloc or not link:
                     continue
                 self.assertFalse(u.path.startswith("/"), (name, link))
                 target = unquote(u.path) or name
@@ -64,54 +94,17 @@ class OnlineBookTests(unittest.TestCase):
                 if u.fragment and target.endswith(".html"):
                     self.assertIn(unquote(u.fragment), self.docs[target].ids, (name, link))
 
-    def test_content_diagrams_and_chapter_source(self):
-        for path in sorted((ROOT / "book/chapters").glob("*.md")):
-            page = self.pages[path.stem + ".html"]
-            self.assertNotIn("[[DIAGRAM:", page)
-            self.assertEqual(page.count("<svg"), path.read_text().count("[[DIAGRAM:"), path.name)
-            if 1 <= int(path.stem[2:4]) <= 24:
-                self.assertIn("github.com/KrvyFT/mini-sqlite/tree/v5-ch" + path.stem[2:4] + "-", page)
-                self.assertIn("阶段源码实验", page)
-            self.assertIn("reader.js", page)
-
-    def test_search_sections_have_real_targets(self):
-        sections = json.loads((self.out / "search-index.json").read_text())
-        self.assertGreater(len(sections), 300)
-        for section in sections:
-            self.assertLessEqual({"title", "chapter", "text", "href"}, set(section))
-            path, fragment = section["href"].split("#")
-            self.assertIn(fragment, self.docs[path].ids)
-        self.assertTrue(any("Checkpoint" in s["text"] for s in sections))
-        self.assertTrue(any("B-Tree" in s["title"] for s in sections))
-
-    def test_markdown_lists_render_as_lists(self):
-        chapter = self.pages["ch23-mvcc-snapshot.html"]
-        excerpt = chapter.split("轻而易举：", 1)[1].split("听起来天衣无缝", 1)[0]
-        self.assertIn("<ul>", excerpt)
-        self.assertEqual(excerpt.count("<li>"), 3)
-
-    def test_editorial_cover_and_reader_navigation(self):
-        home = self.pages["index.html"]
-        chapter = self.pages["ch12-pratt-parser.html"]
-        self.assertIn('class="book-cover"', home)
-        self.assertIn('class="contents-list"', home)
-        self.assertIn('class="part-group" open', chapter)
-        self.assertEqual(chapter.count('class="part-group"'), 8)
-        self.assertIn('class="inline-outline"', chapter)
-        self.assertIn('id="font-decrease"', chapter)
-        self.assertIn('id="font-increase"', chapter)
-        self.assertIn('aria-controls="sidebar"', chapter)
-        self.assertIn('class="reading-meta"', chapter)
-
-    def test_navigation_and_no_external_assets(self):
-        home = self.pages["index.html"]
-        self.assertIn("ch01-hex-repl.html", home)
-        self.assertIn("ch00-preface.html", home)
-        self.assertIn("mini-sqlite-book.pdf", home)
-        chapter = self.pages["ch12-pratt-parser.html"]
-        self.assertRegex(chapter, r'<a[^>]+class="[^"]*prev[^"]*"[^>]+href="ch11-lexer.html"')
-        self.assertRegex(chapter, r'<a[^>]+class="[^"]*next[^"]*"[^>]+href="ch13-binder-3vl.html"')
-        self.assertNotRegex(chapter, r'<script[^>]+src="https?://')
+    def test_native_search_and_navigation(self):
+        data = next(self.out.glob("searchindex-*.js")).read_text()
+        self.assertIn("Checkpoint", data)
+        self.assertIn("ch23-mvcc-snapshot.html", data)
+        self.assertGreater(len(data), 150000)
+        ch = self.pages["ch12-pratt-parser.html"]
+        self.assertIn('rel="prev" href="ch11-lexer.html"', ch)
+        self.assertIn('rel="next prefetch" href="ch13-binder-3vl.html"', ch)
+        self.assertIn('href="mini-sqlite-book.pdf"', self.pages["index.html"])
+        self.assertIn("ch01-hex-repl.html", self.pages["toc.html"])
+        self.assertIn("第 9 章：Table B+Tree", self.pages["toc.html"])
 
 
 if __name__ == "__main__":

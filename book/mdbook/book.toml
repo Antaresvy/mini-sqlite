@@ -1,0 +1,29 @@
+[book]
+title = "用 Rust 实现 SQLite：从字节到并发事务"
+description = "24 章 Rust 数据库内核实战"
+language = "zh-CN"
+src = "src"
+
+[build]
+create-missing = false
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+site-url = "/mini-sqlite/"
+git-repository-url = "https://github.com/KrvyFT/mini-sqlite"
+additional-css = ["theme/diagrams.css"]
+no-section-label = true
+
+[output.html.fold]
+enable = true
+level = 1
+
+[output.html.playground]
+runnable = false
+editable = false
+copyable = true
+
+[output.html.search]
+enable = true
+limit-results = 35

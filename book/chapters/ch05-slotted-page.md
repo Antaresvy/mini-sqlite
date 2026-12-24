@@ -666,7 +666,7 @@ cargo test storage::slotted::tests
 - 实现了零拷贝安全视图 `SlottedPageRef<'a>`，通过四道不变量校验与单调递增 Freeblock 链表守卫抵御损坏文件攻击。
 - 权衡并实现了零碎片压紧构造器 `build_compacted_page()`，并严格落实了 SQLite 的 4 字节最小槽位规范。
 
-**本章对应初版历史 Git Tag：`ch05-slotted-page`**。
+**本章对应教学标签：`ch5`**。
 
 ### 动手练习
 
@@ -682,12 +682,12 @@ cargo test storage::slotted::tests
 4. **思考题：如果允许单条 Record 超过 4088 字节怎么办？**
    仔细观察 `cells_fit_in_page()`：哪怕一个页里只放 1 条记录，单页可用空间最多也只有 `4088` 字节（Page 1 甚至只有 `3988` 字节）。当用户执行 `INSERT INTO articles VALUES (1, '<10KB 长文章>')` 时，Slotted Page 本身已经无能为力。这正是我们下一章要解决的问题——**Overflow Page（溢出页链）**！
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch05-slotted-page`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch5`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch05-slotted-page
+git switch --detach ch5
 cargo test --offline --locked --test chapter_05
 ```
 

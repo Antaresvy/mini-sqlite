@@ -923,7 +923,7 @@ pub fn begin_read(&self) -> Result<WalReadSnapshot> {
 | **I-23.5** | 三层缓存严格隔离：`dirty_pages`（未提交）→ `WalFrameCache(gen, frame)` → `MainDbCache(pid)` | `src/storage/cache.rs`, `engine.rs` |
 | **I-23.6** | 陈旧快照升级写入（`read_mark < committed_frame`）必须拒绝并返回 `Error::BusySnapshot` | `src/transaction/wal/engine.rs` |
 
-本章对应初版历史 Git Tag：`ch23-mvcc-snapshot`。下一章（第 24 章）将是全书的终章：我们将汇总差分测试、属性测试（Proptest）、破坏性 Fuzzing 与面向未来的架构演进路线图！
+本章对应教学标签：`ch23`。下一章（第 24 章）将是全书的终章：我们将汇总差分测试、属性测试（Proptest）、破坏性 Fuzzing 与面向未来的架构演进路线图！
 
 ---
 
@@ -942,12 +942,12 @@ pub fn begin_read(&self) -> Result<WalReadSnapshot> {
 
 `close_for_handoff()` 消费最后一个所有者。若它返回错误，先用同一真实文件重新打开 mini-sqlite，等恢复与同步完成，再发出新的写入。把“立刻重开”与“断电后重开”都放进测试，才能分别观察缓存中的零长度和介质上残留的旧帧。下方阶段实验在空日志的同步位置注入一次错误，要求第一次打开失败而第二次成功。
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch23-mvcc-snapshot`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch23`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch23-mvcc-snapshot
+git switch --detach ch23
 cargo test --offline --locked --test chapter_23
 ```
 

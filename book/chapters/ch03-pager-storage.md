@@ -1157,14 +1157,14 @@ sqlite3 "$d/fresh.db" 'PRAGMA integrity_check; PRAGMA page_count;'
 
 练习四：阅读 Pager::open 的两条分支，再设计损坏文件长度（仅 99 字节、4097 字节）、文件声明 10 页但实际仅 1 页的反例。实验只能在临时文件中进行，并记录 Error 的实际类别与消息，不要在打开失败后修改原文件试图“修好”。
 
-本章对应历史标签 `ch03-pager-storage`，配套源码中的接口在后续章节逐步扩展。我们现在有了可靠的页面读取边界、可替换的存储设备以及不会把未提交数据混入干净缓存的写集。下一章我们进入页面里真正的数据内容：用 SQLite 的特殊 Varint 编码表示小整数，用 Record header 与 serial type 将一行变化多端的 SQLite Value 变成跨语言可读的字节。
+本章对应教学标签 `ch3`，配套源码中的接口在后续章节逐步扩展。我们现在有了可靠的页面读取边界、可替换的存储设备以及不会把未提交数据混入干净缓存的写集。下一章我们进入页面里真正的数据内容：用 SQLite 的特殊 Varint 编码表示小整数，用 Record header 与 serial type 将一行变化多端的 SQLite Value 变成跨语言可读的字节。
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch03-pager-storage`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch3`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch03-pager-storage
+git switch --detach ch3
 cargo test --offline --locked --test chapter_03
 ```
 

@@ -4,7 +4,7 @@
 
 > **审核状态：v5 整改候选稿，待独立复审。** 教学工程，不能将测试通过等同于正式发布或生产安全保证。
 
-**在线阅读：[用 Rust 实现 SQLite](https://krvyft.github.io/mini-sqlite/)** · 24 章、序言与两篇附录，支持全书搜索、代码复制及 PDF 下载。
+**在线阅读：[用 Rust 实现 SQLite](https://krvyft.github.io/mini-sqlite/)** · 24 章、序言与两篇附录，使用 Rust 官方 mdBook 原生主题，支持全书搜索、代码复制及 PDF 下载。
 
 ## 核心特性
 
@@ -39,13 +39,18 @@ python3 book/build_pdf.py
 
 ## 逐章代码版本导航
 
-公开仓库仅保留最新版 `main` 与 `v5-chapters`；后者重建第 1–24 章不同的可编译代码增量，每个阶段含真实实验。历次整改的报告保留用于审查追溯。
+公开仓库仅保留最新版 `main` 与 `chapters`；后者重建第 1–24 章不同的可编译代码增量，每个阶段含真实实验。使用 `ch1` 至 `ch24` 标签检出对应章节。历次整改的报告保留用于审查追溯。
 
 ```bash
-git tag -l "v5-ch*"
-git diff v5-ch08-sqlite-schema..v5-ch09-btree-insert
-git show v5-ch09-btree-insert:tests/chapter_09.rs
-python3 book/verify_chapter_versions.py --edition v5
+git tag -l "ch[0-9]*" --sort=version:refname
+git diff ch8..ch9
+git show ch9:tests/chapter_09.rs
+python3 book/verify_chapter_versions.py
+
+# 独立检出第 9 章实验
+git checkout ch9
+cargo test --locked --test chapter_09
+git switch main
 ```
 
 详细架构与兼容性边界请参阅 [`docs/`](./docs/)；逐章提交和真实测试统计见 [v5 章节验收清单](docs/chapter-versions-v5.md)、[v4 记录](docs/chapter-versions-v4.md)；[v3 记录](docs/chapter-versions-v3.md) 与 [v2 记录](docs/chapter-versions.md) 保留供历史对照。
@@ -57,8 +62,8 @@ python3 book/verify_chapter_versions.py --edition v5
 ## 阅读与验证边界
 
 - 本项目是兼容真实 SQLite 3 文件格式的**教学子集**，不是官方 SQLite 的 Rust 移植。只在支持的 Schema、页大小、编码和日志交接条件下进行离线双向互操作。请检查 `db.close_for_handoff()?` 成功，普通 Drop 无法报告 I/O 失败；禁止同时让官方 SQLite 与本项目写同一个文件。
-- 书中代码片段用于讲解某个实现步骤；以仓库中的完整模块、对应测试和可运行实验为准。历史 v1 里程碑曾有若干章共用提交，最新版公开的 `v5-chXX-*` 标签均各自对应独立教学阶段。
-- 在线书籍使用原章节 Markdown 与 SVG 插图生成：`python3 book/build_site.py`；`python3 book/test_build_site.py` 验证章节、目录、搜索索引、章节源码链接与 PDF。GitHub Actions 在教材更新时自动部署。
+- 书中代码片段用于讲解某个实现步骤；以仓库中的完整模块、对应测试和可运行实验为准。历史 v1 里程碑曾有若干章共用提交，最新版公开的 `ch1` 到 `ch24` 标签均各自对应实际章号的独立教学阶段。
+- 在线书籍使用 [Rust 官方 mdBook](https://github.com/rust-lang/mdBook)（0.5.4）与原章节 Markdown、SVG 插图生成：`python3 book/build_site.py`；`python3 book/test_build_site.py` 验证章节、目录、搜索索引、章节源码链接与 PDF。GitHub Actions 在教材更新时自动部署。
 - PDF 使用 Chrome 生成，目录页码读取 PDF 的实际命名跳转目标；`python3 book/verify_book.py --run` 会验证 PDF 页数和目录目标，并检查书中的 Cargo 测试命令确实命中测试。
 - 生成 PDF 依赖 Python Markdown、Chrome/Chromium（可通过 `CHROME_BIN` 指定）、Poppler 的 `pdfinfo`、`pdftotext` 与中文字体。完整实现不依赖 Python 或 Chrome。
 

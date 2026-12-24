@@ -887,7 +887,7 @@ cargo test --test acceptance_review sort_by_aggregate -- --nocapture
 | **I-19.4** | 聚合查询的 `ORDER BY` 表达式必须在 `AggBufEval` 内随每组切片同步求值 | `src/vdbe/compiler.rs`, `src/vdbe/vm.rs` |
 | **I-19.5** | `LIMIT / OFFSET` 永远在 `DISTINCT` 和 `ORDER BY` 之后执行，并在达到上限时立刻停机 | `src/vdbe/compiler.rs`, `src/vdbe/vm.rs` |
 
-本章对应初版历史 Git Tag：`ch19-sort-aggregate`。从下一章开始，我们将迈入全书最硬核的 **Part 5：事务、崩溃恢复与并发控制**！
+本章对应教学标签：`ch19`。从下一章开始，我们将迈入全书最硬核的 **Part 5：事务、崩溃恢复与并发控制**！
 
 ---
 
@@ -898,12 +898,12 @@ cargo test --test acceptance_review sort_by_aggregate -- --nocapture
 3. **`COUNT(DISTINCT col)` 支持**：目前 `Accumulator` 支持 `COUNT(*)` 和 `COUNT(col)`。请尝试在 AST、Binder 和 `Accumulator::Count` 中增加 `distinct: bool` 标志，使其正确支持 `SELECT dept, COUNT(DISTINCT user_id) FROM orders GROUP BY dept;`（提示：去重集合同样不能用 `HashSet<Value>`，思考为什么？）。
 4. **Top-N 堆排序优化**：当查询为 `SELECT * FROM logs ORDER BY ts DESC LIMIT 10` 时，目前 `EphemeralSorter` 会把全部 $N$ 行排序（$O(N \log N)$），再由 `LimitCheck` 截断前 10 行。如果把 `limit + offset` 传入 `EphemeralSorter`，改用大小为 $K = \text{limit} + \text{offset}$ 的有界二叉堆，空间复杂度和时间复杂度各能降到多少？
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch19-sort-aggregate`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch19`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch19-sort-aggregate
+git switch --detach ch19
 cargo test --offline --locked --test chapter_19
 ```
 

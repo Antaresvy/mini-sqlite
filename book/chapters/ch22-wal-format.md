@@ -812,7 +812,7 @@ fn wal_recovery_truncates_uncommitted_and_torn_trailing_frames() {
 | **I-22.5** | WAL 恢复遇到 I/O 错误、非空短头、完整坏头或坏帧，直接报错并保留日志；只截断已确认未提交/不完整的末尾 | `src/transaction/wal/recovery.rs` |
 | **I-22.6** | 先恢复 WAL 再验证合并视图；缺失或不完整的主库页必须全部由已提交帧覆盖 | `src/database.rs`、`src/transaction/wal/engine.rs` |
 
-本章对应初版历史 Git Tag：`ch22-wal-format`。现在我们的 WAL 已经能高速顺序写入并防断电崩溃了，但还有一个终极挑战在等着我们：**当多个读线程、一个写线程、以及后台 Checkpoint 同时运转时，如何保证旧读者永远不会被 Checkpoint 踩踏？** 这正是第 23 章的重头戏！
+本章对应教学标签：`ch22`。现在我们的 WAL 已经能高速顺序写入并防断电崩溃了，但还有一个终极挑战在等着我们：**当多个读线程、一个写线程、以及后台 Checkpoint 同时运转时，如何保证旧读者永远不会被 Checkpoint 踩踏？** 这正是第 23 章的重头戏！
 
 ---
 
@@ -827,12 +827,12 @@ fn wal_recovery_truncates_uncommitted_and_torn_trailing_frames() {
 4. **Group Commit（组提交）构想**：
    目前 `WalEngine::commit_pages` 每次提交调一次 `wal_storage.sync()`。在高并发多线程写入场景下，如果在 `write_lock` 排队等待的 5 个写事务把各自的帧连续写入 `-mini-wal` 后，合并成**一次** `wal_storage.sync()` 再一起返回成功，写吞吐量（TPS）能提升多少？实现 Group Commit 时，`db_pages_on_commit` 应该打在哪些帧上？
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch22-wal-format`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch22`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch22-wal-format
+git switch --detach ch22
 cargo test --offline --locked --test chapter_22
 ```
 

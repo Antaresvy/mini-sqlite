@@ -968,7 +968,7 @@ fn parser_precedence_and_raw_sql_capture() {
 
 ## 12.9 本章小结与延伸思考
 
-本章对应仓库初版历史 Git Tag：**`ch12-pratt-parser`**。我们在 `src/sql/ast.rs` 与 `src/sql/parser.rs` 中完成了从扁平 Token 流到结构化 AST 的跨越：
+本章对应教学标签：**`ch12`**。我们在 `src/sql/ast.rs` 与 `src/sql/parser.rs` 中完成了从扁平 Token 流到结构化 AST 的跨越：
 - 用 `Box<Expr>` 解决了 Rust 递归枚举 `E0072` 问题，定义了覆盖 DDL/DML/查询全子句的强类型 AST；
 - 用递归下降处理外层语句与 `t.*` 前瞻消歧，并借助 `Span` 字节偏移零拷贝捕获 `raw_sql`；
 - 用一张 15 行的 Pratt 绑定力表优雅处理了算术、拼接、比较、`IS [NOT] NULL` 后缀、`NOT`/`-` 前缀以及 `AND`/`OR` 优先级；
@@ -986,12 +986,12 @@ fn parser_precedence_and_raw_sql_capture() {
 
 `DELETE` 在普通语句中是关键字。在 `PRAGMA journal_mode=DELETE` 中，它是模式名称。只在这个参数位置接受该关键字，既能切回回滚日志，也保留了对未引用保留名的限制。括号形式同样适用。用 `PRAGMA wal_checkpoint(PASSIVE)` 进行被动回写，再用 `PRAGMA wal_checkpoint(TRUNCATE)` 请求清空日志。拼错检查点模式会返回错误。
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch12-pratt-parser`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch12`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch12-pratt-parser
+git switch --detach ch12
 cargo test --offline --locked --test chapter_12
 ```
 

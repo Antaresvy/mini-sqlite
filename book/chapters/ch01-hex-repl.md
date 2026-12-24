@@ -545,12 +545,12 @@ fn format_hex_dump_alignment_and_ascii_sanitization() {
 
 下一章，我们将正式把显微镜对准 Page 1 最前面的 100 个字节，用 Rust 强类型系统把 `PageId(NonZeroU32)`、`RowId`、`Value` 与 `DatabaseHeader` 锻造成坚不可摧的类型基石。
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch01-hex-repl`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch1`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch01-hex-repl
+git switch --detach ch1
 cargo test --offline --locked --test chapter_01
 ```
 

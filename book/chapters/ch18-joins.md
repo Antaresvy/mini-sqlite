@@ -1,7 +1,7 @@
 # 第 18 章：多表连接：从双层循环到参数化索引查找
 
 > **本章源码入口**：`src/sql/parser.rs`、`src/sql/binder.rs`、`src/planner/logical.rs`、`src/planner/physical.rs`、`src/planner/optimizer.rs`、`src/vdbe/compiler.rs`、`src/vdbe/vm.rs`、`src/vdbe/expr_eval.rs`。  
-> **历史代码锚点**：`ch18-joins`。该历史标签对应初版 Nested Loop Join 教学阶段；本章还解释后续修订版的真实 VDBE 连接指令及索引连接亲和性防线，阅读这部分时请使用本书配套的最新修订源码，不要将初版标签误认为具备所有后续功能。
+> **教学代码锚点**：`ch18`。本章实现 Nested Loop Join 与 VDBE 连接指令；需要完整 SQL 入口和全部整库功能的综合实验请使用最终标签 `ch24`。
 
 ---
 
@@ -1305,12 +1305,12 @@ Parser: JoinClause(kind, right, on)
 
 这些练习的目标不是扩大功能清单，而是让关系代数、文件格式和虚拟机三部分真正成为一套可以互相验证的工程实现。
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch18-joins`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch18`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch18-joins
+git switch --detach ch18
 cargo test --offline --locked --test chapter_18
 ```
 

@@ -1,0 +1,5 @@
+/* The native mdBook theme controls layout, typography, code and navigation. */
+/* Keep the PDF edition's original inline figures responsive in web chapters. */
+.diagram-box { margin: 1.5em auto; text-align: center; }
+.diagram-box img { width: 100%; height: auto; max-width: 100%; display: block; margin: auto; }
+.diagram-box figcaption { font-size: .9em; margin-top: .55em; }

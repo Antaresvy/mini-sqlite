@@ -702,7 +702,7 @@ fn property_test_table_btree_against_btreemap_height_ge_3_and_root_shrink() {
 
 ## 10.10 本章小结与延伸思考
 
-本章对应仓库初版历史 Git Tag：**`ch10-btree-delete-freelist`**。我们用 3 个核心模块彻底打通了存储引擎的“回收闭环”：
+本章对应教学标签：**`ch10`**。我们用 3 个核心模块彻底打通了存储引擎的“回收闭环”：
 - **Freelist**：实现了 SQLite 原生 Trunk/Leaf 栈式页复用与环检测校验器；
 - **Overflow 回收**：在删行与覆盖更新时先读后释，杜绝溢出页泄漏与成环死循环；
 - **B+Tree 重平衡与收缩**：通过 Page 1 的 3996B 守卫、叶合并/对半重分配、非根内部页 0-cell 消除以及根页原地收缩，实现了与官方 `sqlite3` 100% 物理互操作的删除与 `DROP TABLE`。
@@ -728,12 +728,12 @@ cargo test --offline --locked --test index_integrity_v3 multilevel_variable_leng
 
 不仅检查本引擎的行数，还通过真实 SQLite 文件的 `integrity_check` 与 `dbstat` 验证两棵索引收缩至各自一个空根页、所有旧页均被正确回收。
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch10-btree-delete-freelist`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch10`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch10-btree-delete-freelist
+git switch --detach ch10
 cargo test --offline --locked --test chapter_10
 ```
 

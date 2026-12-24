@@ -843,7 +843,7 @@ cargo test --offline --locked --all-targets
 > **最后一句寄语**
 > 造轮子的意义从来不是取代 SQLite——SQLite 是计算机工程史上经受过数十亿台设备考验的奇迹。造轮子的意义在于：从此以后，当你再写下一条 `SELECT ... LEFT JOIN ... GROUP BY` 或开启一个 `WAL` 事务时，你脑海里浮现的不再是模糊的八股名词，而是一页页真实、精密、清晰运转的 4096 字节。
 
-全书正文完。本版最终完整教学工程对应 `v5-ch24-final`；v1 至 v4 是保留的历史版本。
+全书正文完。本版最终完整教学工程对应 `ch24`，属于 `chapters` 教学分支。
 
 
 ## 24.10 第四轮审核：为什么 65 项测试通过仍然不够？
@@ -927,12 +927,12 @@ cargo test --offline --locked --test v5_boundaries
 
 本版仍标记为修订候选，待下一轮独立复审。
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch24-final`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch24`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch24-final
+git switch --detach ch24
 cargo test --offline --locked --test chapter_24
 ```
 

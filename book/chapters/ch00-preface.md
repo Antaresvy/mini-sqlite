@@ -394,20 +394,20 @@ tempfile = "3.27"
 
 为了获得最佳学习体验，建议你采用**双窗口对照法**：左侧阅读本书章节，右侧打开 `mini-sqlite` 仓库与终端。
 
-仓库保留初版里程碑与 v2、v3、v4 教学分支的所有标签，并增加独立的 v5 教学分支与 24 个真实的章节代码版本。每章末尾的“阶段源码实验”对应阶段源码；后文引用的完整 SQL、日志、审核回归等综合实验在最终版本运行。不要把后续阶段的 API 强加到提前的标签。
+公开仓库的教学分支是 `chapters`，提供 `ch1` 至 `ch24` 共 24 个真实的章节代码版本；历次修订保留在审查记录与本地历史备份中。每章末尾的“阶段源码实验”对应阶段源码；后文引用的完整 SQL、日志、审核回归等综合实验在最终版本运行。不要把后续阶段的 API 强加到提前的标签。
 
 建议另建本地学习副本以免切换标签覆盖正在编辑的工程：
 
 ```bash
 git clone /path/to/mini-sqlite mini-sqlite-study
 cd mini-sqlite-study
-git switch --detach v5-ch01-hex-repl
+git switch --detach ch1
 cargo test --offline --locked --test chapter_01
 # 读完第一章再进入第二章
-git switch --detach v5-ch02-header-types
+git switch --detach ch2
 cargo test --offline --locked --test chapter_02
 # 最终完整引擎及综合实验
-git switch --detach v5-ch24-final
+git switch --detach ch24
 ```
 
 下面是最终完整引擎的常用命令：

@@ -664,7 +664,7 @@ fn partition_table_interior(children: &[PageId], keys: &[RowId]) -> Result<Inter
 
 至此，我们已经能让 B+Tree 不断“生长”了；下一章（第 10 章），我们将实现它的镜像操作——**B+Tree 删除、欠满页合并、根页坍缩以及 Freelist 空闲页链表回收**！
 
-**本章对应初版历史 Git Tag：`ch09-btree-insert`**。
+**本章对应教学标签：`ch9`**。
 
 ### 动手练习
 
@@ -682,12 +682,12 @@ fn partition_table_interior(children: &[PageId], keys: &[RowId]) -> Result<Inter
 4. **压力测试：随机乱序插入 1000 行并交给 `sqlite3 PRAGMA integrity_check`**：
    用伪随机顺序（例如 `(i * 7919) % 1000`）向临时文件插入 1000 条长度在 10 字节到 5000 字节之间随机波动的记录，提交后调用系统 `sqlite3` 执行 `PRAGMA integrity_check;`，验证返回 `ok` 且全表扫描结果与 `BTreeMap` 参考模型完全一致！
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch09-btree-insert`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch9`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch09-btree-insert
+git switch --detach ch9
 cargo test --offline --locked --test chapter_09
 ```
 

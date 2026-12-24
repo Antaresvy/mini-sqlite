@@ -880,16 +880,16 @@ cargo run --offline --locked -- "$d/record.db" \
 
 本章完成了 SQLite 的 Varint 与 Record 编解码。我们理解了整数的字节协议、Header 自指长度、非原生位宽整数与不同存储类的边界，也知道最低限度的 codec 测试和外部验证分别能证明什么。
 
-历史标签 ch04-varint-record 对应初次引入 codec，可用 git show ch04-varint-record:src/format/varint.rs 查阅当时源码。本书代码节选来自当前配套版本，测试命令以当前版本为准。
+教学标签 `ch4` 对应 codec 的实现阶段，可用 `git show ch4:src/format/varint.rs` 查阅源码。本书的代码节选来自配套版本；整库实验请在 `ch24` 运行。
 
 下一章要解决“怎样将变长记录放入固定 4096 字节的 PageBuf，且能够有序查找、插入、删除及回收页内碎片”。现在我们无需重新发明记录格式，每个 Cell 可以携带已经编码好的 payload；只要 Cell 层保证正确切分和重组，Record 解码器便有了清晰、可独立验证的职责。这种先构建最小正确组件再逐层组装的节奏，正是 Tokio 实战式教程所倡导的学习方式。
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch04-varint-record`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch4`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch04-varint-record
+git switch --detach ch4
 cargo test --offline --locked --test chapter_04
 ```
 

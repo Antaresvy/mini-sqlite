@@ -793,7 +793,7 @@ mod tests {
 
 下一章（第 9 章），我们将跨入 **M2 里程碑：从只读迈向可写**——直面数据库存储引擎中最硬核、也最具成就感的算法挑战：**变长记录的 B+Tree 插入与 3-Way 分裂！**
 
-**本章对应初版历史 Git Tag：`ch08-sqlite-schema`**。
+**本章对应教学标签：`ch8`**。
 
 ### 动手练习
 
@@ -812,12 +812,12 @@ mod tests {
 4. **动手把官方库里的任意表打印成漂亮表格**：
    结合第 7 章和第 8 章，写一个小工具函数：给定任意官方 `sqlite3` 文件路径，调用 `Catalog::load()` 列出所有表，然后对每张表调用 `scan_table_all()`，当 `table.rowid_alias_col == Some(idx)` 时把 `rowid` 填回 `cols[idx]`，打印出与 `sqlite3 .mode box` 一模一样的表头与行数据！
 
-## 阶段源码实验（v5）
+## 阶段源码实验
 
-以下是从**独立教学标签 `v5-ch08-sqlite-schema`** 读取的完整阶段测试。保留 v1–v4 历史，使用 v5 教学分支。本章较晚出现的完整 SQL 或整库审核实验在 `v5-ch24-final` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
+以下是从**独立教学标签 `ch8`** 读取的完整阶段测试。教学分支为 `chapters`。本章较晚出现的完整 SQL 或整库审核实验在 `ch24` 运行。请在学习副本切换标签，勿切换有未提交修改的工作区。
 
 ```bash
-git switch --detach v5-ch08-sqlite-schema
+git switch --detach ch8
 cargo test --offline --locked --test chapter_08
 ```
 
