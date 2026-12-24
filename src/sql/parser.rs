@@ -569,6 +569,9 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
+            if from.is_none() {
+                return Err(self.syntax_err("JOIN requires a FROM clause"));
+            }
             let right = self.parse_table_ref()?;
             self.expect(&Token::On, "ON")?;
             let on = self.parse_expr(0)?;
@@ -622,6 +625,9 @@ impl<'a> Parser<'a> {
             None
         };
         let offset = if self.eat(&Token::Offset) {
+            if limit.is_none() {
+                return Err(self.syntax_err("OFFSET requires a LIMIT clause"));
+            }
             Some(self.parse_expr(0)?)
         } else {
             None

@@ -123,7 +123,11 @@ impl WalEngine {
     pub fn begin_read(&self) -> Result<WalReadSnapshot> {
         // Serialize registration with rollback-mode in-place writes and WAL checkpoint reset.
         let _wg = self.write_lock.lock();
-        let (snapshot_id, read_mark, db_pages) = self.state.write().register_reader();
+        let (snapshot_id, read_mark, db_pages, committed_version) = {
+            let mut state = self.state.write();
+            let (id, mark, pages) = state.register_reader();
+            (id, mark, pages, state.committed_version)
+        };
         let header = match self.read_header_at_mark(read_mark, db_pages) {
             Ok(header) => header,
             Err(error) => {
@@ -136,6 +140,7 @@ impl WalEngine {
             _lease: Arc::clone(&self.lease),
             read_mark,
             db_pages,
+            committed_version,
             header,
             main_db: Arc::clone(&self.main_db),
             wal_storage: Arc::clone(&self.wal_storage),
@@ -285,6 +290,8 @@ impl WalEngine {
             st.last_crc = prev_crc;
             st.db_pages_at_commit = new_db_pages;
             st.commit_db_pages.insert(final_committed, new_db_pages);
+            // Publish the epoch together with the new visible WAL frame mark.
+            st.committed_version = st.committed_version.wrapping_add(1);
         }
         Ok(final_committed)
     }
@@ -374,13 +381,29 @@ impl WalEngine {
         self.state.read().committed_frame
     }
 
-    /// Update the base `db_pages` metadata in `WalState` after a direct Rollback-Journal commit
-    /// modifies `main_db`'s page count.
+    /// Current in-process commit epoch (not a WAL frame number).
+    pub fn committed_version(&self) -> u64 {
+        self.state.read().committed_version
+    }
+
+    /// Synchronize base page-count metadata during initialization or recovery
+    /// without publishing a new committed transaction.
     pub fn sync_main_db_pages(&self, new_pages: u32) {
         let mut st = self.state.write();
         st.db_pages_at_commit = new_pages;
         let mark = st.committed_frame;
         st.commit_db_pages.insert(mark, new_pages);
+    }
+
+    /// Publish a successful in-place rollback-journal commit. The caller
+    /// still holds `lock_main_db_for_commit`, so no reader can register until
+    /// the page images, clean cache, page count and epoch agree.
+    pub(crate) fn publish_main_db_commit(&self, new_pages: u32) {
+        let mut st = self.state.write();
+        st.db_pages_at_commit = new_pages;
+        let mark = st.committed_frame;
+        st.commit_db_pages.insert(mark, new_pages);
+        st.committed_version = st.committed_version.wrapping_add(1);
     }
 
     fn read_header_at_mark(&self, mark: FrameNo, db_pages: u32) -> Result<DatabaseHeader> {
@@ -573,6 +596,7 @@ pub struct WalReadSnapshot {
     snapshot_id: SnapshotId,
     pub read_mark: FrameNo,
     db_pages: u32,
+    committed_version: u64,
     header: DatabaseHeader,
     main_db: Arc<dyn Storage>,
     wal_storage: Arc<dyn Storage>,
@@ -588,6 +612,11 @@ impl WalReadSnapshot {
 
     pub fn read_mark(&self) -> FrameNo {
         self.read_mark
+    }
+
+    /// Commit epoch captured atomically with this snapshot's read mark.
+    pub fn committed_version(&self) -> u64 {
+        self.committed_version
     }
 }
 

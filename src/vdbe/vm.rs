@@ -3,6 +3,7 @@ use std::cmp::Ordering;
 use crate::error::{Error, Result};
 use crate::planner::physical::PhysicalPlan;
 use crate::sql::affinity::comparison_key;
+use crate::sql::ast::{BinaryOp, UnaryOp};
 use crate::sql::binder::{AggFuncKind, BoundExpr};
 use crate::sql::collation::Collation;
 use crate::sql::comparison::compare_storage_values;
@@ -85,6 +86,8 @@ pub struct Vm<'r, R: PageReader> {
     sorters: Vec<Option<EphemeralSorter>>,
     distinct_sets: Vec<Vec<Vec<Value>>>,
     agg_buffers: Vec<AggBuffer>,
+    /// LimitCheck can identify the final result before it is emitted.
+    halt_after_result: Option<usize>,
     /// Execution trace of visited PCs (for bytecode trajectory verification & debugging).
     pub trace_pcs: Vec<usize>,
 }
@@ -101,6 +104,7 @@ impl<'r, R: PageReader> Vm<'r, R> {
             sorters: Vec::new(),
             distinct_sets: Vec::new(),
             agg_buffers: Vec::new(),
+            halt_after_result: None,
             trace_pcs: Vec::new(),
         }
     }
@@ -480,13 +484,19 @@ impl<'r, R: PageReader> Vm<'r, R> {
                         Value::Integer(n) => *n,
                         _ => 0,
                     };
-                    self.registers.set(counter_reg, Value::Integer(cur + 1));
+                    self.registers
+                        .set(counter_reg, Value::Integer(cur.saturating_add(1)));
                     if cur < offset {
                         self.pc = jump_skip;
-                    } else if let Some(lim) = limit
-                        && (cur - offset) >= lim
-                    {
-                        self.pc = jump_halt;
+                    } else if let Some(lim) = limit {
+                        let emitted = cur - offset;
+                        if emitted >= lim {
+                            self.pc = jump_halt;
+                        } else if emitted == lim - 1 {
+                            // The following ResultRow completes the limit.
+                            // Terminate without reading/evaluating another candidate.
+                            self.halt_after_result = Some(jump_halt);
+                        }
                     }
                 }
                 Opcode::AggBufOpen { buf_id } => {
@@ -553,6 +563,9 @@ impl<'r, R: PageReader> Vm<'r, R> {
                     }
                 }
                 Opcode::ResultRow { start_reg, count } => {
+                    if let Some(target) = self.halt_after_result.take() {
+                        self.pc = target;
+                    }
                     return Ok(StepResult::Row(self.registers.slice(start_reg, count)));
                 }
             }
@@ -636,9 +649,32 @@ fn eval_sort_group_aggregate_with_order(
     {
         extremum = None;
     }
+    let mut calls = Vec::new();
+    for expr in projection.iter().chain(having).chain(order_exprs) {
+        collect_aggregate_calls(expr, &mut calls);
+    }
+    let mut key_filters = Vec::new();
+    if !group_by.is_empty()
+        && let Some(h) = having
+    {
+        collect_group_key_filters(h, group_by, &mut key_filters);
+    }
     let mut out = Vec::new();
     let mut emit_group = |rows: &[ScopeRows]| -> Result<()> {
-        let group = Group::new(rows, extremum)?;
+        // Simple predicates on the actual GROUP BY keys can reject a group
+        // before its aggregates are evaluated, as a WHERE pushdown would.
+        // Never skip a global aggregate or other row-dependent HAVING terms.
+        if let Some(row) = rows.first() {
+            for filter in &key_filters {
+                if !to_truth(&eval_expr(filter, row)?).is_true() {
+                    return Ok(());
+                }
+            }
+        }
+        // Finalize all bound aggregate calls even if HAVING rejects the group.
+        // An overflow in a projection or ORDER BY aggregate is not hidden by
+        // lazy evaluation. Do not evaluate outer scalar projection here.
+        let group = Group::new(rows, extremum, &calls)?;
         if let Some(h) = having
             && !to_truth(&group.eval(h)?).is_true()
         {
@@ -701,38 +737,129 @@ fn record_single_extremum<'a>(expr: &'a BoundExpr, found: &mut Option<&'a BoundE
     }
 }
 
+/// Collect the distinct aggregate calls shared by projection, HAVING and
+/// ORDER BY. Nested aggregates have already been rejected by the binder.
+fn collect_aggregate_calls<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
+    match expr {
+        BoundExpr::AggCall { .. } => {
+            if !out.contains(&expr) {
+                out.push(expr);
+            }
+        }
+        BoundExpr::Unary { expr, .. } | BoundExpr::IsNull { expr, .. } => {
+            collect_aggregate_calls(expr, out);
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            collect_aggregate_calls(left, out);
+            collect_aggregate_calls(right, out);
+        }
+        _ => {}
+    }
+}
+
+/// Recognize conservative HAVING terms made from the exact group key(s)
+/// and scalar constants. Group-key comparisons and NULL/truth tests are
+/// invariant within those groups. Avoid inferring equivalence of arbitrary
+/// scalar expressions (e.g. grouping by g+0 does not make bare g a key).
+/// Some(false) denotes a constant; it does not by itself authorize pushdown.
+fn group_key_term(expr: &BoundExpr, keys: &[BoundExpr]) -> Option<bool> {
+    if keys.contains(expr) {
+        return Some(true);
+    }
+    match expr {
+        BoundExpr::Literal(_) => Some(false),
+        BoundExpr::IsNull { expr, .. } => group_key_term(expr, keys),
+        BoundExpr::Unary { op, expr } => {
+            let key = group_key_term(expr, keys)?;
+            if *op == UnaryOp::Not || !key {
+                Some(key)
+            } else {
+                None
+            }
+        }
+        BoundExpr::Binary { left, op, right } => {
+            let key = group_key_term(left, keys)? | group_key_term(right, keys)?;
+            if !key
+                || matches!(
+                    op,
+                    BinaryOp::And
+                        | BinaryOp::Or
+                        | BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                )
+            {
+                Some(key)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_group_key_filters<'a>(
+    expr: &'a BoundExpr,
+    keys: &[BoundExpr],
+    out: &mut Vec<&'a BoundExpr>,
+) {
+    if let BoundExpr::Binary {
+        left,
+        op: BinaryOp::And,
+        right,
+    } = expr
+    {
+        collect_group_key_filters(left, keys, out);
+        collect_group_key_filters(right, keys, out);
+    } else if group_key_term(expr, keys) == Some(true) {
+        out.push(expr);
+    }
+}
+
 struct Group<'a> {
-    rows: &'a [ScopeRows],
     representative: Option<&'a ScopeRows>,
-    extremum: Option<(&'a BoundExpr, Value)>,
+    aggregates: Vec<(&'a BoundExpr, Value)>,
 }
 
 impl<'a> Group<'a> {
-    fn new(rows: &'a [ScopeRows], extremum: Option<&'a BoundExpr>) -> Result<Self> {
+    fn new(
+        rows: &'a [ScopeRows],
+        extremum: Option<&'a BoundExpr>,
+        calls: &[&'a BoundExpr],
+    ) -> Result<Self> {
         let mut group = Self {
-            rows,
             representative: rows.first(),
-            extremum: None,
+            aggregates: Vec::with_capacity(calls.len()),
         };
-        let Some(
-            call @ BoundExpr::AggCall {
+        for &call in calls {
+            let BoundExpr::AggCall {
                 func,
-                arg: Some(arg),
-                ..
-            },
-        ) = extremum
-        else {
-            return Ok(group);
-        };
-        // Accumulate once before HAVING, so all clauses share the winning
-        // row and references to the same MIN/MAX reuse its result.
-        let mut acc = Accumulator::new(*func, false);
-        for row in rows {
-            if acc.step_extremum(&eval_expr(arg, row)?) {
-                group.representative = Some(row);
+                wildcard,
+                arg,
+            } = call
+            else {
+                unreachable!("collected expression is an aggregate call");
+            };
+            let mut acc = Accumulator::new(*func, *wildcard);
+            let selects_representative = extremum == Some(call);
+            for row in rows {
+                let value = match arg {
+                    Some(a) => eval_expr(a, row)?,
+                    None => Value::Integer(1),
+                };
+                if selects_representative {
+                    if acc.step_extremum(&value) {
+                        group.representative = Some(row);
+                    }
+                } else {
+                    acc.step(&value);
+                }
             }
+            group.aggregates.push((call, acc.finalize()?));
         }
-        group.extremum = Some((call, acc.finalize()?));
         Ok(group)
     }
 
@@ -742,26 +869,12 @@ impl<'a> Group<'a> {
 
     fn eval(&self, expr: &BoundExpr) -> Result<Value> {
         match expr {
-            BoundExpr::AggCall {
-                func,
-                wildcard,
-                arg,
-            } => {
-                if let Some((call, value)) = &self.extremum
-                    && *call == expr
-                {
-                    return Ok(value.clone());
-                }
-                let mut acc = Accumulator::new(*func, *wildcard);
-                for sr in self.rows {
-                    let v = match arg {
-                        Some(a) => eval_expr(a, sr)?,
-                        None => Value::Integer(1),
-                    };
-                    acc.step(&v);
-                }
-                acc.finalize()
-            }
+            BoundExpr::AggCall { .. } => self
+                .aggregates
+                .iter()
+                .find(|(call, _)| *call == expr)
+                .map(|(_, value)| value.clone())
+                .ok_or_else(|| Error::Execution("aggregate result was not finalized".into())),
             BoundExpr::Unary { op, expr } => {
                 let v = self.eval(expr)?;
                 let wrapped = BoundExpr::Unary {

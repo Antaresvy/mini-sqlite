@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use parking_lot::Mutex;
 
@@ -87,7 +86,6 @@ struct DbInner {
     mode: Mutex<JournalMode>,
     db_state: Mutex<DatabaseState>,
     writer_busy: Arc<Mutex<bool>>,
-    committed_version: AtomicU64,
     active_tx: Mutex<Option<ActiveTx>>,
     // Allow best-effort final-owner file handoff on drop, except when a
     // consuming checked close has already attempted it.
@@ -297,7 +295,6 @@ impl Database {
                 mode: Mutex::new(effective_mode),
                 db_state: Mutex::new(DatabaseState::Ready),
                 writer_busy: Arc::new(Mutex::new(false)),
-                committed_version: AtomicU64::new(0),
                 active_tx: Mutex::new(None),
                 auto_handoff_on_drop: true,
             }),
@@ -354,9 +351,9 @@ impl Database {
     }
 
     pub(crate) fn begin_session_tx(&self) -> Result<ActiveTxHandle> {
-        let base_version = self.inner.committed_version.load(AtomicOrdering::SeqCst);
         let snap = Arc::new(self.begin_read_snapshot()?);
         let mark = snap.read_mark();
+        let base_version = snap.committed_version();
         let catalog = Catalog::load(snap.as_ref())?;
         let tx = WriteTransaction::new(snap, catalog);
         Ok(ActiveTxHandle {
@@ -387,7 +384,7 @@ impl Database {
             if *busy {
                 return Err(Error::DatabaseLocked);
             }
-            if handle.base_version != self.inner.committed_version.load(AtomicOrdering::SeqCst) {
+            if handle.base_version != self.inner.wal.committed_version() {
                 return Err(Error::BusySnapshot);
             }
             *busy = true;
@@ -744,10 +741,9 @@ impl Database {
                         self.inner.main_cache.invalidate(pid);
                     }
                 }
-                self.inner.wal.sync_main_db_pages(tx.header.db_size_pages);
                 self.inner
-                    .committed_version
-                    .fetch_add(1, AtomicOrdering::SeqCst);
+                    .wal
+                    .publish_main_db_commit(tx.header.db_size_pages);
                 // File-backed open already durably established the main
                 // and sidecar names. The commit protocol synchronizes their
                 // file contents before returning success.
@@ -758,9 +754,6 @@ impl Database {
                     self.inner
                         .wal
                         .commit_pages(base_wal_frame, &dirty, tx.header.db_size_pages)?;
-                self.inner
-                    .committed_version
-                    .fetch_add(1, AtomicOrdering::SeqCst);
                 Ok(())
             }
         }

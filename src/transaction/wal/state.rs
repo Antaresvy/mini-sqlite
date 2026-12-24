@@ -31,6 +31,9 @@ pub struct WalState {
     pub last_crc: u32,
     /// Highest frame number belonging to a **committed** transaction (`db_pages_on_commit > 0`).
     pub committed_frame: FrameNo,
+    /// In-process commit epoch shared by WAL and rollback-journal modes.
+    /// Unlike frame numbers, this is not reset by checkpoint/truncate.
+    pub committed_version: u64,
     /// Highest frame number already written back & synced to the main `.db` file.
     pub checkpointed_frame: FrameNo,
     /// Main database page count visible at `committed_frame`.
@@ -55,6 +58,7 @@ impl WalState {
             salt2: 0xCAFE_1001,
             last_crc: 0,
             committed_frame: 0,
+            committed_version: 0,
             checkpointed_frame: 0,
             db_pages_at_commit: initial_db_pages,
             commit_db_pages,

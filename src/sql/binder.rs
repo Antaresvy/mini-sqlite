@@ -417,7 +417,13 @@ fn bind_expr_with_aliases(
             if let Some(column) = found {
                 return Ok(column);
             }
-            if name.eq_ignore_ascii_case("rowid") {
+            // SQLite exposes three interchangeable implicit rowid names.
+            // As input-column names they precede result aliases; an actual
+            // declared column already resolved above can shadow any of them.
+            if ["rowid", "_rowid_", "oid"]
+                .iter()
+                .any(|spelling| name.eq_ignore_ascii_case(spelling))
+            {
                 let mut candidates = matching_tables();
                 if let Some(bt) = candidates.next() {
                     if candidates.next().is_some() {

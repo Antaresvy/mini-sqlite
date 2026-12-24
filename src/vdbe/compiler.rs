@@ -376,6 +376,22 @@ impl Compiler {
             });
             self.limit_halt_patches.clear();
             self.compile_row_producer(src_plan, &|this| {
+                // For a plain stream, OFFSET skips candidate rows without
+                // evaluating their result expressions. DISTINCT, however,
+                // must see the projection before counting unique rows.
+                let mut lim_idx = None;
+                if distinct_id.is_none()
+                    && let (Some((lim, off)), Some(creg)) = (limit_cfg, limit_counter)
+                {
+                    let laddr = this.emit(Opcode::LimitCheck {
+                        counter_reg: creg,
+                        offset: off.unwrap_or(0),
+                        limit: lim,
+                        jump_skip: 0,
+                        jump_halt: 0,
+                    });
+                    lim_idx = Some((laddr, creg, off.unwrap_or(0), lim));
+                }
                 let snap_cursors = this.scope_cursors.clone();
                 for (i, (_, expr)) in projection.iter().enumerate() {
                     this.emit(Opcode::EvalExpr {
@@ -394,8 +410,9 @@ impl Compiler {
                     });
                     skip_patch = Some((addr, did));
                 }
-                let mut lim_idx = None;
-                if let (Some((lim, off)), Some(creg)) = (limit_cfg, limit_counter) {
+                if distinct_id.is_some()
+                    && let (Some((lim, off)), Some(creg)) = (limit_cfg, limit_counter)
+                {
                     let laddr = this.emit(Opcode::LimitCheck {
                         counter_reg: creg,
                         offset: off.unwrap_or(0),

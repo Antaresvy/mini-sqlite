@@ -483,10 +483,14 @@ fn bind_scalar(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
 fn integer_rowid(value: &Value, affinity: crate::catalog::TypeAffinity) -> Result<RowId> {
     match apply_affinity(value, affinity) {
         Value::Integer(r) => Ok(RowId(r)),
-        // SQLite's rowid assignment is stricter than NUMERIC storage
-        // affinity, but accepts an integral REAL at exactly -2^63.
+        // SQLite requires TEXT rowid inputs to convert to INTEGER through
+        // affinity. A TEXT negative zero or decimal at the -2^63 boundary
+        // instead converts to REAL and must fail the rowid constraint.
+        // An originally REAL operand may still be assigned if it is integral
+        // and in range (including -0.0 and -2^63).
         Value::Real(f)
-            if f.fract() == 0.0
+            if matches!(value, Value::Real(_))
+                && f.fract() == 0.0
                 && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f) =>
         {
             Ok(RowId(f as i64))
