@@ -86,7 +86,11 @@ impl Catalog {
             let sql = match &cols[4] {
                 Value::Text(s) => Some(s.clone()),
                 Value::Null => None,
-                _ => return Err(Error::Corrupt("sqlite_schema.sql must be TEXT or NULL".into())),
+                _ => {
+                    return Err(Error::Corrupt(
+                        "sqlite_schema.sql must be TEXT or NULL".into(),
+                    ));
+                }
             };
 
             let kind = SchemaObjectKind::from_kind_str(kind_str)?;
@@ -265,7 +269,10 @@ pub fn parse_create_table_ddl(
                 .iter()
                 .map(|t| t.to_ascii_uppercase())
                 .collect::<Vec<_>>();
-            if joined_up.iter().any(|t| t == "FOREIGN" || t == "REFERENCES") {
+            if joined_up
+                .iter()
+                .any(|t| t == "FOREIGN" || t == "REFERENCES")
+            {
                 return Err(Error::UnsupportedFeature(format!(
                     "FOREIGN KEY constraint on table '{expected_name}' is not supported"
                 )));
@@ -291,10 +298,8 @@ pub fn parse_create_table_ddl(
         }
 
         let col_name = unquote_ident(&tokens[0]);
-        let upper_tokens: Vec<String> = tokens[1..]
-            .iter()
-            .map(|t| t.to_ascii_uppercase())
-            .collect();
+        let upper_tokens: Vec<String> =
+            tokens[1..].iter().map(|t| t.to_ascii_uppercase()).collect();
 
         if upper_tokens.iter().any(|t| t == "AUTOINCREMENT") {
             return Err(Error::UnsupportedFeature(format!(
@@ -599,7 +604,14 @@ mod tests {
             CREATE TABLE logs(ts INTEGER, payload BLOB);
             CREATE INDEX idx_users_email ON users(email);
         ";
-        assert!(Command::new("sqlite3").arg(tmp.path()).arg(sql).status().unwrap().success());
+        assert!(
+            Command::new("sqlite3")
+                .arg(tmp.path())
+                .arg(sql)
+                .status()
+                .unwrap()
+                .success()
+        );
 
         let pager = Pager::open(Arc::new(FileStorage::open_main_db(tmp.path()).unwrap())).unwrap();
         let catalog = Catalog::load(&pager).unwrap();

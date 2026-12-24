@@ -6,7 +6,15 @@ use tempfile::TempDir;
 
 fn run_sqlite3(path: &std::path::Path, sql: &str) -> Vec<String> {
     let out = Command::new("sqlite3")
-        .args(["-batch", "-bail", "-init", "/dev/null", "-list", "-nullvalue", "NULL"])
+        .args([
+            "-batch",
+            "-bail",
+            "-init",
+            "/dev/null",
+            "-list",
+            "-nullvalue",
+            "NULL",
+        ])
         .arg(path)
         .arg(sql)
         .output()
@@ -67,7 +75,12 @@ fn differential_sql_suite_ordered_and_multiset_matches_official_sqlite3() {
             .unwrap()
             .rows
             .iter()
-            .map(|r| r.iter().map(|v| v.format_sqlite_text()).collect::<Vec<_>>().join("|"))
+            .map(|r| {
+                r.iter()
+                    .map(|v| v.format_sqlite_text())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
             .collect();
         let ref_rows = run_sqlite3(&ref_path, q);
         assert_eq!(mini_rows, ref_rows, "ordered query mismatch for: {q}");
@@ -88,7 +101,12 @@ fn differential_sql_suite_ordered_and_multiset_matches_official_sqlite3() {
             .unwrap()
             .rows
             .iter()
-            .map(|r| r.iter().map(|v| v.format_sqlite_text()).collect::<Vec<_>>().join("|"))
+            .map(|r| {
+                r.iter()
+                    .map(|v| v.format_sqlite_text())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
             .collect();
         let ref_rows = run_sqlite3(&ref_path, q);
         assert_eq!(
@@ -101,14 +119,20 @@ fn differential_sql_suite_ordered_and_multiset_matches_official_sqlite3() {
     // 3. Offline bidirectional handoff: official sqlite3 reads mini.db and checks integrity!
     db.prepare_for_sqlite3().unwrap();
     drop(db);
-    assert_eq!(run_sqlite3(&mini_path, "PRAGMA integrity_check;"), vec!["ok"]);
+    assert_eq!(
+        run_sqlite3(&mini_path, "PRAGMA integrity_check;"),
+        vec!["ok"]
+    );
 
     // 4. Two-phase UPDATE avoiding Halloween problem (`id = id + 10`)!
     let db2 = Database::open(&mini_path).unwrap();
     db2.execute("UPDATE users SET id = id + 10;").unwrap();
     db2.prepare_for_sqlite3().unwrap();
     drop(db2);
-    assert_eq!(run_sqlite3(&mini_path, "PRAGMA integrity_check;"), vec!["ok"]);
+    assert_eq!(
+        run_sqlite3(&mini_path, "PRAGMA integrity_check;"),
+        vec!["ok"]
+    );
     assert_eq!(
         run_sqlite3(&mini_path, "SELECT id FROM users ORDER BY id ASC;"),
         vec!["11", "12", "13", "14", "15"]

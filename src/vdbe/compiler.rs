@@ -800,7 +800,9 @@ fn right_cursor_of(plan: &PhysicalPlan, scope_cursors: &[Option<usize>]) -> Opti
     match plan {
         PhysicalPlan::TableScan { scope_idx, .. }
         | PhysicalPlan::RowidSeek { scope_idx, .. }
-        | PhysicalPlan::IndexScan { scope_idx, .. } => scope_cursors.get(*scope_idx).copied().flatten(),
+        | PhysicalPlan::IndexScan { scope_idx, .. } => {
+            scope_cursors.get(*scope_idx).copied().flatten()
+        }
         PhysicalPlan::Filter { input, .. } => right_cursor_of(input, scope_cursors),
         _ => None,
     }

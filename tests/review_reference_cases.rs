@@ -58,7 +58,10 @@ fn review_case_2_1000_row_index_covers_interior_keys_without_missing_rows() {
         let cat = mini_sqlite::catalog::Catalog::load(&snap).unwrap();
         let ix = cat.indexes.iter().find(|i| i.name == "ix_b").unwrap();
         let (leaf, interior) = count_index_cells_by_level(&snap, ix.root_page).unwrap();
-        assert!(interior > 0, "expected interior keys, got leaf={leaf} interior={interior}");
+        assert!(
+            interior > 0,
+            "expected interior keys, got leaf={leaf} interior={interior}"
+        );
         assert_eq!(leaf + interior, 1000);
         drop(snap);
 
@@ -122,11 +125,17 @@ fn review_case_4_wal_active_reader_blocks_checkpoint_until_commit() {
     };
     let bound = mini_sqlite::sql::binder::bind_select(&cat_old, &stmt).unwrap();
     let plan = mini_sqlite::planner::build_physical_plan(&cat_old, &bound);
-    let old_val = mini_sqlite::vdbe::execute_physical_plan(&old_snap, &plan, bound.tables.len()).unwrap();
+    let old_val =
+        mini_sqlite::vdbe::execute_physical_plan(&old_snap, &plan, bound.tables.len()).unwrap();
     assert_eq!(old_val.to_sqlite_list(), "1");
 
     // 5. New reader sees `2`!
-    assert_eq!(db.execute("SELECT x FROM target;").unwrap().to_sqlite_list(), "2");
+    assert_eq!(
+        db.execute("SELECT x FROM target;")
+            .unwrap()
+            .to_sqlite_list(),
+        "2"
+    );
 
     // 6. Drop old reader -> TRUNCATE Checkpoint completes cleanly to (0, 0, 0)!
     drop(old_snap);
@@ -136,7 +145,12 @@ fn review_case_4_wal_active_reader_blocks_checkpoint_until_commit() {
     assert_eq!(cp_done.checkpointed_frames, 0);
 
     // 7. Re-read sees `2` and official sqlite3 confirms integrity ok!
-    assert_eq!(db.execute("SELECT x FROM target;").unwrap().to_sqlite_list(), "2");
+    assert_eq!(
+        db.execute("SELECT x FROM target;")
+            .unwrap()
+            .to_sqlite_list(),
+        "2"
+    );
     db.prepare_for_sqlite3().unwrap();
     drop(db);
 

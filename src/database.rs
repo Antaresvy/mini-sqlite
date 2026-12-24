@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use parking_lot::Mutex;
 
@@ -8,28 +10,25 @@ use crate::error::{Error, Result};
 use crate::format::header::{DatabaseHeader, HEADER_SIZE};
 use crate::format::record::encode_record;
 use crate::planner::optimizer::{build_physical_plan, explain_plan};
-use crate::sql::affinity::apply_affinity;
-use crate::sql::ast::{
-    CreateIndexStmt, CreateTableStmt, DeleteStmt, Expr, InsertStmt, Statement, UpdateStmt,
-};
-use crate::sql::binder::{BoundTable, bind_expr, bind_select};
+use crate::sql::ast::{CreateIndexStmt, CreateTableStmt, Statement};
+use crate::sql::binder::bind_select;
 use crate::sql::parser::parse_statements;
 use crate::storage::btree::balance::{
     free_table_btree, init_empty_table_root, table_btree_delete, table_btree_insert,
 };
-use crate::storage::btree::index::{
-    free_index_btree, index_btree_delete, index_btree_insert, init_empty_index_root,
-};
+use crate::storage::btree::index::{free_index_btree, index_btree_insert, init_empty_index_root};
 use crate::storage::btree::table::{max_table_rowid, scan_table_all};
 use crate::storage::cache::{MainDbCache, WalFrameCache};
 use crate::storage::io::{FileStorage, MemoryStorage, PAGE_SIZE, Storage, sync_parent_dir};
 use crate::storage::pager::{PageReader, PageWriter, Pager};
 use crate::transaction::journal::{commit_with_rollback_journal, recover_hot_journal};
 use crate::transaction::statement::{StatementGuard, WriteTransaction};
-use crate::transaction::wal::{CheckpointMode, CheckpointResult, FrameNo, WalEngine, WalReadSnapshot};
+use crate::transaction::wal::{
+    CheckpointMode, CheckpointResult, FrameNo, WalEngine, WalReadSnapshot,
+};
 use crate::types::{PageId, RowId, Value};
 use crate::vdbe::compiler::compile_plan_to_bytecode;
-use crate::vdbe::expr_eval::{ScopeRows, eval_expr, eval_predicate};
+use crate::vdbe::dml::{DmlVm, compile_dml};
 use crate::vdbe::opcode::format_bytecode;
 use crate::vdbe::vm::{QueryResult, execute_physical_plan};
 
@@ -39,10 +38,21 @@ pub enum JournalMode {
     Wal,
 }
 
-/// Opaque per-session explicit write transaction owned by a `Connection`.
+/// Opaque per-session explicit transaction owned by a `Connection` or default `Database` session.
 pub struct ActiveTxHandle {
     tx: WriteTransaction,
     base_wal_frame: Option<FrameNo>,
+    base_version: u64,
+    has_written: bool,
+    writer_lease: Option<Arc<Mutex<bool>>>,
+}
+
+impl Drop for ActiveTxHandle {
+    fn drop(&mut self) {
+        if let Some(ref lease) = self.writer_lease {
+            *lease.lock() = false;
+        }
+    }
 }
 
 type ActiveTx = ActiveTxHandle;
@@ -72,6 +82,8 @@ struct DbInner {
     wal: Arc<WalEngine>,
     mode: Mutex<JournalMode>,
     db_state: Mutex<DatabaseState>,
+    writer_busy: Arc<Mutex<bool>>,
+    committed_version: AtomicU64,
     active_tx: Mutex<Option<ActiveTx>>,
 }
 
@@ -169,13 +181,29 @@ impl Database {
                 wal,
                 mode: Mutex::new(effective_mode),
                 db_state: Mutex::new(DatabaseState::Ready),
+                writer_busy: Arc::new(Mutex::new(false)),
+                committed_version: AtomicU64::new(0),
                 active_tx: Mutex::new(None),
             }),
         })
     }
 
     pub fn set_journal_mode(&self, mode: JournalMode) -> Result<()> {
+        if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+            return Err(Error::Transaction(
+                "database requires recovery; journal mode switch blocked".into(),
+            ));
+        }
+        // Journal mode is a database-wide setting; a live writer must not
+        // change persistence protocol halfway through its transaction.
+        let writer_busy = self.inner.writer_busy.lock();
+        if *writer_busy {
+            return Err(Error::DatabaseLocked);
+        }
         let mut cur = self.inner.mode.lock();
+        if *cur != mode && self.inner.wal.active_reader_count() > 0 {
+            return Err(Error::DatabaseLocked);
+        }
         if *cur == JournalMode::Wal && mode == JournalMode::RollbackJournal {
             // P0-4 fix: NEVER switch away from WAL while active readers block Truncate Checkpoint!
             let res = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
@@ -193,17 +221,48 @@ impl Database {
     }
 
     pub(crate) fn begin_session_tx(&self) -> Result<ActiveTxHandle> {
-        let snap = Arc::new(self.inner.wal.begin_read()?);
+        let base_version = self.inner.committed_version.load(AtomicOrdering::SeqCst);
+        let snap = Arc::new(self.begin_read_snapshot()?);
         let mark = snap.read_mark();
         let catalog = Catalog::load(snap.as_ref())?;
         let tx = WriteTransaction::new(snap, catalog);
         Ok(ActiveTxHandle {
             tx,
             base_wal_frame: Some(mark),
+            base_version,
+            has_written: false,
+            writer_lease: None,
         })
     }
 
+    fn upgrade_session_to_writer(&self, handle: &mut ActiveTxHandle) -> Result<()> {
+        if handle.has_written {
+            return Ok(());
+        }
+        if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+            return Err(Error::Transaction(
+                "database is in RecoveryRequired state; writes blocked".into(),
+            ));
+        }
+        {
+            let mut busy = self.inner.writer_busy.lock();
+            if *busy {
+                return Err(Error::DatabaseLocked);
+            }
+            if handle.base_version != self.inner.committed_version.load(AtomicOrdering::SeqCst) {
+                return Err(Error::BusySnapshot);
+            }
+            *busy = true;
+        }
+        handle.has_written = true;
+        handle.writer_lease = Some(Arc::clone(&self.inner.writer_busy));
+        Ok(())
+    }
+
     pub(crate) fn commit_session_tx(&self, handle: &mut ActiveTxHandle) -> Result<()> {
+        if !handle.has_written {
+            return Ok(());
+        }
         self.commit_write_tx(&mut handle.tx, handle.base_wal_frame)
     }
 
@@ -224,12 +283,44 @@ impl Database {
             | Statement::Insert(_)
             | Statement::Update(_)
             | Statement::Delete(_) => {
+                self.upgrade_session_to_writer(handle)?;
                 let mut guard = StatementGuard::begin(&mut handle.tx);
                 apply_dml_or_ddl(guard.tx_mut(), stmt)?;
                 guard.commit();
                 Ok(QueryResult::empty())
             }
-            _ => self.execute_statement(stmt),
+            Statement::Explain(inner) => explain_with_catalog(&handle.tx.catalog, inner),
+            _ => self.execute_autocommit_statement(stmt),
+        }
+    }
+
+    /// Execute a single statement in an isolated autocommit context, NEVER reading `Database::active_tx`.
+    pub(crate) fn execute_autocommit_statement(&self, stmt: &Statement) -> Result<QueryResult> {
+        match stmt {
+            Statement::Pragma { name, value } => self.execute_pragma(name, value.as_deref()),
+            Statement::Explain(inner) => self.execute_explain(inner),
+            Statement::Select(sel) => {
+                let snap = self.begin_read_snapshot()?;
+                let catalog = Catalog::load(&snap)?;
+                let bound = bind_select(&catalog, sel)?;
+                let plan = build_physical_plan(&catalog, &bound);
+                execute_physical_plan(&snap, &plan, bound.tables.len())
+            }
+            Statement::CreateTable(_)
+            | Statement::CreateIndex(_)
+            | Statement::DropTable { .. }
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_) => {
+                let mut handle = self.begin_session_tx()?;
+                self.upgrade_session_to_writer(&mut handle)?;
+                apply_dml_or_ddl(&mut handle.tx, stmt)?;
+                self.commit_write_tx(&mut handle.tx, handle.base_wal_frame)?;
+                Ok(QueryResult::empty())
+            }
+            _ => Err(Error::Transaction(
+                "explicit transaction control must be executed on a session".into(),
+            )),
         }
     }
 
@@ -239,7 +330,17 @@ impl Database {
 
     /// Acquire an isolated MVCC read snapshot (automatically unregistered on `Drop`).
     pub fn begin_read_snapshot(&self) -> Result<WalReadSnapshot> {
-        self.inner.wal.begin_read()
+        let snapshot = self.inner.wal.begin_read()?;
+        // Check after registration, so a rollback writer cannot poison the
+        // database between this check and acquiring a snapshot (its commit
+        // gate rejects every other live reader). A failed recovery can leave
+        // partially changed main pages: never expose them through a SELECT.
+        if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+            return Err(Error::Transaction(
+                "database is in RecoveryRequired state; reopen before reading".into(),
+            ));
+        }
+        Ok(snapshot)
     }
 
     /// Check whether a read snapshot may legally upgrade to a write transaction (`BusySnapshot` on conflict).
@@ -249,6 +350,11 @@ impl Database {
 
     /// Perform a WAL checkpoint respecting all active readers in the Snapshot Registry.
     pub fn wal_checkpoint(&self, mode: CheckpointMode) -> Result<CheckpointResult> {
+        if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+            return Err(Error::Transaction(
+                "database requires recovery; checkpoint blocked".into(),
+            ));
+        }
         self.inner.wal.checkpoint(mode)
     }
 
@@ -259,6 +365,15 @@ impl Database {
     /// Checkpoint and clean up internal sidecar files so the main `.db` file is ready for official `sqlite3`.
     /// Returns `Err(Error::DatabaseLocked)` if active readers still block a full Truncate Checkpoint!
     pub fn prepare_for_sqlite3(&self) -> Result<()> {
+        if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+            return Err(Error::Transaction(
+                "database is in RecoveryRequired state; handoff blocked until recovered".into(),
+            ));
+        }
+        let writer_busy = self.inner.writer_busy.lock();
+        if *writer_busy || self.inner.wal.active_reader_count() > 0 {
+            return Err(Error::DatabaseLocked);
+        }
         let res = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
         if res.busy || res.log_frames > 0 {
             return Err(Error::DatabaseLocked);
@@ -285,16 +400,11 @@ impl Database {
             Statement::Begin => {
                 let mut active = self.inner.active_tx.lock();
                 if active.is_some() {
-                    return Err(Error::Transaction("cannot start a transaction within a transaction".into()));
+                    return Err(Error::Transaction(
+                        "cannot start a transaction within a transaction".into(),
+                    ));
                 }
-                let snap = Arc::new(self.inner.wal.begin_read()?);
-                let mark = snap.read_mark();
-                let catalog = Catalog::load(snap.as_ref())?;
-                let tx = WriteTransaction::new(snap, catalog);
-                *active = Some(ActiveTx {
-                    tx,
-                    base_wal_frame: Some(mark),
-                });
+                *active = Some(self.begin_session_tx()?);
                 Ok(QueryResult::empty())
             }
             Statement::Commit => {
@@ -302,55 +412,25 @@ impl Database {
                 let Some(mut active) = active_opt else {
                     return Err(Error::Transaction("no active transaction to commit".into()));
                 };
-                self.commit_write_tx(&mut active.tx, active.base_wal_frame)?;
+                self.commit_session_tx(&mut active)?;
                 Ok(QueryResult::empty())
             }
             Statement::Rollback => {
                 let active_opt = self.inner.active_tx.lock().take();
                 if active_opt.is_none() {
-                    return Err(Error::Transaction("no active transaction to rollback".into()));
+                    return Err(Error::Transaction(
+                        "no active transaction to rollback".into(),
+                    ));
                 }
                 Ok(QueryResult::empty())
             }
-            Statement::Pragma { name, value } => self.execute_pragma(name, value.as_deref()),
-            Statement::Explain(inner) => self.execute_explain(inner),
-            Statement::Select(sel) => {
-                let active = self.inner.active_tx.lock();
-                if let Some(ref atx) = *active {
-                    let bound = bind_select(&atx.tx.catalog, sel)?;
-                    let plan = build_physical_plan(&atx.tx.catalog, &bound);
-                    execute_physical_plan(&atx.tx, &plan, bound.tables.len())
-                } else {
-                    drop(active);
-                    let snap = self.inner.wal.begin_read()?;
-                    let catalog = Catalog::load(&snap)?;
-                    let bound = bind_select(&catalog, sel)?;
-                    let plan = build_physical_plan(&catalog, &bound);
-                    execute_physical_plan(&snap, &plan, bound.tables.len())
-                }
-            }
-            Statement::CreateTable(_)
-            | Statement::CreateIndex(_)
-            | Statement::DropTable { .. }
-            | Statement::Insert(_)
-            | Statement::Update(_)
-            | Statement::Delete(_) => {
+            _ => {
                 let mut active = self.inner.active_tx.lock();
                 if let Some(ref mut atx) = *active {
-                    // Inside an explicit transaction: wrap statement in RAII `StatementGuard`!
-                    let mut guard = StatementGuard::begin(&mut atx.tx);
-                    apply_dml_or_ddl(guard.tx_mut(), stmt)?;
-                    guard.commit();
-                    Ok(QueryResult::empty())
+                    self.execute_in_session_tx(atx, stmt)
                 } else {
-                    // Autocommit single-statement transaction.
-                    let snap = Arc::new(self.inner.wal.begin_read()?);
-                    let mark = snap.read_mark();
-                    let catalog = Catalog::load(snap.as_ref())?;
-                    let mut tx = WriteTransaction::new(snap, catalog);
-                    apply_dml_or_ddl(&mut tx, stmt)?;
-                    self.commit_write_tx(&mut tx, Some(mark))?;
-                    Ok(QueryResult::empty())
+                    drop(active);
+                    self.execute_autocommit_statement(stmt)
                 }
             }
         }
@@ -397,7 +477,7 @@ impl Database {
                 })
             }
             "integrity_check" => {
-                let snap = self.inner.wal.begin_read()?;
+                let snap = self.begin_read_snapshot()?;
                 let problems = crate::integrity::run_integrity_check(&snap)?;
                 let rows = if problems.is_empty() {
                     vec![vec![Value::Text("ok".into())]]
@@ -414,26 +494,9 @@ impl Database {
     }
 
     fn execute_explain(&self, inner: &Statement) -> Result<QueryResult> {
-        let Statement::Select(sel) = inner else {
-            return Err(Error::Execution("EXPLAIN currently supports SELECT".into()));
-        };
-        let snap = self.inner.wal.begin_read()?;
+        let snap = self.begin_read_snapshot()?;
         let catalog = Catalog::load(&snap)?;
-        let bound = bind_select(&catalog, sel)?;
-        let plan = build_physical_plan(&catalog, &bound);
-        let plan_text = explain_plan(&plan, 0);
-        let compiled = compile_plan_to_bytecode(&plan, bound.tables.len());
-        let combined = format!(
-            "-- Physical Plan --\n{plan_text}\n-- VDBE Bytecode --\n{}",
-            format_bytecode(&compiled.ops)
-        );
-        Ok(QueryResult {
-            columns: vec!["plan".into()],
-            rows: combined
-                .lines()
-                .map(|l| vec![Value::Text(l.to_string())])
-                .collect(),
-        })
+        explain_with_catalog(&catalog, inner)
     }
 
     fn commit_write_tx(
@@ -453,6 +516,10 @@ impl Database {
 
         match mode {
             JournalMode::RollbackJournal => {
+                // This transaction owns one registered snapshot. Unlike WAL,
+                // rollback mode cannot overwrite the main DB while another
+                // session still reads its old page versions.
+                let _commit_guard = self.inner.wal.lock_main_db_for_commit()?;
                 let res = commit_with_rollback_journal(
                     self.inner.main_db.as_ref(),
                     self.inner.journal_storage.as_ref(),
@@ -489,17 +556,22 @@ impl Database {
                     }
                 }
                 self.inner.wal.sync_main_db_pages(tx.header.db_size_pages);
+                self.inner
+                    .committed_version
+                    .fetch_add(1, AtomicOrdering::SeqCst);
                 if let Some(ref p) = self.inner.db_path {
                     let _ = sync_parent_dir(p);
                 }
                 Ok(())
             }
             JournalMode::Wal => {
-                let _ = self.inner.wal.commit_pages(
-                    base_wal_frame,
-                    &dirty,
-                    tx.header.db_size_pages,
-                )?;
+                let _ =
+                    self.inner
+                        .wal
+                        .commit_pages(base_wal_frame, &dirty, tx.header.db_size_pages)?;
+                self.inner
+                    .committed_version
+                    .fetch_add(1, AtomicOrdering::SeqCst);
                 Ok(())
             }
         }
@@ -521,14 +593,48 @@ impl Database {
     }
 }
 
+fn explain_with_catalog(catalog: &Catalog, inner: &Statement) -> Result<QueryResult> {
+    let combined = match inner {
+        Statement::Select(sel) => {
+            let bound = bind_select(catalog, sel)?;
+            let plan = build_physical_plan(catalog, &bound);
+            let plan_text = explain_plan(&plan, 0);
+            let compiled = compile_plan_to_bytecode(&plan, bound.tables.len());
+            format!(
+                "-- Physical Plan --\n{plan_text}\n-- VDBE Bytecode --\n{}",
+                format_bytecode(&compiled.ops)
+            )
+        }
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
+            format!(
+                "-- DML Bytecode --\n{}",
+                compile_dml(catalog, inner)?.explain()
+            )
+        }
+        _ => {
+            return Err(Error::Execution(
+                "EXPLAIN supports SELECT, INSERT, UPDATE, DELETE".into(),
+            ));
+        }
+    };
+    Ok(QueryResult {
+        columns: vec!["plan".into()],
+        rows: combined
+            .lines()
+            .map(|line| vec![Value::Text(line.to_string())])
+            .collect(),
+    })
+}
+
 fn apply_dml_or_ddl(tx: &mut WriteTransaction, stmt: &Statement) -> Result<()> {
     match stmt {
         Statement::CreateTable(ct) => exec_create_table(tx, ct),
         Statement::CreateIndex(ci) => exec_create_index(tx, ci),
         Statement::DropTable { name, if_exists } => exec_drop_table(tx, name, *if_exists),
-        Statement::Insert(ins) => exec_insert(tx, ins),
-        Statement::Update(upd) => exec_update(tx, upd),
-        Statement::Delete(del) => exec_delete(tx, del),
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
+            let program = compile_dml(&tx.catalog, stmt)?;
+            DmlVm::new(program, tx)?.run()
+        }
         _ => unreachable!(),
     }
 }
@@ -540,13 +646,19 @@ fn exec_create_table(tx: &mut WriteTransaction, stmt: &CreateTableStmt) -> Resul
         }
         return Err(Error::Schema(format!("table {} already exists", stmt.name)));
     }
-    // P0-7 fix: reject UNIQUE / non-rowid PRIMARY KEY (e.g. `INT PRIMARY KEY`) that require
-    // implicit `sqlite_autoindex_*` B-Trees so we NEVER produce corrupt SQLite files!
+    let mut seen_cols = HashSet::new();
     let pk_count = stmt.columns.iter().filter(|c| c.primary_key).count();
     for col in &stmt.columns {
-        let is_rowid_alias =
-            col.primary_key && pk_count == 1 && col.declared_type.trim().eq_ignore_ascii_case("INTEGER");
-        if col.unique && !is_rowid_alias {
+        if !seen_cols.insert(col.name.to_ascii_lowercase()) {
+            return Err(Error::Schema(format!(
+                "duplicate column name: {}",
+                col.name
+            )));
+        }
+        let is_rowid_alias = col.primary_key
+            && pk_count == 1
+            && col.declared_type.trim().eq_ignore_ascii_case("INTEGER");
+        if col.unique || (col.primary_key && !is_rowid_alias) {
             return Err(Error::UnsupportedFeature(format!(
                 "implicit autoindex for UNIQUE or non-rowid PRIMARY KEY on '{}.{}' is not supported (use INTEGER PRIMARY KEY or CREATE UNIQUE INDEX)",
                 stmt.name, col.name
@@ -641,227 +753,6 @@ fn exec_drop_table(tx: &mut WriteTransaction, name: &str, if_exists: bool) -> Re
     Ok(())
 }
 
-fn exec_insert(tx: &mut WriteTransaction, stmt: &InsertStmt) -> Result<()> {
-    let table = tx
-        .catalog
-        .find_table(&stmt.table_name)
-        .ok_or_else(|| Error::Schema(format!("no such table: {}", stmt.table_name)))?
-        .clone();
-    let indexes: Vec<_> = tx.catalog.indexes_for_table(&table.name).cloned().collect();
-
-    for raw_row in &stmt.values {
-        let mut full_row = vec![Value::Null; table.columns.len()];
-        if let Some(ref target_cols) = stmt.columns {
-            if target_cols.len() != raw_row.len() {
-                return Err(Error::Execution(
-                    "column count does not match VALUES count".into(),
-                ));
-            }
-            for (col_name, expr) in target_cols.iter().zip(raw_row.iter()) {
-                let (ci, _) = table.find_column(col_name).ok_or_else(|| {
-                    Error::Schema(format!("table {} has no column named {col_name}", table.name))
-                })?;
-                let bound = bind_expr(&[], expr)?;
-                full_row[ci] = eval_expr(&bound, &Vec::new())?;
-            }
-        } else {
-            if raw_row.len() != table.columns.len() {
-                return Err(Error::Execution(format!(
-                    "table {} has {} columns but {} values were supplied",
-                    table.name,
-                    table.columns.len(),
-                    raw_row.len()
-                )));
-            }
-            for (ci, expr) in raw_row.iter().enumerate() {
-                let bound = bind_expr(&[], expr)?;
-                full_row[ci] = eval_expr(&bound, &Vec::new())?;
-            }
-        }
-
-        // Apply column affinities & check NOT NULL constraints.
-        let mut rowid_opt: Option<RowId> = None;
-        for (ci, col) in table.columns.iter().enumerate() {
-            if col.is_rowid_alias {
-                match &full_row[ci] {
-                    Value::Null => {}
-                    Value::Integer(r) => rowid_opt = Some(RowId(*r)),
-                    other => {
-                        let coerced = apply_affinity(other, col.affinity);
-                        if let Value::Integer(r) = coerced {
-                            rowid_opt = Some(RowId(r));
-                        } else {
-                            return Err(Error::Constraint(format!(
-                                "INTEGER PRIMARY KEY column '{}' requires integer value",
-                                col.name
-                            )));
-                        }
-                    }
-                }
-                // SQLite stores NULL in the Record slot of an `INTEGER PRIMARY KEY` alias column!
-                full_row[ci] = Value::Null;
-            } else {
-                full_row[ci] = apply_affinity(&full_row[ci], col.affinity);
-                if col.not_null && full_row[ci].is_null() {
-                    return Err(Error::Constraint(format!(
-                        "NOT NULL constraint failed: {}.{}",
-                        table.name, col.name
-                    )));
-                }
-            }
-        }
-
-        let rowid = match rowid_opt {
-            Some(r) => r,
-            None => max_table_rowid(tx, table.root_page)?
-                .and_then(RowId::next_after)
-                .unwrap_or(RowId::FIRST),
-        };
-
-        let encoded = encode_record(&full_row)?;
-        table_btree_insert(tx, table.root_page, rowid, &encoded, false)?;
-
-        for ix in &indexes {
-            let orders: Vec<SortOrder> = ix.columns.iter().map(|c| c.order).collect();
-            let key_cols = extract_index_cols(&table, &ix.columns, rowid, &full_row);
-            index_btree_insert(tx, ix.root_page, &key_cols, rowid, &orders, ix.unique)?;
-        }
-    }
-    Ok(())
-}
-
-/// Two-phase `UPDATE`: collects matching `(old_rowid, old_vals, new_rowid, new_vals)` first,
-/// cleanly eliminating the Halloween problem on `UPDATE t SET id = id + 1`.
-fn exec_update(tx: &mut WriteTransaction, stmt: &UpdateStmt) -> Result<()> {
-    let table = tx
-        .catalog
-        .find_table(&stmt.table_name)
-        .ok_or_else(|| Error::Schema(format!("no such table: {}", stmt.table_name)))?
-        .clone();
-    let indexes: Vec<_> = tx.catalog.indexes_for_table(&table.name).cloned().collect();
-    let scope = vec![BoundTable {
-        scope_idx: 0,
-        meta: table.clone(),
-        alias: table.name.clone(),
-    }];
-    let filter_expr = stmt
-        .filter
-        .as_ref()
-        .map(|e| bind_expr(&scope, e))
-        .transpose()?;
-    let bound_assigns: Vec<(usize, _)> = stmt
-        .assignments
-        .iter()
-        .map(|(col_name, expr)| {
-            let (ci, _) = table.find_column(col_name).ok_or_else(|| {
-                Error::Schema(format!("no such column: {}.{}", table.name, col_name))
-            })?;
-            Ok((ci, bind_expr(&scope, expr)?))
-        })
-        .collect::<Result<_>>()?;
-
-    let existing = scan_table_all(tx, table.root_page)?;
-    let mut updates: Vec<(RowId, Vec<Value>, RowId, Vec<Value>)> = Vec::new();
-    for (old_rid, old_vals) in existing {
-        let sr: ScopeRows = vec![Some((old_rid, old_vals.clone()))];
-        if let Some(ref f) = filter_expr
-            && !eval_predicate(f, &sr)?
-        {
-            continue;
-        }
-        let mut new_rid = old_rid;
-        let mut new_vals = old_vals.clone();
-        for (ci, expr) in &bound_assigns {
-            let val = eval_expr(expr, &sr)?;
-            let col = &table.columns[*ci];
-            if col.is_rowid_alias {
-                match apply_affinity(&val, col.affinity) {
-                    Value::Integer(r) => new_rid = RowId(r),
-                    _ => {
-                        return Err(Error::Constraint(
-                            "INTEGER PRIMARY KEY must be updated to an integer".into(),
-                        ));
-                    }
-                }
-                new_vals[*ci] = Value::Null;
-            } else {
-                let coerced = apply_affinity(&val, col.affinity);
-                if col.not_null && coerced.is_null() {
-                    return Err(Error::Constraint(format!(
-                        "NOT NULL constraint failed: {}.{}",
-                        table.name, col.name
-                    )));
-                }
-                new_vals[*ci] = coerced;
-            }
-        }
-        updates.push((old_rid, old_vals, new_rid, new_vals));
-    }
-
-    // Phase 2 (P1-3 fix): update row-by-row in scan order so PRIMARY KEY / UNIQUE collisions
-    // (such as `UPDATE t SET id = id + 1` on rows 1, 2) abort with UNIQUE constraint failed
-    // while StatementGuard rolls back the entire statement!
-    for (old_rid, old_vals, new_rid, new_vals) in &updates {
-        for ix in &indexes {
-            let orders: Vec<SortOrder> = ix.columns.iter().map(|c| c.order).collect();
-            let old_key = extract_index_cols(&table, &ix.columns, *old_rid, old_vals);
-            index_btree_delete(tx, ix.root_page, &old_key, *old_rid, &orders)?;
-        }
-        table_btree_delete(tx, table.root_page, *old_rid)?;
-
-        let encoded = encode_record(new_vals)?;
-        table_btree_insert(tx, table.root_page, *new_rid, &encoded, false)?;
-        for ix in &indexes {
-            let orders: Vec<SortOrder> = ix.columns.iter().map(|c| c.order).collect();
-            let new_key = extract_index_cols(&table, &ix.columns, *new_rid, new_vals);
-            index_btree_insert(tx, ix.root_page, &new_key, *new_rid, &orders, ix.unique)?;
-        }
-    }
-    Ok(())
-}
-
-/// Two-phase `DELETE`: collects matching `(rowid, vals)` before mutating table and index B-Trees.
-fn exec_delete(tx: &mut WriteTransaction, stmt: &DeleteStmt) -> Result<()> {
-    let table = tx
-        .catalog
-        .find_table(&stmt.table_name)
-        .ok_or_else(|| Error::Schema(format!("no such table: {}", stmt.table_name)))?
-        .clone();
-    let indexes: Vec<_> = tx.catalog.indexes_for_table(&table.name).cloned().collect();
-    let scope = vec![BoundTable {
-        scope_idx: 0,
-        meta: table.clone(),
-        alias: table.name.clone(),
-    }];
-    let filter_expr = stmt
-        .filter
-        .as_ref()
-        .map(|e| bind_expr(&scope, e))
-        .transpose()?;
-
-    let existing = scan_table_all(tx, table.root_page)?;
-    let mut to_delete = Vec::new();
-    for (rid, vals) in existing {
-        let sr: ScopeRows = vec![Some((rid, vals.clone()))];
-        if let Some(ref f) = filter_expr
-            && !eval_predicate(f, &sr)?
-        {
-            continue;
-        }
-        to_delete.push((rid, vals));
-    }
-
-    for (rid, vals) in to_delete {
-        for ix in &indexes {
-            let orders: Vec<SortOrder> = ix.columns.iter().map(|c| c.order).collect();
-            let key_cols = extract_index_cols(&table, &ix.columns, rid, &vals);
-            index_btree_delete(tx, ix.root_page, &key_cols, rid, &orders)?;
-        }
-        table_btree_delete(tx, table.root_page, rid)?;
-    }
-    Ok(())
-}
-
 fn extract_index_cols(
     table: &TableMeta,
     ix_cols: &[crate::catalog::IndexColumnMeta],
@@ -895,5 +786,3 @@ fn _keep_header_import() -> usize {
     let _ = PAGE_SIZE;
     HEADER_SIZE
 }
-#[allow(unused_imports)]
-use Expr as _Expr;

@@ -28,10 +28,9 @@ pub fn eval_expr(expr: &BoundExpr, scopes: &ScopeRows) -> Result<Value> {
             match op {
                 UnaryOp::Neg => match v {
                     Value::Null => Ok(Value::Null),
-                    Value::Integer(i) => Ok(i.checked_neg().map_or_else(
-                        || Value::from_f64(-(i as f64)),
-                        Value::Integer,
-                    )),
+                    Value::Integer(i) => Ok(i
+                        .checked_neg()
+                        .map_or_else(|| Value::from_f64(-(i as f64)), Value::Integer)),
                     Value::Real(f) => Ok(Value::from_f64(-f)),
                     other => match coerce_for_arithmetic(&other) {
                         Value::Integer(i) => Ok(Value::Integer(-i)),
@@ -56,60 +55,42 @@ pub fn eval_expr(expr: &BoundExpr, scopes: &ScopeRows) -> Result<Value> {
             match op {
                 BinaryOp::And => Ok(to_truth(&lv).and(to_truth(&rv)).to_value()),
                 BinaryOp::Or => Ok(to_truth(&lv).or(to_truth(&rv)).to_value()),
-                BinaryOp::Eq => Ok(eval_sql_comparison(
-                    CmpOp::Eq,
-                    &lv,
-                    l_aff,
-                    &rv,
-                    r_aff,
-                    Collation::Binary,
-                )
-                .to_value()),
-                BinaryOp::Ne => Ok(eval_sql_comparison(
-                    CmpOp::Ne,
-                    &lv,
-                    l_aff,
-                    &rv,
-                    r_aff,
-                    Collation::Binary,
-                )
-                .to_value()),
-                BinaryOp::Lt => Ok(eval_sql_comparison(
-                    CmpOp::Lt,
-                    &lv,
-                    l_aff,
-                    &rv,
-                    r_aff,
-                    Collation::Binary,
-                )
-                .to_value()),
-                BinaryOp::Le => Ok(eval_sql_comparison(
-                    CmpOp::Le,
-                    &lv,
-                    l_aff,
-                    &rv,
-                    r_aff,
-                    Collation::Binary,
-                )
-                .to_value()),
-                BinaryOp::Gt => Ok(eval_sql_comparison(
-                    CmpOp::Gt,
-                    &lv,
-                    l_aff,
-                    &rv,
-                    r_aff,
-                    Collation::Binary,
-                )
-                .to_value()),
-                BinaryOp::Ge => Ok(eval_sql_comparison(
-                    CmpOp::Ge,
-                    &lv,
-                    l_aff,
-                    &rv,
-                    r_aff,
-                    Collation::Binary,
-                )
-                .to_value()),
+                BinaryOp::Eq => {
+                    Ok(
+                        eval_sql_comparison(CmpOp::Eq, &lv, l_aff, &rv, r_aff, Collation::Binary)
+                            .to_value(),
+                    )
+                }
+                BinaryOp::Ne => {
+                    Ok(
+                        eval_sql_comparison(CmpOp::Ne, &lv, l_aff, &rv, r_aff, Collation::Binary)
+                            .to_value(),
+                    )
+                }
+                BinaryOp::Lt => {
+                    Ok(
+                        eval_sql_comparison(CmpOp::Lt, &lv, l_aff, &rv, r_aff, Collation::Binary)
+                            .to_value(),
+                    )
+                }
+                BinaryOp::Le => {
+                    Ok(
+                        eval_sql_comparison(CmpOp::Le, &lv, l_aff, &rv, r_aff, Collation::Binary)
+                            .to_value(),
+                    )
+                }
+                BinaryOp::Gt => {
+                    Ok(
+                        eval_sql_comparison(CmpOp::Gt, &lv, l_aff, &rv, r_aff, Collation::Binary)
+                            .to_value(),
+                    )
+                }
+                BinaryOp::Ge => {
+                    Ok(
+                        eval_sql_comparison(CmpOp::Ge, &lv, l_aff, &rv, r_aff, Collation::Binary)
+                            .to_value(),
+                    )
+                }
                 BinaryOp::Like => {
                     if lv.is_null() || rv.is_null() {
                         Ok(Value::Null)

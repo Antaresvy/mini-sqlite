@@ -370,9 +370,7 @@ pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>> {
 
         // Identifier or keyword
         if ch.is_ascii_alphabetic() || ch == b'_' {
-            while pos < bytes.len()
-                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
-            {
+            while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
                 advance(&mut pos, &mut line, &mut col);
             }
             let word = &input[start..pos];

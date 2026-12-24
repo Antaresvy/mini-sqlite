@@ -183,9 +183,7 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
                 if expr_contains_agg(&bound) {
                     has_aggregate = true;
                 }
-                let col_name = alias
-                    .clone()
-                    .unwrap_or_else(|| format_expr_name(expr));
+                let col_name = alias.clone().unwrap_or_else(|| format_expr_name(expr));
                 projection.push((col_name, bound));
             }
         }
@@ -209,7 +207,23 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
     let order_by: Vec<(BoundExpr, SortOrder)> = stmt
         .order_by
         .iter()
-        .map(|o| Ok((bind_expr(&tables, &o.expr)?, o.order)))
+        .map(|o| {
+            let bound_expr = if let Expr::Literal(Value::Integer(pos)) = &o.expr {
+                let idx = usize::try_from(*pos).ok().and_then(|p| p.checked_sub(1));
+                match idx.and_then(|i| projection.get(i)) {
+                    Some((_, proj_expr)) => proj_expr.clone(),
+                    None => {
+                        return Err(Error::Schema(format!(
+                            "ORDER BY term out of range (1..={}): {pos}",
+                            projection.len()
+                        )));
+                    }
+                }
+            } else {
+                bind_expr(&tables, &o.expr)?
+            };
+            Ok((bound_expr, o.order))
+        })
         .collect::<Result<_>>()?;
 
     let limit = match &stmt.limit {
@@ -360,7 +374,11 @@ pub fn expr_contains_agg(expr: &BoundExpr) -> bool {
 fn format_expr_name(expr: &Expr) -> String {
     match expr {
         Expr::Column { name, .. } => name.clone(),
-        Expr::FuncCall { name, wildcard: true, .. } => format!("{name}(*)"),
+        Expr::FuncCall {
+            name,
+            wildcard: true,
+            ..
+        } => format!("{name}(*)"),
         Expr::FuncCall { name, args, .. } => {
             let inner: Vec<String> = args.iter().map(format_expr_name).collect();
             format!("{name}({})", inner.join(", "))

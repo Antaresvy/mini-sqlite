@@ -2,33 +2,706 @@
 
 ## 24.1 为什么“能跑通几个例子”远远不够？
 
-数据库引擎最可怕的失败模式不是崩溃，而是**安静地返回错误的结果或损坏文件**。在 `mini-sqlite` 中，我们构建了六道自动化测试防线：
+数据库引擎最可怕的故障模式从来不是直接 `panic`，而是**安静地返回错误的结果，或者在磁盘上留下肉眼看不见的静默损坏**。一条 `DROP TABLE` 忘记回收二级索引页、一次 WAL 重新打开后从帧 1 覆盖写入、或者一个 `LEFT JOIN` 把外层 `WHERE` 误下推到 `ON` 条件中——这些 bug 在简单的冒烟测试里几乎全部“绿灯放行”，却会在真实生产负载下造成不可逆的数据丢失。
 
-| 测试套件 | 测试文件 | 核心验证目标 |
+在 `mini-sqlite` 中，我们没有把测试当成写完代码后的点缀，而是围绕**不变量、数学模型、官方参照物、确定性故障与并发编排**构筑了七大核心自动化验证防线（外加专门验证 VDBE 真实字节码步进执行的 `tests/vdbe_execution.rs`）：
+
+| 验证防线 | 对应测试文件 | 核心验证目标与不变量 |
 | :--- | :--- | :--- |
-| 审核参考基准 | `tests/review_reference_cases.rs` | 1200B 索引溢出、1000 行索引内部键、SQL 5 项对比边界、WAL 旧读者阻断 Checkpoint |
-| B+Tree 属性模型 | `tests/btree_proptest.rs` | `1800/3000/1800` 3-Way 分裂 + 对标 `BTreeMap`（**强制 `height >= 3`**）+ 根收缩与 Freelist |
-| SQL 双引擎差分 | `tests/differential.rs` | 有序精确比对 + 无序**保留重复计数多重集**比对官方 `sqlite3`、两阶段 `UPDATE` |
-| 崩溃恢复矩阵 | `tests/crash_recovery.rs` | `StatementGuard` 部分撤销、Hot-Journal 恢复、撕裂日志头、WAL 截断尾帧 |
-| 确定性并发 | `tests/concurrency.rs` | `Barrier` 编排多读者快照隔离、`BusySnapshot` 升级冲突、RAII 注销与 Checkpoint |
-| 损坏文件防御 | `tests/corruption.rs` | 魔数/截断/畸形 Varint/保留 Serial Type/越界 Cell/环路 B-Tree/外部 `-wal` 拒绝 |
+| 全库结构自检 | `src/integrity/mod.rs` | 全量页归属唯一性（无孤儿页/无双重引用）、Freelist 闭环、二级索引条目数 == 主表行数 |
+| 十二项回归验收 | `tests/acceptance_review.rs` | 12 场真实世界边界事故：WAL 重开覆盖、阻塞交接、隐式索引、`CHECK` 防护、读错误不截断等 |
+| 审核参考基准 | `tests/review_reference_cases.rs` | 1200B 索引溢出、1000 行索引内部键中序遍历、SQL 5 项比较边界、WAL 旧读者阻断 Checkpoint |
+| B+Tree 属性模型 | `tests/btree_proptest.rs` | `1800/3000/1800` 三路分裂 + 对标 `BTreeMap`（强制 `tree_height >= 3`）+ 根收缩与 Freelist |
+| SQL 双引擎差分 | `tests/differential.rs` | 有序精确序列比对 + 无序**保留重复计数多重集**比对官方 `sqlite3`、两阶段 `UPDATE` |
+| 崩溃恢复矩阵 | `tests/crash_recovery.rs` | `StatementGuard` 局部回滚、Hot-Journal 恢复与双重崩溃（Double Crash）、撕裂头、WAL 尾帧截断 |
+| 确定性并发与损坏防御 | `tests/concurrency.rs` + `tests/corruption.rs` | `Barrier` 零 `sleep` 编排 MVCC 快照隔离、`BusySnapshot`、11 类畸形/损坏输入零 `panic` 防御 |
 
-```bash
-cargo test --offline
-# 运行全部 10 个单元测试 + 6 大集成测试套件 (全部通过，0 警告！)
+本章将逐一拆解这套验证工程的设计哲学、真实代码与踩坑复盘，最后给出一份从 `mini-sqlite` 迈向工业级数据库内核的进阶路线图。
+
+## 24.2 告别“假装 ok”：全库结构校验引擎 `src/integrity/mod.rs`
+
+在早期原型阶段，许多玩具数据库会把 `PRAGMA integrity_check;` 硬编码成直接返回一行 `"ok"`。这是一种极其危险的自我欺骗：当 `DROP TABLE` 漏掉回收二级索引页时，引擎自己的 `PRAGMA integrity_check` 会喜气洋洋地报告 `"ok"`，而把同一个 `.db` 文件交给官方 `sqlite3` 一查，立刻爆出 `Page 4: never used`。
+
+为了彻底杜绝这类“假装健康”，我们在 `src/integrity/mod.rs` 中实现了一套真正遍历全库物理页、与官方 SQLite 语义对齐的结构校验引擎 `run_integrity_check`：
+
+```rust
+/// Full-database structural integrity verifier checking:
+/// 1. `sqlite_schema` readability & Catalog invariants
+/// 2. Freelist chain validity & absence of cycles
+/// 3. Exhaustive page ownership: every page `1..=db_pages` must be owned by EXACTLY ONE owner
+///    (detects orphan "never used" pages left by buggy `DROP TABLE` and duplicate page refs!)
+/// 4. Index entry count == Table row count for every secondary index.
+pub fn run_integrity_check(reader: &impl PageReader) -> Result<Vec<String>> {
+    let mut problems = Vec::new();
+    let total_pages = reader.page_count();
+    let mut owners: BTreeMap<u32, String> = BTreeMap::new();
+
+    let mut claim = |pid: PageId, owner: &str, problems: &mut Vec<String>| {
+        if let Some(prev) = owners.insert(pid.get(), owner.to_string()) {
+            problems.push(format!(
+                "Page {}: referenced multiple times (by '{}' and '{}')",
+                pid.get(),
+                prev,
+                owner
+            ));
+        }
+    };
+
+    // 1. Walk `sqlite_schema` (rooted at Page 1)
+    walk_table_pages(reader, PageId::ROOT, "sqlite_schema", 0, &mut claim, &mut problems)?;
+
+    // 2. Walk Freelist
+    match collect_freelist_pages(reader) {
+        Ok(free_pages) => {
+            for pid in free_pages {
+                claim(pid, "freelist", &mut problems);
+            }
+        }
+        Err(e) => problems.push(format!("freelist error: {e}")),
+    }
+
+    // 3. Load Catalog and walk every Table & Index B-Tree + Overflow chains
+    let catalog = Catalog::load(reader)?;
+    for tbl in &catalog.tables {
+        let tag = format!("table '{}'", tbl.name);
+        walk_table_pages(reader, tbl.root_page, &tag, 0, &mut claim, &mut problems)?;
+        let table_rows = scan_table_all(reader, tbl.root_page)?.len();
+
+        for ix in catalog.indexes_for_table(&tbl.name) {
+            let ix_tag = format!("index '{}'", ix.name);
+            walk_index_pages(reader, ix.root_page, &ix_tag, 0, &mut claim, &mut problems)?;
+            let (leaf, interior) = count_index_cells_by_level(reader, ix.root_page)?;
+            if leaf + interior != table_rows {
+                problems.push(format!(
+                    "wrong # of entries in index {}: found {}, expected {}",
+                    ix.name,
+                    leaf + interior,
+                    table_rows
+                ));
+            }
+        }
+    }
+
+    // 4. Verify EVERY physical page `1..=total_pages` is accounted for!
+    for pno in 1..=total_pages {
+        if !owners.contains_key(&pno) {
+            problems.push(format!("Page {pno}: never used"));
+        }
+    }
+
+    Ok(problems)
+}
 ```
 
-## 24.2 `mini-sqlite` 与 30 万行官方 SQLite 的差距与进阶路线
+这段不到 80 行的核心函数同时守住了四道极其硬核的存储引擎不变量：
 
-当你亲手跑完 `cargo test` 并用系统 `sqlite3` 打开自己引擎生成的数据库时，你已经彻底打破了对关系数据库内核的神秘感。如果你想继续向工业级深入，下面这五道挑战题正等着你：
+1. **物理页唯一归属（Exact-Once Ownership）**：通过 `owners: BTreeMap<u32, String>` 为从 `1` 到 `total_pages` 的每一页登记唯一归属者（`sqlite_schema`、`freelist`、某张表或某个索引）。如果同一页被两个结构引用，立刻报告 `referenced multiple times`；如果某页在扫描结束后没有出现在 `owners` 中，立刻报告 `Page {pno}: never used`——这正是抓出孤儿页泄漏的利器。
+2. **表内 `rowid` 严格递增与溢出链表无环**：在 `walk_table_pages` 中，逐页解析 `TableLeafCellRef` 并断言 `c.rowid > prev_rowid`；对每个携带 `first_overflow` 的 Cell，调用 `walk_overflow_pages` 用 `HashSet` 检测溢出链表成环，并把所有溢出页登记到所属表/索引名下。
+3. **Index B-Tree 内部键与叶节点联合计数**：Index B-Tree（`0x02`/`0x0A`）的内部节点存储着真实的索引记录，因此我们在 `walk_index_pages` 中不仅递归遍历 `left_child` 与 `right_most_child`，还会对内部节点 Cell 的 `first_overflow` 同样进行归属登记，最后通过 `count_index_cells_by_level` 验证 `leaf + interior == table_rows`。
+4. **递归深度硬上限**：`walk_table_pages` 与 `walk_index_pages` 均检查 `depth >= MAX_BTREE_DEPTH`，防止恶意构造的父子成环 B-Tree 导致栈溢出。
 
-1. **跨进程并发协议**：完整实现 SQLite 字节范围文件锁状态机（`UNLOCKED → SHARED → RESERVED → PENDING → EXCLUSIVE`）与 `-shm` 共享内存索引，从 Level 2 迈向 Level 3 实时多进程共享。
-2. **完整 SQL 特性扩展**：补充 `AUTOINCREMENT`、`UNIQUE` 隐式 `autoindex`、视图（`VIEW`）、子查询、`NOCASE` Collation 与外部归并排序（External Merge Sort）。
-3. **基于成本的查询优化器（CBO）**：采集直方图与表行数统计，用真实成本模型权衡 `IndexScan` 回表开销 vs 顺序 `TableScan`。
-4. **模糊测试（`cargo-fuzz`）**：把 `DatabaseHeader::parse`、`decode_varint`、`decode_record`、`SlottedPageRef::parse` 喂给覆盖率引导 Fuzzer 跑上亿次随机字节输入。
-5. **性能剖析与零拷贝升级**：使用 `perf` / `flamegraph` 定位 B-Tree 分裂重写与记录编解码热点，尝试基于 `bytemuck`/`zerocopy` 减少热点路径上的堆分配。
+下面是 `src/integrity/mod.rs` 中三个递归遍历辅助函数的完整实现，注意它们如何统一通过闭包 `claim` 上报每一页的归属，并在 `IndexInterior` 分支同时校验内部键的溢出链与子节点：
 
-> **💡 最后一句寄语**
-> 造轮子的意义从来不是取代 SQLite——SQLite 是计算机工程史上的奇迹。造轮子的意义在于：从此以后，当你再写下一条 `SELECT ... LEFT JOIN ... GROUP BY` 或打开一个 `WAL` 事务时，你脑海里浮现的不再是模糊的黑盒名词，而是一页页真实、精密、清晰运转的 4096 字节。
+```rust
+fn walk_overflow_pages(
+    reader: &impl PageReader,
+    first: Option<PageId>,
+    owner: &str,
+    claim: &mut impl FnMut(PageId, &str, &mut Vec<String>),
+    problems: &mut Vec<String>,
+) -> Result<()> {
+    let mut cur = first;
+    let mut seen = HashSet::new();
+    while let Some(pid) = cur {
+        if !seen.insert(pid) {
+            problems.push(format!("overflow cycle at {pid} in {owner}"));
+            break;
+        }
+        claim(pid, owner, problems);
+        let page = reader.read_page(pid)?;
+        cur = PageId::from_be_bytes_opt([page[0], page[1], page[2], page[3]]);
+    }
+    Ok(())
+}
 
-全书完。最终完整代码对应 Git Tag：`ch24-final`。
+fn walk_table_pages(
+    reader: &impl PageReader,
+    pid: PageId,
+    owner: &str,
+    depth: usize,
+    claim: &mut impl FnMut(PageId, &str, &mut Vec<String>),
+    problems: &mut Vec<String>,
+) -> Result<()> {
+    if depth >= MAX_BTREE_DEPTH {
+        problems.push(format!("Table B-Tree depth exceeded at {pid} in {owner}"));
+        return Ok(());
+    }
+    claim(pid, owner, problems);
+    let buf = reader.read_page(pid)?;
+    let view = parse_table_page(pid, &buf)?;
+    match view.page_type() {
+        BtreePageType::TableLeaf => {
+            let mut prev_rowid = None;
+            for i in 0..view.cell_count() {
+                let c = TableLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                if let Some(prev) = prev_rowid && c.rowid <= prev {
+                    problems.push(format!("out-of-order rowid on {pid} in {owner}"));
+                }
+                prev_rowid = Some(c.rowid);
+                walk_overflow_pages(reader, c.first_overflow, owner, claim, problems)?;
+            }
+        }
+        BtreePageType::TableInterior => {
+            for i in 0..view.cell_count() {
+                let c = TableInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                walk_table_pages(reader, c.left_child, owner, depth + 1, claim, problems)?;
+            }
+            walk_table_pages(reader, view.right_most_child().unwrap(), owner, depth + 1, claim, problems)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn walk_index_pages(
+    reader: &impl PageReader,
+    pid: PageId,
+    owner: &str,
+    depth: usize,
+    claim: &mut impl FnMut(PageId, &str, &mut Vec<String>),
+    problems: &mut Vec<String>,
+) -> Result<()> {
+    if depth >= MAX_BTREE_DEPTH {
+        problems.push(format!("Index B-Tree depth exceeded at {pid} in {owner}"));
+        return Ok(());
+    }
+    claim(pid, owner, problems);
+    let buf = reader.read_page(pid)?;
+    let view = parse_index_page(pid, &buf)?;
+    match view.page_type() {
+        BtreePageType::IndexLeaf => {
+            for i in 0..view.cell_count() {
+                let c = IndexLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                walk_overflow_pages(reader, c.first_overflow, owner, claim, problems)?;
+            }
+        }
+        BtreePageType::IndexInterior => {
+            for i in 0..view.cell_count() {
+                let c = IndexInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                walk_overflow_pages(reader, c.first_overflow, owner, claim, problems)?;
+                walk_index_pages(reader, c.left_child, owner, depth + 1, claim, problems)?;
+            }
+            walk_index_pages(reader, view.right_most_child().unwrap(), owner, depth + 1, claim, problems)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+```
+
+举一个直观的追踪案例：假设数据库有 3 页——Page 1 存放 `sqlite_schema`，Page 2 是表 `t` 的根页，Page 3 是二级索引 `ix` 的根页。若早期有 bug 的 `DROP TABLE t` 只删除了 `sqlite_schema` 中的两行元数据而忘了把 Page 2 和 Page 3 放进 Freelist：
+- 遍历结束后，`owners` 中只有 `{1: "sqlite_schema"}`，`total_pages = 3`；
+- 第 4 步循环扫描 `1..=3` 立即产出 `["Page 2: never used", "Page 3: never used"]`；
+- 只有当 `DROP TABLE` 递归回收表和索引的所有物理页并更新 Page 1 文件头的 `first_freelist_trunk` 与 `total_freelist_pages` 后，`owners` 才会变成 `{1: "sqlite_schema", 2: "freelist", 3: "freelist"}`，此时 `problems` 为空，`PRAGMA integrity_check;` 才真正返回 `"ok"`。
+
+> **SQLite 内核揭秘：`PRAGMA integrity_check` 的底层实现**
+> 官方 SQLite 在 `src/btree.c` 的 `sqlite3BtreeIntegrityCheck()` 中采用了完全同构的思路：它分配一个长度为 `nPage` 的引用计数数组 `aRef[]`，自顶向下遍历 `sqlite_schema`、每张表、每个索引、每条溢出链以及 Freelist，把访问到的页号计数加一。扫描结束后，任何 `aRef[i] == 0` 都是孤儿页（`Page i is never used`），任何 `aRef[i] > 1` 都是双重引用（`Multiple uses for byte/page`）。
+
+## 24.3 十二场真实回归战役：`acceptance_review.rs` 深度复盘
+
+如果说单元测试检验的是“我们以为会发生什么”，那么集成验收测试检验的就是“真实用户在最刁钻的边界条件下会怎么把引擎弄坏”。`tests/acceptance_review.rs` 记录了 `mini-sqlite` 在从 v1 迈向 `v2-engine-verified` 期间真实暴露并逐一攻克的 **12 个高危工程缺陷**。我们可以把它们归为四大战役：
+
+| 编号 | 测试用例名 | 暴露出的真实缺陷根因 | 最终修复机制 |
+| :--- | :--- | :--- | :--- |
+| 1 | `reopened_wal_must_not_overwrite_next_commit` | 重开数据库恢复已提交 WAL 后，未将写帧游标推进到 `committed_frame`，导致下一次提交从第 1 帧覆盖旧提交 | WAL 恢复完成时同步推进 `next_frame_no` 与 `cumulative_crc`，保留有效前缀 |
+| 2 | `handoff_must_report_blocked_checkpoint` | 存在活跃旧读者阻断 Checkpoint 时，`prepare_for_sqlite3()` 误返回 `Ok(())`，误导调用方以为 `.db` 主库已是最新状态 | `prepare_for_sqlite3()` 检查 `cp.busy || cp.log_frames > 0`，有阻塞时返回 `Error::DatabaseLocked` |
+| 3 | `switch_mode_must_not_lose_commits` | 活跃读者存在时切换 `JournalMode::Wal -> RollbackJournal`，若强行切换会丢弃尚未回写主库的 WAL 帧 | 模式切换前执行 `Truncate` Checkpoint，若被读者阻断则拒绝切换并保持 WAL 状态不变 |
+| 4 | `drop_reclaims_table_and_index_pages` | `DROP TABLE` 只删除了 `sqlite_schema` 记录，未释放表 B-Tree 页、溢出页及附属二级索引的所有页 | 递归收集并 `free_page` 释放表及全部附属索引的每一页与溢出链，`integrity_check` 回归 `"ok"` |
+| 5 | `unique_ddl_must_create_autoindex_or_reject` | `CREATE TABLE t(v TEXT UNIQUE)` 被静默接受却未创建 `sqlite_autoindex`，导致官方 `sqlite3` 校验报错 | 严格边界策略：显式拒绝不支持的隐式索引 DDL（`Error::UnsupportedFeature`），且保证 `sqlite_schema` 不留残留 |
+| 6 | `int_pk_must_create_autoindex_or_reject` | `INT PRIMARY KEY` 并非 `INTEGER PRIMARY KEY`（不是 `rowid` 别名），SQLite 要求为其建立自动唯一索引 | 同上：精确区分 `INTEGER PRIMARY KEY` 与 `INT PRIMARY KEY`，对后者显式拒绝而非静默错建 |
+| 7 | `protect_official_check_constraint` | 打开官方 `sqlite3` 创建的含 `CHECK(v>0)` 表后，若忽略 `CHECK` 写入 `-1`，会破坏官方库的数据约束 | `Catalog::load` 解析表 DDL 中的 `CHECK` 约束标记，遇到未实现的约束时拒绝破坏性写入 |
+| 8 | `index_must_preserve_affinity` | `CREATE INDEX ix ON t(v)` 后执行 `WHERE v='0'`，索引查找直接拿 `Text("0")` 比对 `Integer(0)` 导致漏行 | 在 `IdxSeek` 前发射 `ApplyAffinity { reg, affinity }`，先按索引列亲和性转换查找键 |
+| 9 | `sort_by_aggregate` | `SELECT v, count(*) FROM t GROUP BY v ORDER BY count(*) DESC` 的 `ORDER BY` 含聚合表达式，排序器无法对原始行求值 | 将 `ORDER BY` 表达式并入 `AggBufEval` 分组求值阶段，产出 `(order_keys, proj_row)` 后交由 `EphemeralSorter` 排序 |
+| 10 | `update_collision_must_abort` | `UPDATE t SET id = id + 1` 在主键冲突时部分修改已落入写集，未整句回滚 | 两阶段更新配合 `StatementGuard` 保存点，冲突时整句 `ABORT`，原 `(1, 2)` 完好无损 |
+| 11 | `wal_read_error_must_not_truncate_committed_frames` | WAL 恢复读取首帧遇到瞬时 `Error::Io` 时，误把 I/O 错当成“尾帧损坏”直接把 `-mini-wal` 截断归零 | 严格区分 `Error::Io`（向上传播、绝不截断）与字节级 CRC/格式截断（安全截断尾帧） |
+| 12 | `aborted_multi_page_commit_must_not_leak_into_next_transaction` | 回滚日志提交写入第 3 页失败后，连接若未及时从 Hot-Journal 恢复就接受下一条 DDL，新事务会把半截脏页持久化 | 提交失败后立即执行原地 Hot-Journal 恢复或将连接标记为需恢复，阻断脏页泄露 |
+
+这 12 场战役中，第 11 项和第 12 项最具系统编程教科书价值。我们来看看第 11 项是如何用不到 25 行自定义 `Storage` 包装器精准复现瞬时磁盘读故障的：
+
+```rust
+// 只模拟瞬时读错误，磁盘上的所有字节都保持完好。恢复器必须保留再次尝试的机会。
+struct ReadFault(Arc<MemoryStorage>);
+impl Storage for ReadFault {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> mini_sqlite::error::Result<()> {
+        if off == 32 {
+            return Err(Error::Io(std::io::Error::other(
+                "first WAL frame read failed",
+            )));
+        }
+        self.0.read_at(off, buf)
+    }
+    fn write_at(&self, off: u64, b: &[u8]) -> mini_sqlite::error::Result<()> { self.0.write_at(off, b) }
+    fn set_len(&self, n: u64) -> mini_sqlite::error::Result<()> { self.0.set_len(n) }
+    fn sync(&self) -> mini_sqlite::error::Result<()> { self.0.sync() }
+    fn len(&self) -> mini_sqlite::error::Result<u64> { self.0.len() }
+}
+```
+
+当 `Database::open_with_storages` 通过 `ReadFault` 打开已有已提交帧的 WAL 时，读取偏移 `32`（第 1 帧）返回 `Error::Io`。此时恢复器**绝不能**调用 `wal.set_len(32)` 截断文件，因为磁盘上的字节是完好的——仅仅是本次系统调用遇到了瞬时错误（如 NFS 抖动或 EIO）。测试随后断言 `w.len() == len` 未被破坏，并用正常的 `w` 重新打开数据库，成功读回之前提交的数据。
+
+而第 12 项（`aborted_multi_page_commit_must_not_leak_into_next_transaction`）则直击 Rollback Journal 的状态机漏洞：事务同时修改表 `a` 和表 `b`，在提交写主库第 3 页时注入写失败（`main.set_fail_on_write(Some(3))`），此时 Page 1 和表 `a` 已经写进主库文件而表 `b` 未写。故障解除后，调用方在同一连接上立刻执行 `CREATE TABLE c(x INTEGER)`。如果连接没有在失败路径上把主库从 Hot-Journal 恢复回提交前状态，表 `a` 的半截修改就会永久泄露并被新事务当作合法基线！以下是该测试的完整核心逻辑：
+
+```rust
+#[test]
+fn aborted_multi_page_commit_must_not_leak_into_next_transaction() {
+    let main = Arc::new(FaultInjectionStorage::new());
+    let j = Arc::new(FaultInjectionStorage::new());
+    let w = Arc::new(MemoryStorage::new());
+    let open = || {
+        Database::open_with_storages(main.clone(), j.clone(), w.clone(), JournalMode::RollbackJournal).unwrap()
+    };
+    let db = open();
+    db.execute("CREATE TABLE a(v INTEGER);CREATE TABLE b(v INTEGER);INSERT INTO a VALUES(0);INSERT INTO b VALUES(0);").unwrap();
+    db.execute("BEGIN;UPDATE a SET v=1;UPDATE b SET v=1;").unwrap();
+    // 页 1 和表 a 写出，表 b 写入失败。连接必须先恢复或拒绝后续写入。
+    main.set_fail_on_write(Some(3));
+    assert!(db.execute("COMMIT;").is_err());
+    main.set_fail_on_write(None);
+    let next = db.execute("CREATE TABLE c(x INTEGER);");
+    drop(db);
+    let db = open();
+    let a = db.execute("SELECT v FROM a").unwrap().to_sqlite_list();
+    let b = db.execute("SELECT v FROM b").unwrap().to_sqlite_list();
+    assert_eq!((a, b), ("0".to_string(), "0".to_string()), "next write: {next:?}");
+}
+```
+
+再看第 2 项（`handoff_must_report_blocked_checkpoint`）：在 Level 2 离线互操作模式下，应用层调用 `db.prepare_for_sqlite3()` 的语义契约是“请把所有 WAL 变更彻底落盘回主 `.db` 文件，接下来我要把 `.db` 交给官方 `sqlite3` 或直接拷贝发布”。如果此时仍有未释放的读快照 `old` 阻断 Checkpoint，而 `prepare_for_sqlite3()` 却静默返回 `Ok(())`，调用方拷贝出的 `published.db` 里读到的就是旧值 `0` 而不是已提交的新值 `1`。因此验收测试明确断言：一旦 `prepare_for_sqlite3()` 返回 `Ok(())`，主库副本必须立刻能被官方 `sqlite3` 读出 `1`；否则必须返回错误（`Error::DatabaseLocked`），待 `drop(old)` 后再次交接才允许成功。
+
+> **Rust 惯用法：用 `Error` 变体边界区分“不可恢复故障”与“可截断尾帧”**
+> 在恢复代码中，切忌写 `if let Err(_) = read_frame(...) { truncate(); break; }` 这种吞掉错误类型的懒惰分支。必须显式匹配：I/O 错误（`Error::Io`）立即 `?` 向上返回，保留现场等待重试；只有明确解析出 `salt` 不匹配、CRC 校验不匹配或长度不足一帧时，才视为未完成尾帧执行安全截断。
+
+## 24.4 B+Tree 属性模型测试：以 `BTreeMap` 为预言机且强制 `tree_height >= 3`
+
+B-Tree 是存储引擎中最容易隐藏深层 bug 的数据结构。很多实现只测了插入 100 条小记录——100 条 20 字节的记录连一页 4096B 都填不满，树高永远停留在 `1`，既测不到叶分裂，更测不到**内部节点递归分裂（`tree_height >= 3`）**和**变长记录三路分裂**。
+
+在 `tests/btree_proptest.rs` 中，我们设计了两个互补的重型测试：
+
+### 1. 极端变长记录三路分裂测试（`1800 / 3000 / 1800`）
+
+常规 B-Tree 教材假设“一个满页最多分裂成 2 页”。但在 SQLite 变长记录世界里，如果一页中已有两条 `1800B` 记录（合计 ~3600B），此时在它们正中间插入一条 `3000B` 记录，总字节数约 `6600B`：
+- 若分成 2 页，左页 `(1800 + 3000 = 4800B)` 超出 `4096B`，右页 `(3000 + 1800 = 4800B)` 同样超出 `4096B`！
+- 唯一合法解是 **N-Way 分裂成 3 个叶节点**（`[1800]`, `[3000]`, `[1800]`），并在父节点同时提升 2 个分隔键。
+
+`three_way_variable_length_split_1800_3000_1800_passes_sqlite3_integrity_check` 精确构造了这个场景，写盘后不仅调用官方 `sqlite3` 的 `PRAGMA integrity_check;`，还直接查询官方虚拟表 `dbstat` 验证物理页拓扑：
+
+```rust
+let dbstat_out = Command::new("sqlite3")
+    .arg(tmp.path())
+    .arg("SELECT pagetype, count(*) FROM dbstat WHERE name='c' GROUP BY pagetype ORDER BY pagetype;")
+    .output()
+    .unwrap();
+let stat_text = String::from_utf8_lossy(&dbstat_out.stdout);
+assert_eq!(stat_text.trim(), "internal|1\nleaf|3");
+```
+
+### 2. 三阶段 `BTreeMap` 模型对比与 `tree_height >= 3` 强约束
+
+第二个测试 `property_test_table_btree_against_btreemap_height_ge_3_and_root_shrink` 使用标准库 `BTreeMap<i64, Vec<Value>>` 作为无懈可击的数学预言机（Reference Model），以固定随机种子 `StdRng::seed_from_u64(0x517E_2026_CAFE_BEEF)` 保证 100% 可复现，分三个阶段对 B+Tree 施加高强度压力：
+
+- **阶段 1（强制突破 3 层树高 + 溢出页 + 极值 `rowid`）**：显式注入 `i64::MIN`, `-1_000_000_000_000`, `-1`, `0`, `1`, `i64::MAX` 与 1,144 个随机键，记录长度在 `2100..2600B` 之间，且每 20 行插入一条 `4800B` 溢出记录（触发 `> 4061B` Overflow 链）。为什么这组参数在数学上必然迫使树高达到 3 层？
+  - 每页 4096 字节扣除 8 字节叶页头后剩余 4088 字节，每条 `2100..2600B` 的记录单页最多容纳 1~2 条，因此 1,150 行会产生 **超过 550 个叶节点**；
+  - 单个 `TableInterior`（`0x05`）内部页中，每条路由 Cell 为 `4B left_child + 1..9B rowid varint`（平均 ~7B），加上 2B 指针槽共约 9B，单页至多容纳 `4084 / 9 ≈ 453` 个子节点指针；
+  - 当叶节点数突破 453 个时，唯一的内部根节点必然溢出并触发**内部节点递归分裂**，整棵 B+Tree 真实进入 `tree_height == 3`！
+
+```rust
+let mut keys: Vec<i64> = vec![i64::MIN, -1_000_000_000_000, -1, 0, 1, i64::MAX];
+while keys.len() < 1_150 {
+    let k = rng.gen_range(-500_000i64..500_000i64);
+    if !keys.contains(&k) {
+        keys.push(k);
+    }
+}
+for (step, k) in keys.into_iter().enumerate() {
+    let text_len = match step % 20 {
+        0 => 4800,                      // 触发 >4061B Overflow 溢出页链！
+        _ => rng.gen_range(2100..2600), // 每叶 1~2 行 -> >550 叶 -> 强制 tree_height >= 3！
+    };
+    let body = format!("k={k}:{}", "R".repeat(text_len));
+    let row = vec![Value::Null, Value::Integer(step as i64), Value::Text(body)];
+    let encoded = encode_record(&row).unwrap();
+    table_btree_insert(&mut tx, table_root, RowId(k), &encoded, false).unwrap();
+    model.insert(k, row);
+    if step % 100 == 0 {
+        observed_max_height = observed_max_height.max(table_tree_height(&tx, table_root).unwrap());
+    }
+}
+assert!(
+    observed_max_height >= 3,
+    "property test MUST exercise recursive interior node splits (tree_height >= 3), got {observed_max_height}"
+);
+verify_sqlite3_integrity_ok(tmp.path());
+```
+- **阶段 2（跨重开边界的随机混合读写）**：连续 3 轮重新打开数据库文件，每轮执行 200 次随机操作（45% 删除、30% 插入/替换含 8% 溢出大行、25% 点查），每次点查用 `Value::bit_identical` 校验比特级一致，每轮提交后执行 `collect_freelist_pages` 与官方 `sqlite3 PRAGMA integrity_check`。
+- **阶段 3（全量删除、根收缩与 Freelist 精确守恒）**：将模型中剩余的全部键逐一删除，断言树高干净地收缩回 `table_tree_height == 1`，全表扫描为空，且所有非根页（`page_count() - 2`）分毫不差地回到 Freelist 中：
+  ```rust
+  assert_eq!(table_tree_height(&tx, table_root).unwrap(), 1);
+  let free = collect_freelist_pages(&tx).unwrap();
+  assert!(free.len() as u32 == tx.page_count() - 2);
+  ```
+
+## 24.5 SQL 双引擎差分测试：有序精确比对与保留重复计数的多重集比对
+
+差分测试（Differential Testing）是验证 SQL 语义最强大的武器：我们把同一套 DDL、DML 和查询语句分别喂给 `mini-sqlite` 和宿主机上真实的官方 `sqlite3` CLI（以 `-batch -bail -init /dev/null -list -nullvalue NULL` 固定输出格式），直接比对两者的结果集。
+
+然而，写 SQL 差分测试有一个经典陷阱：**如果查询没有 `ORDER BY`，如何比对两个引擎的输出？**
+- 直接比较 `Vec<String>` 会因为索引扫描顺序或连接算法不同而误报失败；
+- 如果图省事把结果塞进 `HashSet<String>`，又会**丢弃重复行计数**——假如 `mini-sqlite` 把本该出现 2 次的 `Alice|50` 错算成了 1 次或 3 次，`HashSet` 会完全放过！
+
+因此，我们在 `tests/differential.rs` 中将查询严格划分为两类：
+1. **有序查询（含确定性 `ORDER BY` 或单行标量聚合）**：直接断言 `assert_eq!(mini_rows, ref_rows)`，验证行序、空表聚合行为（无 `GROUP BY` 返回 `0|0|NULL`，有 `GROUP BY` 返回 0 行）以及 `LIMIT / OFFSET` 完全一致。
+2. **无序查询（`INNER JOIN`、`LEFT JOIN`、`DISTINCT` 等）**：转换为**保留重复计数的多重集** `BTreeMap<&str, usize>` 再断言相等：
+
+```rust
+fn to_multiset(rows: &[String]) -> BTreeMap<&str, usize> {
+    let mut m = BTreeMap::new();
+    for r in rows {
+        *m.entry(r.as_str()).or_insert(0) += 1;
+    }
+    m
+}
+```
+
+对于带 `ORDER BY` 但排序键存在并列（Tie Group）的查询（例如 `SELECT dept, name FROM users ORDER BY dept ASC`，同一 `dept` 下有多名员工且未指定次级排序键），最严谨的差分比对器会将结果按排序键切分为连续的并列分组——组与组之间严格校验顺序，同一并列组内部校验多重集计数相等：
+
+```rust
+fn assert_ordered_with_ties(mini_rows: &[String], ref_rows: &[String], key_col: usize) {
+    assert_eq!(mini_rows.len(), ref_rows.len());
+    let group_by_key = |rows: &[String]| -> Vec<(String, BTreeMap<String, usize>)> {
+        let mut groups: Vec<(String, BTreeMap<String, usize>)> = Vec::new();
+        for row in rows {
+            let key = row.split('|').nth(key_col).unwrap_or("").to_string();
+            if groups.last().is_some_and(|(k, _)| k == &key) {
+                *groups.last_mut().unwrap().1.entry(row.clone()).or_insert(0) += 1;
+            } else {
+                let mut bag = BTreeMap::new();
+                bag.insert(row.clone(), 1);
+                groups.push((key, bag));
+            }
+        }
+        groups
+    };
+    assert_eq!(group_by_key(mini_rows), group_by_key(ref_rows));
+}
+```
+
+此外，`tests/differential.rs` 还在末尾专门执行了两阶段 `UPDATE users SET id = id + 10;`（验证不存在万圣节问题），并通过 `prepare_for_sqlite3()` 将文件交接给官方 `sqlite3`，确认 `PRAGMA integrity_check` 返回 `ok` 且 `SELECT id FROM users ORDER BY id ASC` 精确输出 `11..15`。
+
+> **动手与 sqlite3 互测：在终端里亲眼见证双引擎差分**
+> 你可以在仓库根目录执行以下命令单独运行差分测试与审核参考基准：
+> ```bash
+> cargo test --offline --test differential -- --nocapture
+> cargo test --offline --test review_reference_cases -- --nocapture
+> ```
+> 如果你想验证 `LEFT JOIN` 中最容易写错的“外层 `WHERE` 过滤 `NULL` 补齐行”陷阱，可以观察 `differential.rs` 第 81~82 行：
+> `SELECT u.name, o.amount FROM users u LEFT JOIN orders o ON u.id = o.user_id WHERE o.amount > 100.0;`
+> 与 `WHERE o.amount IS NULL;` 在两个引擎下返回完全一致的多重集。
+
+## 24.6 十点崩溃矩阵与确定性故障注入：`FaultInjectionStorage` 实战
+
+靠人工拔电源或随机 `kill -9` 测试崩溃恢复既不可复现又无法覆盖微秒级窗口。在 `src/storage/io.rs` 中，我们实现的 `FaultInjectionStorage` 显式维护两份内存镜像：
+- `volatile_image`：记录所有 `write_at` / `set_len` 写入（模拟操作系统页缓存 OS Page Cache）；
+- `durable_image`：仅当 `sync()` 成功时，才把 `volatile_image` 复制过来（模拟磁盘持久化介质）。
+
+调用 `simulate_power_loss()` 会瞬间将 `volatile_image` 回滚为 `durable_image`，精确模拟突然断电丢失未 `fsync` 数据。配合 `set_fail_on_write(Some(n))` 、`set_fail_on_sync(Some(n))`、`set_fail_on_read(Some(n))` 和 `set_fail_on_set_len(Some(n))`，可对事务生命周期构造以下关键故障类型：
+
+| 崩溃点编号 | 所属模式 | 故障注入时机 | 预期恢复结果与核心不变量 |
+| :--- | :--- | :--- | :--- |
+| C1 | 语句级 `ABORT` | 多行 `INSERT` 第 3 行违反主键唯一约束 | `StatementGuard` 撤销第 1~2 行，保留同事务前序已成功语句 |
+| C2 | Rollback Journal | 写入日志备份页中途断电（未到第 4 步 Hot-Journal 点） | 重开检测到零头/未就绪头，忽略日志，主库保持原状 |
+| C3 | Rollback Journal | 日志头仅写入前 10 字节即断电（Torn Header） | `decode_journal_header` 返回 `None`，安全截断日志，主库保持原状 |
+| C4 | Rollback Journal | 第 4 步 Hot-Journal `sync` 后、第 5 步写主库中途失败 | 重开触发 `recover_hot_journal`，按 CRC32 校验后回放原始页并截断回 `orig_db_pages` |
+| C5 | Rollback Journal | **双重崩溃（Double Crash）**：Hot-Journal 恢复写主库中途再次断电 | 恢复在 `main_db.sync()` 前绝不清零日志，二次重开幂等重试仍完美恢复 |
+| C6 | Rollback Journal | 第 6 步主库 `sync` 后、第 7 步清零日志前断电 | 日志仍为 Hot，重开回滚至旧一致状态（宁可丢未确认提交，绝不撕裂数据库） |
+| C7 | WAL 模式 | 写入非提交中间帧（`db_pages_on_commit == 0`）后断电 | 恢复只接纳最后一个 `db_pages_on_commit > 0` 的完整提交前缀，截断未提交尾帧 |
+| C8 | WAL 模式 | 尾部追加半帧撕裂字节（`WAL_FRAME_SIZE / 2`）后重开 | 校验完已提交帧后截断撕裂尾部，恢复已提交数据且 `integrity_check == ok` |
+| C9 | WAL 模式 | WAL 恢复读取第 1 帧时遇到瞬时 `Error::Io`（`ReadFault`） | 向上返回 `Error::Io`，**绝不截断 `-mini-wal`**，故障解除后重开成功恢复 |
+| C10 | WAL 模式 | Checkpoint 写主库中途断电（未执行 `TRUNCATE`） | 已提交帧仍在 WAL 中，重开按 WAL 索引重新覆盖主库对应页，应恢复已确认提交的数据 |
+
+`tests/crash_recovery.rs` 中的 `rollback_journal_recovers_from_hot_journal_and_double_crash` 完整演练了 C4 与 C5 的连环故障：
+
+```rust
+// 第一次崩溃：主库写第 1 页失败 + 阻止原地清理 Hot Journal，再模拟断电
+main_db.set_fail_on_write(Some(1));
+journal.set_fail_on_sync(Some(3));
+assert!(db.execute("UPDATE acct SET bal = 999 WHERE id = 1;").is_err());
+main_db.simulate_power_loss();
+journal.simulate_power_loss();
+assert!(journal.len().unwrap() > 0);
+
+// 第二次崩溃（Double Crash）：Hot-Journal 恢复写主库第 1 页时再次注入失败！
+main_db.set_fail_on_write(Some(1));
+assert!(Database::open_with_storages(main_db.clone(), journal.clone(), wal.clone(), JournalMode::RollbackJournal).is_err());
+main_db.simulate_power_loss();
+journal.simulate_power_loss();
+assert!(journal.len().unwrap() > 0);
+
+// 第三次重开：幂等恢复顺利完成，账户余额精确回到 (100, 200)！
+let recovered = Database::open_with_storages(main_db, journal, wal, JournalMode::RollbackJournal).unwrap();
+assert_eq!(recovered.execute("SELECT id, bal FROM acct ORDER BY id ASC;").unwrap().to_sqlite_list(), "1|100\n2|200");
+```
+
+### 第三轮审核补强：可枚举边界，而非手工挑选一次故障
+
+在 `tests/durability_matrix.rs` 中，测试真正循环枚举边界。Rollback Journal 的主库测试写操作 1–5、同步 1–2、长度修改 1–2；journal 测试写操作 1–8、同步 1–4、长度修改 1–3，共 24 次。WAL 提交测试第 1–5 次写与第 1–2 次同步，共 7 次。Checkpoint 主库测试第 1–5 次写、第 1–2 次同步、第 1 次长度修改，WAL 测试第 1 次长度修改与第 1 次同步，共 10 次。因此总计 **41 次实际边界执行**（其中包含未触发故障的超范围对照，不能把 41 次全部称为崩溃点）。每轮独立初始化存储并断言两张表的状态原子、已成功提交不丢失，重启后完整性检查为 ok；另外 7 个专项回归覆盖会话级并发、恢复失败封锁、旧 WAL 尾部、失败的快照登记及缓存驱逐后的 Truncate。
+
+```bash
+# 当前工程根目录，须已具备 Cargo.lock 对应的本地依赖缓存
+cargo test --offline --locked --test durability_matrix
+```
+
+实际运行（第三轮修复后）：`running 10 tests`，最终 `10 passed; 0 failed; 0 ignored`。测试结果描述的是这个确定性存储模型，不意味着生产数据库已经通过跨文件系统、真实电源切断、坏扇区和长期并发压力测试。
+
+## 24.7 拒绝 `thread::sleep`：基于 `Barrier` 的确定性并发与 MVCC 验证
+
+多线程并发测试中最糟糕的写法就是到处塞 `thread::sleep(Duration::from_millis(50))`——在空闲开发机上它可能碰巧按你预想的交错顺序执行，但放到高负载 CI 容器里就会频发偶发失败（Flaky Test），更无法精确锁定“旧读者刚刚捕获快照、写者恰好提交并触发 Checkpoint、旧读者随后首次读取目标页”这一最严苛的竞态窗口。
+
+在 `tests/concurrency.rs` 中，我们使用标准库 `std::sync::Barrier` 编排了 3 个线程（读者 `r1`、试图升级写事务的读者 `r2`、主线程写者）之间的**零 `sleep` 确定性同步点**：
+
+```text
+时间线   读者 r1 (mark=0)            读者 r2 (mark=0)             主线程写者
+  |     begin_read_snapshot()       begin_read_snapshot()
+  +--- [Barrier: b_snap_taken (3)] -------------------------------------------+
+  |                                                               UPDATE val=200
+  |                                                               wal_checkpoint(Passive) -> busy=true!
+  +--- [Barrier: b_writer_done (3)] ------------------------------------------+
+  |     SELECT val -> 仍为 100!      check_snapshot_upgrade()      SELECT val -> 200 (新快照)
+  |                                 -> Err(Error::BusySnapshot)!
+  +--- [Barrier: b_readers_verified (3)] -------------------------------------+
+  |     drop(snap) (RAII 注销)       drop(snap) (RAII 注销)         r1.join(); r2.join()
+  |                                                               active_reader_count() == 0
+  |                                                               wal_checkpoint(Truncate) -> log_frames=0!
+```
+
+这个不到 85 行的测试一口气确定性地验证了 6 项核心并发不变量：
+1. 快照捕获与注册表登记是原子的（`read_mark() == 0`）；
+2. 写者提交新版本 `200` 后，新读者立即可见 `200`；
+3. 写者并发调用 `CheckpointMode::Passive` 时，因为 `min(readers) == 0`，Checkpoint 必须安全停手并汇报 `cp_mid.busy == true`，绝不覆盖旧读者所依赖的主库基线页；
+4. 旧读者 `r1` 在 `Checkpoint` 之后才第一次读取 `state` 表，依然读到快照一致性视图 `100`；
+5. 旧读者 `r2` 试图将过期快照升级为写事务时，`check_snapshot_upgrade` 精准拦截并返回 `Error::BusySnapshot`（对应 `SQLITE_BUSY_SNAPSHOT`）；
+6. 两个 `ReadSnapshot` 离开作用域经由 RAII `Drop` 自动注销后，`active_reader_count()` 精确归零，随后的 `CheckpointMode::Truncate` 一次性将全部帧刷回主库并把 WAL 截断至 `0` 帧。
+
+下面节选 `tests/concurrency.rs` 中写者线程与读者线程通过三个 `Barrier` 严丝合缝交错推进的核心骨架：
+
+```rust
+let b_snap_taken = Arc::new(Barrier::new(3));
+let b_writer_done = Arc::new(Barrier::new(3));
+let b_readers_verified = Arc::new(Barrier::new(3));
+
+// 读者线程 r2：在写者提交后尝试升级过期快照，必须返回 Error::BusySnapshot
+let r2 = thread::spawn(move || {
+    let snap = db_r2.begin_read_snapshot().unwrap();
+    assert_eq!(snap.read_mark(), 0);
+    bs2.wait(); // 等价于通知写者：“我的快照水位已锁定在 0”
+    bw2.wait(); // 等待写者提交新版本 200 并尝试 PASSIVE Checkpoint
+    assert!(matches!(
+        db_r2.check_snapshot_upgrade(&snap),
+        Err(Error::BusySnapshot)
+    ));
+    br2.wait();
+    drop(snap); // RAII 自动从 WalState::readers 注销
+});
+
+// 主线程写者：在 r1/r2 锁定快照后提交更新并尝试 PASSIVE Checkpoint
+b_snap_taken.wait();
+db.execute("UPDATE state SET val = 200 WHERE id = 1;").unwrap();
+let cp_mid = db.wal_checkpoint(CheckpointMode::Passive).unwrap();
+assert!(cp_mid.busy, "checkpoint must stop before overwriting active readers' base pages");
+b_writer_done.wait();
+assert_eq!(db.execute("SELECT val FROM state WHERE id = 1;").unwrap().to_sqlite_list(), "200");
+b_readers_verified.wait();
+r1.join().unwrap();
+r2.join().unwrap();
+
+assert_eq!(db.active_reader_count(), 0);
+let cp_final = db.wal_checkpoint(CheckpointMode::Truncate).unwrap();
+assert!(!cp_final.busy);
+assert_eq!(cp_final.log_frames, 0);
+```
+
+## 24.8 十一类损坏文件防御与静态门禁（`clippy -D warnings`）
+
+面向不可信磁盘文件，存储引擎必须奉行**零信任解析原则**：无论输入字节多么扭曲，都只能返回明确的 `Error::Corrupt` / `Error::UnsupportedFeature` / `Error::ExternalJournalPresent`，绝不允许 `panic`、数组越界、整数溢出、死循环或 OOM 预分配。
+
+下表汇总了 `mini-sqlite` 在解析层与 `tests/corruption.rs` 中布防的 **11 类典型损坏/越界输入**：
+
+| 类别 | 畸形输入构造方式 | 防御位置与触发机制 | 返回错误变体 |
+| :--- | :--- | :--- | :--- |
+| 1. 魔数损坏 | Page 1 前 16 字节非 `"SQLite format 3\0"` | `DatabaseHeader::parse` | `Error::Corrupt` |
+| 2. 文件头截断 | 输入长度 `< 100` 字节 | `DatabaseHeader::parse` | `Error::Corrupt` |
+| 3. 保留字节/分数畸形 | 字节 `21..24 != (64, 32, 32)` 或 `72..92` 非零 | `DatabaseHeader::parse` | `Error::Corrupt` |
+| 4. 合法但不支持特性 | 页大小 `8192`、UTF-16、`auto_vacuum`、`WITHOUT ROWID` | `DatabaseHeader::validate_supported` / `Catalog::load` | `Error::UnsupportedFeature` |
+| 5. 截断 Varint | 连续 8 字节最高位均为 `1` 且后续无字节（`[0xFF; 8]`） | `decode_varint` 边界检查 | `Error::Corrupt` |
+| 6. 保留 Serial Type | Record 头含 Serial Type `10` 或 `11` | `SerialType::from_code` | `Error::Corrupt` |
+| 7. Cell 指针越界/重叠 | Cell 指针偏移落入页头区或小于 `cell_content_area` | `SlottedPageRef::parse` | `Error::Corrupt` |
+| 8. Freeblock 成环 | 页内空闲块链表 `next` 指向自身或回退重叠 | `SlottedPageRef::validate_freeblock_chain` | `Error::Corrupt` |
+| 9. B-Tree 内部页成环 | `TableInterior` 的 `right_most_child` 指向本页自身 | `MAX_BTREE_DEPTH` 深度熔断 | `Error::Corrupt` |
+| 10. Overflow 成环与 OOM | 溢出链成环，或声称 `total_len` 超出全库物理容量 | `read_payload` 预先校验 `max_possible` + `HashSet` 判环 | `Error::Corrupt` |
+| 11. 外部官方日志并存 | 打开 `external.db` 时同目录存在 `external.db-wal/-shm/-journal` | `Database::open` 侧车文件扫描 | `Error::ExternalJournalPresent` |
+
+在 `tests/corruption.rs` 中，第 4 项（越界 Cell 指针）与第 5 项（自指 B-Tree 内部页成环）展示了如何用手工拼装的 4096B 字节切片精准敲打解析器的每一处边界守卫：
+
+```rust
+// 4. Cell 指针指向偏移 100（落入 cell_content_area=4000 之外！）
+let mut p = [0u8; PAGE_SIZE];
+p[0] = 0x0D;
+p[3..5].copy_from_slice(&1u16.to_be_bytes());    // cell_count = 1
+p[5..7].copy_from_slice(&4000u16.to_be_bytes()); // cell_content_area = 4000
+p[8..10].copy_from_slice(&100u16.to_be_bytes()); // 非法越界指针！
+assert!(matches!(
+    SlottedPageRef::parse(PageId::new(2).unwrap(), &p),
+    Err(Error::Corrupt(_))
+));
+
+// 5. 自指 TableInterior 成环：Page 2 的 right_most_child 指向 Page 2 自身！
+let mut db_bytes = vec![0u8; PAGE_SIZE * 2];
+DatabaseHeader::new_default(2).encode(&mut db_bytes[..100]).unwrap();
+db_bytes[100] = 0x0D;
+db_bytes[105..107].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+let p2 = &mut db_bytes[PAGE_SIZE..PAGE_SIZE * 2];
+p2[0] = 0x05; // TableInterior
+p2[3..5].copy_from_slice(&0u16.to_be_bytes());
+p2[5..7].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+p2[8..12].copy_from_slice(&2u32.to_be_bytes()); // right_most_child = Page 2 -> 死循环陷阱！
+let pager = Pager::open(Arc::new(MemoryStorage::from_bytes(db_bytes))).unwrap();
+assert!(matches!(
+    scan_table_all(&pager, PageId::new(2).unwrap()),
+    Err(Error::Corrupt(_))
+));
+```
+
+在静态质量门禁方面，整个仓库要求在提交前必须通过零警告的 Clippy 全目标检查（包含主库、二进制、测试与示例）：
+
+```bash
+cargo fmt --check
+cargo clippy --offline --locked --all-targets -- -D warnings
+cargo test --offline --locked --all-targets
+```
+
+> **Rust 惯用法：警惕恶意长度字段引发的 `Vec::with_capacity` OOM**
+> 在解析二进制格式时，最隐蔽的 DoS 漏洞之一就是直接把文件里读出的 `u64` 传给 `BytesMut::with_capacity(declared_len)`——一个仅 4KB 的损坏文件声称某条记录长 4GB，就会瞬间把进程撑爆。在 `src/storage/overflow.rs` 的 `read_payload` 中，我们坚持先计算物理上限 `max_possible = local_bytes.len() + max_db_pages * 4092`，确认 `total_len <= max_possible` 后才分配缓冲区。
+
+## 24.9 通往工业级内核的五条进阶路线与全书收官练习
+
+当你亲手跑完 `cargo test --offline`，并用系统里的官方 `sqlite3` 打开自己引擎写出的数据库、看到那句简洁的 `ok` 时，关系型数据库对你而言就已经不再是神秘的黑盒。当然，从约 8,000 行教学级 Rust 内核迈向 30 万行工业级 SQLite，前方还有五座极其迷人的高峰等着你继续攀登：
+
+1. **迈向 Level 3 实时跨进程并发**：将当前的进程级 `flock` 升级为 SQLite 标准的 POSIX `fcntl` 字节范围锁五态状态机（锚定在 1GB 偏移 `0x4000_0000` 处的 `PENDING_BYTE`、`RESERVED_BYTE` 与 `SHARED_FIRST` 区间），并实现基于 `mmap` 共享内存的 `-shm` WAL-index 哈希表，实现与官方 `sqlite3` 进程同库实时并发读写：
+   ```text
+   UNLOCKED ──(读请求)──▶ SHARED ──(准备写)──▶ RESERVED
+      ▲                      │                    │
+      │                      └─(仅读结束)         ▼ (缓存满/准备提交，阻断新读者)
+      │                                        PENDING
+      │                                           │ (等待所有既有 SHARED 读者退出)
+      └───────────(提交完成/释放全部锁)────────── EXCLUSIVE
+   ```
+2. **基于成本的查询优化器（CBO）**：实现 `ANALYZE` 语句与 `sqlite_stat1` 表，收集各索引的基数与选择率（Selectivity）直方图，用真实的 I/O + CPU 成本函数权衡“二级索引扫描 + 随机回表”与“顺序全表扫描”的临界点，并支持多表连接顺序重排（动态规划 / 贪心）与覆盖索引（Covering Index）免回表优化。
+3. **覆盖率引导模糊测试（`cargo-fuzz`）**：使用 `cargo-fuzz`（libFuzzer）为 `DatabaseHeader::parse`、`decode_varint`、`decode_record`、`SlottedPageRef::parse` 以及 `parse_sql` 编写 Fuzz Target，用官方 `sqlite3` 生成的合法 `.db` 文件作为初始语料库（Corpus），跑上亿次变异输入，系统性扫除边界整数溢出与切片越界隐患。一个典型的 Fuzz Target 只需十余行代码：
+   ```rust
+   #![no_main]
+   use libfuzzer_sys::fuzz_target;
+   use mini_sqlite::format::{DatabaseHeader, decode_record, decode_varint};
+   use mini_sqlite::storage::SlottedPageRef;
+   use mini_sqlite::types::PageId;
+
+   fuzz_target!(|data: &[u8]| {
+       let _ = DatabaseHeader::parse(data);
+       let _ = decode_varint(data);
+       let _ = decode_record(data);
+       if data.len() == 4096 {
+           let buf: &[u8; 4096] = data.try_into().unwrap();
+           let _ = SlottedPageRef::parse(PageId::new(2).unwrap(), buf);
+       }
+   });
+   ```
+4. **完备 SQL 能力与外部归并排序**：补全 `UNIQUE` / `INT PRIMARY KEY` 隐式 `sqlite_autoindex`、表达式 `CHECK` 约束、`FOREIGN KEY` 引用完整性、`VIEW`、关联子查询（Correlated Subquery）、`NOCASE` 排序规则，以及当排序/分组数据超出内存预算时自动溢写临时文件的**外部归并排序（External Merge Sort）**。
+5. **热点剖析与零拷贝极致优化**：使用 `cargo flamegraph` 或 `perf` 对百万行批量插入与范围查询进行火焰图剖析，定位 B-Tree 分裂时的整页重组开销、记录编解码的内存拷贝热点以及页缓存锁竞争，尝试引入无锁读页缓存分片与更精细的就地槽位更新（In-Place Slotted Update）。
+
+### 本章与全书收官练习
+
+1. **扩展 `integrity_check`**：在 `src/integrity/mod.rs` 的 `walk_index_pages` 中增加**索引键严格有序性校验**——使用 `compare_storage_values` 验证每个索引页内相邻 Cell 以及跨内部节点分隔键满足 `prev_key < cur_key`（按索引定义的 `SortOrder`），并构造一个故意颠倒两个索引 Cell 顺序的损坏页测试，确认 `run_integrity_check` 能精准捕获。
+2. **补充第 11 个崩溃点（C10 自动化）**：仿照 `tests/crash_recovery.rs`，使用 `FaultInjectionStorage` 构造“WAL 模式 `CheckpointMode::Full` 回写主库第 2 页时注入写失败并模拟断电”的测试用例，验证重开后数据既不丢失也不损坏。
+3. **编写你的第一个 Fuzz Target**：在本地安装 `cargo-fuzz`（或编写基于 `StdRng` 的随机字节变异循环），对 `decode_record` 连续投喂 1,000,000 份随机变异字节切片，验证其 0 `panic`、0 死循环且内存占用恒定。
+4. **设计 `Tie-Group` 差分比对器**：在 `tests/differential.rs` 中实现 `assert_ordered_with_ties(mini_rows, ref_rows, key_cols)`，用于验证 `SELECT id, dept FROM users ORDER BY dept ASC` 这类 `ORDER BY` 存在并列键的查询（`dept` 严格有序，相同 `dept` 内的 `id` 集合构成多重集相等）。
+
+> **最后一句寄语**
+> 造轮子的意义从来不是取代 SQLite——SQLite 是计算机工程史上经受过数十亿台设备考验的奇迹。造轮子的意义在于：从此以后，当你再写下一条 `SELECT ... LEFT JOIN ... GROUP BY` 或开启一个 `WAL` 事务时，你脑海里浮现的不再是模糊的八股名词，而是一页页真实、精密、清晰运转的 4096 字节。
+
+全书正文完。本版最终完整教学工程对应 `v2-ch24-final`；`ch24-final` 与 `v2-engine-verified` 仅是保留的初版及中期整改历史标签。
+
+## 阶段源码实验（v2）
+
+以下是从**独立的教学源码标签 `v2-ch24-final`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+
+```bash
+git switch --detach v2-ch24-final
+cargo test --offline --locked --test chapter_24
+```
+
+文件 `tests/chapter_24.rs`：
+
+```rust
+use mini_sqlite::{Database, JournalMode};
+use std::process::Command;
+
+#[test]
+fn end_to_end_sqlite_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let db = Database::open(&path).unwrap();
+    db.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER); INSERT INTO items VALUES(1,4),(2,7)")
+        .unwrap();
+    db.set_journal_mode(JournalMode::Wal).unwrap();
+    let a = db.connect();
+    let b = db.connect();
+    a.execute("BEGIN").unwrap();
+    assert_eq!(
+        a.execute("SELECT qty FROM items WHERE id=1")
+            .unwrap()
+            .to_sqlite_list(),
+        "4"
+    );
+    b.execute("UPDATE items SET qty=9 WHERE id=1").unwrap();
+    assert_eq!(
+        a.execute("SELECT qty FROM items WHERE id=1")
+            .unwrap()
+            .to_sqlite_list(),
+        "4"
+    );
+    a.execute("COMMIT").unwrap();
+    assert_eq!(
+        a.execute("SELECT qty FROM items WHERE id=1")
+            .unwrap()
+            .to_sqlite_list(),
+        "9"
+    );
+    drop(a);
+    drop(b);
+    db.prepare_for_sqlite3().unwrap();
+    drop(db);
+
+    let out = Command::new("sqlite3")
+        .args(["-init", "/dev/null", "-bail", "-batch"])
+        .arg(&path)
+        .arg("PRAGMA integrity_check; SELECT id,qty FROM items ORDER BY id;")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "ok\n1|9\n2|7\n");
+}
+```
+
+可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。

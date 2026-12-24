@@ -89,7 +89,9 @@ fn insert_recursive(
     depth: usize,
 ) -> Result<InsertOutcome> {
     if depth >= MAX_BTREE_DEPTH {
-        return Err(Error::Corrupt("Table B-Tree exceeded MAX_BTREE_DEPTH on insert".into()));
+        return Err(Error::Corrupt(
+            "Table B-Tree exceeded MAX_BTREE_DEPTH on insert".into(),
+        ));
     }
 
     let page_arc = tx.read_page(page_id)?;
@@ -101,7 +103,11 @@ fn insert_recursive(
                 Vec::with_capacity(view.cell_count() as usize + 1);
             for i in 0..view.cell_count() {
                 let c = TableLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                entries.push((c.rowid, Bytes::copy_from_slice(c.raw_cell), c.first_overflow));
+                entries.push((
+                    c.rowid,
+                    Bytes::copy_from_slice(c.raw_cell),
+                    c.first_overflow,
+                ));
             }
 
             match entries.binary_search_by_key(&rowid, |(r, _, _)| *r) {
@@ -135,8 +141,7 @@ fn insert_recursive(
             }
 
             // Overflowing leaf: partition into `K >= 2` balanced leaf groups!
-            let keyed: Vec<(RowId, Bytes)> =
-                entries.into_iter().map(|(k, b, _)| (k, b)).collect();
+            let keyed: Vec<(RowId, Bytes)> = entries.into_iter().map(|(k, b, _)| (k, b)).collect();
             let groups = partition_table_leaf_cells(&keyed)?;
             let is_root = depth == 0;
             let mut result_pages = Vec::with_capacity(groups.len());
@@ -283,10 +288,7 @@ fn partition_table_leaf_cells(cells: &[(RowId, Bytes)]) -> Result<Vec<Vec<(RowId
             }
         }
         if let Some((split_at, _)) = best_split {
-            return Ok(vec![
-                cells[..split_at].to_vec(),
-                cells[split_at..].to_vec(),
-            ]);
+            return Ok(vec![cells[..split_at].to_vec(), cells[split_at..].to_vec()]);
         }
     }
 
@@ -395,7 +397,9 @@ fn delete_recursive(
     depth: usize,
 ) -> Result<bool> {
     if depth >= MAX_BTREE_DEPTH {
-        return Err(Error::Corrupt("Table B-Tree exceeded MAX_BTREE_DEPTH on delete".into()));
+        return Err(Error::Corrupt(
+            "Table B-Tree exceeded MAX_BTREE_DEPTH on delete".into(),
+        ));
     }
 
     let page_arc = tx.read_page(page_id)?;
@@ -407,7 +411,11 @@ fn delete_recursive(
                 Vec::with_capacity(view.cell_count() as usize);
             for i in 0..view.cell_count() {
                 let c = TableLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                entries.push((c.rowid, Bytes::copy_from_slice(c.raw_cell), c.first_overflow));
+                entries.push((
+                    c.rowid,
+                    Bytes::copy_from_slice(c.raw_cell),
+                    c.first_overflow,
+                ));
             }
             let Ok(pos) = entries.binary_search_by_key(&target, |(r, _, _)| *r) else {
                 return Ok(false);
@@ -727,7 +735,9 @@ fn free_table_btree_recursive(
     depth: usize,
 ) -> Result<()> {
     if depth >= MAX_BTREE_DEPTH {
-        return Err(Error::Corrupt("Table B-Tree cycle during DROP TABLE".into()));
+        return Err(Error::Corrupt(
+            "Table B-Tree cycle during DROP TABLE".into(),
+        ));
     }
     let buf = tx.read_page(page_id)?;
     let view = parse_table_page(page_id, &buf)?;

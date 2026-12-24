@@ -6,7 +6,7 @@ pub type SnapshotId = u64;
 
 /// Active reader Snapshot Registry guaranteeing Checkpoint never overwrites
 /// main-DB base pages still needed by any live `ReadTransaction`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SnapshotRegistry {
     readers: BTreeMap<SnapshotId, FrameNo>,
     next_id: SnapshotId,
@@ -41,5 +41,11 @@ impl SnapshotRegistry {
 
     pub fn len(&self) -> usize {
         self.readers.len()
+    }
+}
+
+impl Default for SnapshotRegistry {
+    fn default() -> Self {
+        Self::new()
     }
 }

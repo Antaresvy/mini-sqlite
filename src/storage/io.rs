@@ -95,9 +95,7 @@ impl FileStorage {
             candidate.push(suffix);
             let sidecar = PathBuf::from(candidate);
             if sidecar.exists() {
-                return Err(Error::ExternalJournalPresent(
-                    sidecar.display().to_string(),
-                ));
+                return Err(Error::ExternalJournalPresent(sidecar.display().to_string()));
             }
         }
         Ok(())
@@ -184,7 +182,10 @@ impl Storage for MemoryStorage {
         let data = self.data.read();
         let start = offset as usize;
         let end = start.checked_add(buf.len()).ok_or_else(|| {
-            Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))
+            Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "offset overflow",
+            ))
         })?;
         if end > data.len() {
             return Err(Error::Io(io::Error::new(
@@ -227,8 +228,12 @@ struct FaultInner {
     durable: Vec<u8>,
     write_count: usize,
     sync_count: usize,
+    read_count: usize,
+    set_len_count: usize,
     fail_on_write: Option<usize>,
     fail_on_sync: Option<usize>,
+    fail_on_read: Option<usize>,
+    fail_on_set_len: Option<usize>,
 }
 
 /// Deterministic fault-injection storage modeling OS page-cache volatility vs durable media.
@@ -261,6 +266,8 @@ impl FaultInjectionStorage {
         g.volatile = g.durable.clone();
         g.fail_on_write = None;
         g.fail_on_sync = None;
+        g.fail_on_read = None;
+        g.fail_on_set_len = None;
     }
 
     /// Persist only `[offset .. offset + persisted_bytes)` from `volatile` into `durable`,
@@ -278,6 +285,8 @@ impl FaultInjectionStorage {
         g.volatile = g.durable.clone();
         g.fail_on_write = None;
         g.fail_on_sync = None;
+        g.fail_on_read = None;
+        g.fail_on_set_len = None;
     }
 
     /// Trigger an `io::Error` on the `nth` (1-based) future `write_at` call.
@@ -294,6 +303,20 @@ impl FaultInjectionStorage {
         g.fail_on_sync = nth;
     }
 
+    /// Trigger an I/O error on the nth future read without changing any bytes.
+    pub fn set_fail_on_read(&self, nth: Option<usize>) {
+        let mut g = self.inner.lock();
+        g.read_count = 0;
+        g.fail_on_read = nth;
+    }
+
+    /// Trigger an I/O error before the nth future file-length change.
+    pub fn set_fail_on_set_len(&self, nth: Option<usize>) {
+        let mut g = self.inner.lock();
+        g.set_len_count = 0;
+        g.fail_on_set_len = nth;
+    }
+
     pub fn durable_bytes(&self) -> Vec<u8> {
         self.inner.lock().durable.clone()
     }
@@ -305,7 +328,11 @@ impl FaultInjectionStorage {
 
 impl Storage for FaultInjectionStorage {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let g = self.inner.lock();
+        let mut g = self.inner.lock();
+        g.read_count += 1;
+        if g.fail_on_read == Some(g.read_count) {
+            return Err(Error::Io(io::Error::other("injected read_at failure")));
+        }
         let start = offset as usize;
         let end = start + buf.len();
         if end > g.volatile.len() {
@@ -348,7 +375,12 @@ impl Storage for FaultInjectionStorage {
     }
 
     fn set_len(&self, len: u64) -> Result<()> {
-        self.inner.lock().volatile.resize(len as usize, 0);
+        let mut g = self.inner.lock();
+        g.set_len_count += 1;
+        if g.fail_on_set_len == Some(g.set_len_count) {
+            return Err(Error::Io(io::Error::other("injected set_len failure")));
+        }
+        g.volatile.resize(len as usize, 0);
         Ok(())
     }
 }

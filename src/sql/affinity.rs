@@ -106,9 +106,7 @@ fn parse_numeric_text_prefix(s: &str) -> Value {
     }
     if saw_digit {
         let prefix = &trimmed[..end];
-        if !saw_dot
-            && let Ok(i) = prefix.parse::<i64>()
-        {
+        if !saw_dot && let Ok(i) = prefix.parse::<i64>() {
             return Value::Integer(i);
         }
         if let Ok(f) = prefix.parse::<f64>() {

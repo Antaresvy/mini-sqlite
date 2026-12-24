@@ -70,7 +70,7 @@ impl Connection {
                     self.db.execute_in_session_tx(handle, stmt)
                 } else {
                     drop(g);
-                    self.db.execute_statement(stmt)
+                    self.db.execute_autocommit_statement(stmt)
                 }
             }
         }

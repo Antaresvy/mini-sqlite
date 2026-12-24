@@ -1,48 +1,675 @@
-# 第 13 章：Binder、类型亲和性、NULL 三值逻辑与精确比较
+# 第 13 章：语义绑定器、三值逻辑与无损类型亲和性
 
-## 13.1 为什么绝不能直接对 `Value` 派生 `PartialEq` 和 `Ord`？
+经过第 11、12 章，任何一段合法 SQL 都已经被解析成了结构化的 AST（`Statement` 与 `Expr`）。但 AST 只是一棵**“盲树”**：
+- 它不知道 `SELECT id, name FROM users` 里的 `users` 表到底存不存在、`id` 是第几列、是不是 `rowid` 别名、它的列亲和性（`TypeAffinity`）是 `INTEGER` 还是 `TEXT`；
+- 它更不知道在运行时执行 `WHERE a = b` 时，为什么在 Rust 里看起来天经地义的 `lhs == rhs` 会把 SQL 语义改得面目全非！
 
-这是新手写 Rust 数据库最隐蔽、最致命的语义陷阱之一。请看下面四条官方 `sqlite3` 实测结果：
+本章是整个 SQL 前端的灵魂，也是区分“玩具 SQL 解释器”与“真正 SQLite 兼容引擎”的分水岭。我们将逐一攻克五大核心模块：
+1. 为什么 Rust 的 `PartialEq` / `Ord` 会彻底破坏 SQL（`src/types/value.rs`）；
+2. Kleene 三值逻辑 `TruthValue` 真值表与 `WHERE` 过滤规则（`src/sql/truth.rs`）；
+3. SQLite 5 步列亲和性推导与比较亲和性转换矩阵（`src/catalog/table.rs`、`src/sql/affinity.rs`）；
+4. 用 `i128` 实现的无损 `cmp_int_real`——彻底修复 `2^53` 精度丢失与 `i64::MAX` 向上舍入陷阱，并严格分离 `eval_sql_comparison` 与 `compare_storage_values`（`src/sql/comparison.rs`、`src/sql/collation.rs`）；
+5. 语义绑定器 `Binder`：多表作用域、`rowid` 别名解析、歧义列拦截与聚合函数校验（`src/sql/binder.rs`）。
 
-```sql
+---
+
+## 13.1 观察官方 `sqlite3`：六个颠覆直觉的 SQL 语义现场
+
+在写任何比较和绑定代码之前，先把下面这 6 条查询丢给官方 `sqlite3`，亲眼看看它的输出：
+
+```bash
+sqlite3 :memory: <<'SQL'
+-- 1. NULL 不等于任何东西，甚至不等于它自己！
+SELECT NULL = NULL, NULL != NULL, NOT (NULL = NULL);
+-- 2. Kleene 三值逻辑的短路吸收律：FALSE AND NULL = 0, TRUE OR NULL = 1
+SELECT (0 AND NULL), (1 AND NULL), (1 OR NULL), (0 OR NULL);
+-- 3. 字面量无亲和性 vs 列有亲和性：1 = '1' 是 0，但 INTEGER 列 v = '1' 是 1！
 CREATE TABLE t(v INTEGER);
-INSERT INTO t VALUES(1);
-SELECT NULL = NULL, 1 = 1.0, 1 = '1', v = '1', 9007199254740993 = 9007199254740992.0 FROM t;
--- 官方 SQLite 输出：NULL|1|0|1|0
+INSERT INTO t VALUES (1);
+SELECT (1 = '1'), (v = '1') FROM t;
+-- 4. 跨类型精确比较：超过 2^53 的整数绝不能强转成 f64！
+SELECT (9007199254740993 = 9007199254740992.0);
+-- 5. i64::MAX 与其 f64 转换值比较：9223372036854775807 < 9223372036854775808.0！
+SELECT (9223372036854775807 < 9223372036854775808.0);
+-- 6. ORDER BY / GROUP BY / 索引里，NULL 却被视为“相等”且排在最前面！
+SELECT v FROM (SELECT NULL AS v UNION ALL SELECT 1 UNION ALL SELECT 'a' UNION ALL SELECT X'01') ORDER BY v;
+SQL
 ```
 
-如果图省事给 `Value` 加上 `#[derive(PartialEq, Ord)]` 并把整数统一 `as f64` 比较，**这五列至少错四列**：
-1. Rust `Null == Null` 返回 `true`，而 SQL 必须返回 `Unknown`（`NULL`）！
-2. Rust `Integer(1) != Real(1.0)` 返回 `false`，而 SQL 返回 `1`！
-3. `1 = '1'`（无亲和性）返回 `0`，而 `v = '1'`（`v` 具有 `INTEGER` 亲和性）返回 `1`！
-4. `9007199254740993_i64 as f64 == 9007199254740992.0_f64` 为 `true`（超过 $2^{53}$ 后丢失精度！），而 SQLite 精确返回 `0`！
+运行结果（`sqlite3 -nullvalue NULL`）：
 
-## 13.2 四场景分离与零损失 `cmp_int_real`
+```text
+NULL|NULL|NULL
+0|NULL|1|NULL
+0|1
+0
+1
+NULL
+1
+a
+(blob 0x01)
+```
 
-我们在 `src/sql/` 中把比较语义彻底拆分为独立模块：
-- **`truth.rs`**：Kleene 三值逻辑 `TruthValue { True, False, Unknown }`（`WHERE`/`ON`/`HAVING` 只在 `is_true()` 时放行）。
-- **`affinity.rs`**：严格实现 SQLite 5 步列类型亲和性转换规则。
-- **`comparison.rs`**：提供无损 `cmp_int_real(i: i64, f: f64) -> Ordering`：
+这短短 6 条查询，暴露了几乎所有初级数据库实现都会踩中的**四大语义地雷**。接下来我们逐一拆解。
+
+---
+
+## 13.2 为什么绝不能用 Rust 的 `PartialEq` / `Ord` 实现 SQL 比较？
+
+在 Rust 中，`#[derive(PartialEq, PartialOrd)]` 似乎触手可及。但只要你给 `enum Value` 实现了面向 SQL 的 `PartialEq` 或 `Ord`，立刻就会陷入三重无法调和的矛盾：
+
+1. **返回类型不对**：Rust 的 `PartialEq::eq(&self, other: &Self) -> bool` 只能返回两值 `bool`（`true` / `false`），根本无法表达 SQL 的第三态 `UNKNOWN`（`NULL`）！如果你为了迁就 `bool` 让 `Value::Null == Value::Null` 返回 `false`，那么 `NOT (NULL = NULL)` 就会被算成 `true`——而 SQL 要求它必须是 `UNKNOWN`！
+2. **上下文缺失**：`1 = '1'` 的结果取决于操作数有没有来自表列的 `TypeAffinity`（无亲和性返回 `FALSE`，有 `INTEGER` 亲和性返回 `TRUE`），而 `PartialEq::eq` 的签名里根本传不进左右操作数的 `Option<TypeAffinity>` 和 `Collation`！
+3. **两套完全不同的比较规则**：
+   - **SQL 表达式比较（`WHERE a = b`）**：遵循三值逻辑（遇 `NULL` 得 `UNKNOWN`）+ 亲和性转换；
+   - **存储级全序比较（B-Tree 索引键、`ORDER BY`、`GROUP BY`、`DISTINCT`）**：必须满足严格全序（Total Ordering），`NULL == NULL` 为 `Ordering::Equal`，且 `NULL < Numeric < Text < Blob`！
+
+因此，打开 `src/types/value.rs`，你会看到一条斩钉截铁的设计注释与构造规范：
 
 ```rust
-pub fn cmp_int_real(i: i64, f: f64) -> Ordering {
-    if f < -9_223_372_036_854_775_808.0 { return Ordering::Greater; }
-    if f >= 9_223_372_036_854_775_808.0 { return Ordering::Less; }
-    let trunc_i = f.trunc() as i128;
-    match (i as i128).cmp(&trunc_i) {
-        Ordering::Less => Ordering::Less,
-        Ordering::Greater => Ordering::Greater,
-        Ordering::Equal => {
-            let fract = f - f.trunc();
-            if fract > 0.0 { Ordering::Less }
-            else if fract < 0.0 { Ordering::Greater }
-            else { Ordering::Equal }
+/// Dynamic runtime value matching SQLite's five storage classes.
+///
+/// Note: SQL comparison semantics (three-valued NULL logic, column type affinity,
+/// and exact `i64` vs `f64` cross-type ordering) are intentionally NOT implemented via
+/// Rust's `PartialEq` or `Ord` traits; see `crate::sql::comparison`.
+#[derive(Debug, Clone)]
+pub enum Value {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Bytes),
+}
+
+impl Value {
+    /// Construct a `Value::Real`, normalizing `NaN` to `Value::Null` per SQLite rules.
+    #[inline]
+    pub fn from_f64(v: f64) -> Self {
+        if v.is_nan() {
+            Self::Null
+        } else if v == 0.0 {
+            // Normalize -0.0 to +0.0 for deterministic binary encoding & hashing.
+            Self::Real(0.0)
+        } else {
+            Self::Real(v)
+        }
+    }
+```
+
+> **🦀 Rust 惯用法与避坑：把 `NaN` 与 `-0.0` 消灭在入口处**
+> IEEE-754 的 `NaN` 和 `-0.0` 是数据库索引排序和哈希分组的噩梦（`NaN != NaN`，而 `-0.0` 与 `+0.0` 位模式不同却数值相等）。SQLite 官方规定任何浮点运算产生 `NaN` 时自动转为 `NULL`。通过强制使用 `Value::from_f64(v)` 构造浮点值，我们在类型入口就把 `NaN` 归一化为 `Value::Null`，把 `-0.0` 归一化为 `+0.0`，让后续所有存储比较与 `total_cmp` 都能享有绝对确定性！而在单元测试或 AST 断言需要检查“两个值是否结构完全一致”时，则显式调用 `Value::bit_identical(&self, other)`。
+
+---
+
+## 13.3 Kleene 三值逻辑：`TruthValue` 真值表
+
+为了彻底杜绝 `bool` 与 SQL 三值逻辑混用，我们在 `src/sql/truth.rs` 中引入专有类型 `TruthValue`：
+
+| `A` | `B` | `NOT A` | `A AND B` | `A OR B` |
+| :---: | :---: | :---: | :---: | :---: |
+| `True` | `True` | `False` | `True` | `True` |
+| `True` | `False` | `False` | `False` | `True` |
+| `True` | `Unknown` | `False` | **`Unknown`** | **`True`** |
+| `False` | `True` | `True` | `False` | `True` |
+| `False` | `False` | `True` | `False` | `False` |
+| `False` | `Unknown` | `True` | **`False`** | **`Unknown`** |
+| `Unknown` | `True` | **`Unknown`** | **`Unknown`** | **`True`** |
+| `Unknown` | `False` | **`Unknown`** | **`False`** | **`Unknown`** |
+| `Unknown` | `Unknown` | **`Unknown`** | **`Unknown`** | **`Unknown`** |
+
+仔细看 `src/sql/truth.rs` 的全部 57 行实现，每个方法都标记为 `const fn`，零运行时开销：
+
+```rust
+/// Kleene three-valued logic (`TRUE`, `FALSE`, `UNKNOWN`) for SQL `NULL` predicate evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruthValue {
+    True,
+    False,
+    Unknown,
+}
+
+impl TruthValue {
+    #[inline]
+    pub const fn from_bool(b: bool) -> Self {
+        if b { Self::True } else { Self::False }
+    }
+
+    /// `WHERE`, `JOIN ON`, and `HAVING` retain a row if and only if the predicate evaluates to `True`.
+    #[inline]
+    pub const fn is_true(self) -> bool {
+        matches!(self, Self::True)
+    }
+
+    #[inline]
+    pub const fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    pub const fn and(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, Self::True) => Self::True,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    pub const fn or(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, Self::False) => Self::False,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Convert SQL predicate result into SQLite scalar expression value (`1`, `0`, or `NULL`).
+    #[inline]
+    pub const fn to_value(self) -> crate::types::Value {
+        match self {
+            Self::True => crate::types::Value::Integer(1),
+            Self::False => crate::types::Value::Integer(0),
+            Self::Unknown => crate::types::Value::Null,
         }
     }
 }
 ```
 
-- **明确区分两个入口**：`eval_sql_comparison()` 服务于 `WHERE`/`ON`/`SELECT` 表达式；`compare_storage_values()`（严格全序 `NULL < Numeric < Text < Blob`）服务于 `ORDER BY`、`GROUP BY` 等价分组与 **Index B-Tree** 键序，保证走索引与全表扫描结果 100% 一致！
+请牢记 `is_true()` 的注释：**`WHERE`、`JOIN ON` 和 `HAVING` 仅在谓词结果为 `TruthValue::True` 时保留该行，`False` 和 `Unknown` 都会被过滤掉！** 但当谓词出现在 `SELECT` 投影列表里（如 `SELECT NULL = NULL;`）时，必须调用 `to_value()` 将 `Unknown` 映射为 `Value::Null`，绝不能提前折叠成 `0`！
 
-> **🔬 动手与 sqlite3 互测**
-> 运行 `cargo test --test review_reference_cases review_case_3`，精确断言输出 `NULL|1|0|1|0`。本章对应 Git Tag：`ch13-binder-3vl`。
+---
+
+## 13.4 SQLite 5 步 `TypeAffinity` 与比较亲和性转换矩阵
+
+SQLite 采用独特的**动态类型（值有类型，列只有“亲和性”建议）**。列声明类型字符串到 5 种 `TypeAffinity` 的映射遵循官方著名的 **5 步子串匹配规则**（`src/catalog/table.rs`）：
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeAffinity {
+    Integer,
+    Text,
+    Blob,
+    Real,
+    Numeric,
+}
+
+impl TypeAffinity {
+    /// Determine column affinity from declared SQL type string per SQLite's exact 5-step rule.
+    pub fn from_declared_type(declared: &str) -> Self {
+        let trimmed = declared.trim();
+        if trimmed.is_empty() {
+            return Self::Blob;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.contains("INT") {
+            Self::Integer
+        } else if upper.contains("CHAR") || upper.contains("CLOB") || upper.contains("TEXT") {
+            Self::Text
+        } else if upper.contains("BLOB") {
+            Self::Blob
+        } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
+            Self::Real
+        } else {
+            Self::Numeric
+        }
+    }
+}
+```
+
+举几个有趣的例子验证这 5 条规则：`VARCHAR(255)` 含 `"CHAR"` → `Text`；`POINT` 含 `"INT"` → `Integer`；`FLOATING POINT` 因为第 1 步先匹配 `"INT"` → 竟然是 **`Integer`**（官方 SQLite 确实如此！）；`DECIMAL(10,2)` 和 `BOOLEAN` 前 4 步均不命中 → `Numeric`。
+
+当向某列插入值或在比较表达式中施加亲和性时，`src/sql/affinity.rs` 中的 `apply_affinity` 执行**无损优先转换**（转换失败时原样保留原值，绝不报错也绝不静默截断）：
+
+```rust
+pub fn apply_affinity(val: &Value, affinity: TypeAffinity) -> Value {
+    match affinity {
+        TypeAffinity::Blob => val.clone(),
+
+        TypeAffinity::Text => match val {
+            Value::Null | Value::Text(_) | Value::Blob(_) => val.clone(),
+            Value::Integer(i) => Value::Text(i.to_string()),
+            Value::Real(_) => Value::Text(val.format_sqlite_text()),
+        },
+
+        TypeAffinity::Numeric | TypeAffinity::Integer => match val {
+            Value::Integer(_) | Value::Null | Value::Blob(_) => val.clone(),
+            Value::Real(f) => real_to_exact_int_if_whole(*f).unwrap_or_else(|| Value::from_f64(*f)),
+            Value::Text(s) => parse_numeric_text(s).unwrap_or_else(|| val.clone()),
+        },
+
+        TypeAffinity::Real => match val {
+            Value::Null | Value::Blob(_) | Value::Real(_) => val.clone(),
+            Value::Integer(i) => Value::from_f64(*i as f64),
+            Value::Text(s) => match parse_numeric_text(s) {
+                Some(Value::Integer(i)) => Value::from_f64(i as f64),
+                Some(Value::Real(f)) => Value::from_f64(f),
+                _ => val.clone(),
+            },
+        },
+    }
+}
+```
+
+这里暗藏两个 Rust 独有的细节陷阱，我们在 `real_to_exact_int_if_whole` 和 `parse_numeric_text` 中都做了严密防护：
+1. **`2^63_f64` 溢出陷阱**：`i64::MAX` 是 $2^{63} - 1 = 9223372036854775807$，但 `9_223_372_036_854_775_808.0`（即 $2^{63}$）是能被 `f64` 精确表示的整数，却**超出了 `i64` 上界**！如果直接 `f as i64`，Rust 饱和转换会静默变成 `i64::MAX` 造成数值失真！因此我们用半开区间 `(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)` 严格判定。
+2. **Rust `f64::from_str` 接受 `"inf"` / `"nan"`**：SQLite 不认为字符串 `'inf'`、`'infinity'` 或 `'nan'` 是数字！如果 `INSERT INTO t(num_col) VALUES ('nan')`，SQLite 必须原样存成文本 `'nan'`，不能转成浮点 `NaN`。因此 `parse_numeric_text` 主动拒绝包含字母 `'i'` / `'n'` 的字符串。
+
+### 比较表达式亲和性转换矩阵
+
+在二元比较 `lhs <op> rhs` 中，并不是无脑对两边都施加亲和性，而是遵循 SQLite 官方文档的对称三规则（`apply_comparison_affinities`）：
+
+| 左操作数亲和性 `lhs_aff` | 右操作数亲和性 `rhs_aff` | 施加的转换动作 | 典型案例 |
+| :--- | :--- | :--- | :--- |
+| `INTEGER` / `REAL` / `NUMERIC` | `None` / `TEXT` / `BLOB` | 对 `rhs` 施加 `lhs_aff` | `v_int = '1'` → `'1'` 转为 `1` → **`TRUE`** |
+| `None` / `TEXT` / `BLOB` | `INTEGER` / `REAL` / `NUMERIC` | 对 `lhs` 施加 `rhs_aff` | `'1' = v_int` → `'1'` 转为 `1` → **`TRUE`** |
+| `TEXT` | `None` | 对 `rhs` 施加 `Text` | `v_text = 1` → `1` 转为 `'1'` → **`TRUE`** |
+| `None` | `TEXT` | 对 `lhs` 施加 `Text` | `1 = v_text` → `1` 转为 `'1'` → **`TRUE`** |
+| 其余所有组合（含 `None` vs `None`） | 其余所有组合 | **不转换**，直接按存储类比较 | 字面量 `1 = '1'` → `Integer < Text` → **`FALSE`** |
+
+---
+
+## 13.5 终极精度攻防：用 `i128` 实现无损 `cmp_int_real`
+
+现在来到本章最精彩的一段数学与底层代码。如何比较一个 `i64` 整数 `i` 和一个 IEEE-754 `f64` 浮点数 `f`？
+
+**反例（90% 初学者写的错误代码）**：
+```rust
+// ❌ 严重错误！i as f64 在 |i| > 2^53 时会丢失低位精度！
+fn bad_cmp_int_real(i: i64, f: f64) -> Ordering {
+    (i as f64).total_cmp(&f)
+}
+```
+
+为什么这段代码是灾难性的？因为 IEEE-754 双精度浮点数 `f64` 只有 **53 位有效尾数（mantissa）**：
+- `9_007_199_254_740_993_i64`（即 $2^{53} + 1$）在强转为 `f64` 时，最低位被舍入成了 `9_007_199_254_740_992.0`（即 $2^{53}$），于是 `bad_cmp_int_real` 会把两个明显不等的数判为 `Ordering::Equal`！
+- `i64::MAX`（$2^{63} - 1$）强转为 `f64` 时，会**向上舍入**成 $2^{63} = 9223372036854775808.0$，于是 `i64::MAX` 与 `i64::MAX as f64` 明明前者更小，却被错判为相等！
+
+怎么做到 **100% 数学精确、零精度损失、且代码不到 30 行**？利用 Rust 原生的 **`i128`**！
+
+观察以下事实：
+1. 若 `f < -2^63`（`-9_223_372_036_854_775_808.0`），任何 `i64` 都严格大于 `f` → `Ordering::Greater`；
+2. 若 `f >= 2^63`（`9_223_372_036_854_775_808.0`），任何 `i64` 都严格小于 `f` → `Ordering::Less`；
+3. 当 `-2^63 <= f < 2^63` 时，`f.trunc()` 一定是一个落在 `[-2^63, 2^63)` 内的精确数学整数——因为 `f64` 的每一个有限值都是二进制有理数 $m \cdot 2^e$，截断小数部分后的整数值可以**无损地精确转换为 `i128`**！
+4. 把 `i as i128` 与 `f.trunc() as i128` 做精确整数比较；只有两者相等时，再看余下的纯小数 `fract = f - f.trunc()` 的正负号（`> 0.0` 说明 `i < f`，`< 0.0` 说明 `i > f`，`== 0.0` 才真正相等）！
+
+来看 `src/sql/comparison.rs` 的真实实现：
+
+```rust
+/// Lossless comparison between signed 64-bit integer `i` and IEEE-754 `f64` `f`.
+///
+/// Crucially avoids `i as f64`, which loses precision for `|i| > 2^53`
+/// (e.g. `9007199254740993_i64` vs `9007199254740992.0_f64` MUST return `Ordering::Greater`!).
+pub fn cmp_int_real(i: i64, f: f64) -> Ordering {
+    if f.is_nan() {
+        // Note: NaN is normalized to Value::Null on Value construction; if ever passed raw, treat < Integer.
+        return Ordering::Greater;
+    }
+    if f < -9_223_372_036_854_775_808.0 {
+        return Ordering::Greater;
+    }
+    if f >= 9_223_372_036_854_775_808.0 {
+        return Ordering::Less;
+    }
+
+    // Now `-2^63 <= f < 2^63`. `f.trunc()` is an exact mathematical integer representable in `i128`!
+    let trunc_i = f.trunc() as i128;
+    let lhs_i = i as i128;
+    match lhs_i.cmp(&trunc_i) {
+        Ordering::Less => Ordering::Less,
+        Ordering::Greater => Ordering::Greater,
+        Ordering::Equal => {
+            let fract = f - f.trunc();
+            if fract > 0.0 {
+                Ordering::Less
+            } else if fract < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+    }
+}
+```
+
+### 严格分离两套比较函数：`compare_storage_values` vs `eval_sql_comparison`
+
+有了无损 `cmp_int_real` 和 `Collation::Binary`（按 UTF-8 字节序 `a.as_bytes().cmp(b.as_bytes())` 比较），我们就可以在 `src/sql/comparison.rs` 中将两套语义彻底分离：
+
+```rust
+/// Total storage-class ordering required by SQLite B-Tree index keys, `ORDER BY`, and `GROUP BY`:
+/// `NULL < Numeric (exact Integer/Real mixed order) < Text (Collation) < Blob`.
+pub fn compare_storage_values(lhs: &Value, rhs: &Value, collation: Collation) -> Ordering {
+    match (lhs, rhs) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Less,
+        (_, Value::Null) => Ordering::Greater,
+
+        (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
+        (Value::Real(a), Value::Real(b)) => a.total_cmp(b),
+        (Value::Integer(i), Value::Real(f)) => cmp_int_real(*i, *f),
+        (Value::Real(f), Value::Integer(i)) => cmp_int_real(*i, *f).reverse(),
+
+        (Value::Integer(_) | Value::Real(_), Value::Text(_) | Value::Blob(_)) => Ordering::Less,
+        (Value::Text(_) | Value::Blob(_), Value::Integer(_) | Value::Real(_)) => Ordering::Greater,
+
+        (Value::Text(a), Value::Text(b)) => collation.compare_str(a, b),
+        (Value::Text(_), Value::Blob(_)) => Ordering::Less,
+        (Value::Blob(_), Value::Text(_)) => Ordering::Greater,
+
+        (Value::Blob(a), Value::Blob(b)) => a.as_ref().cmp(b.as_ref()),
+    }
+}
+
+/// Evaluate a SQL comparison expression (`=`, `!=`, `<`, `<=`, `>`, `>=`) under SQLite's
+/// three-valued NULL semantics and operand affinity coercion rules.
+pub fn eval_sql_comparison(
+    op: CmpOp,
+    lhs: &Value,
+    lhs_affinity: Option<TypeAffinity>,
+    rhs: &Value,
+    rhs_affinity: Option<TypeAffinity>,
+    collation: Collation,
+) -> TruthValue {
+    if lhs.is_null() || rhs.is_null() {
+        return TruthValue::Unknown;
+    }
+
+    let (coerced_l, coerced_r) =
+        apply_comparison_affinities(lhs, lhs_affinity, rhs, rhs_affinity);
+    let ord = compare_storage_values(&coerced_l, &coerced_r, collation);
+
+    let matched = match op {
+        CmpOp::Eq => ord == Ordering::Equal,
+        CmpOp::Ne => ord != Ordering::Equal,
+        CmpOp::Lt => ord == Ordering::Less,
+        CmpOp::Le => ord != Ordering::Greater,
+        CmpOp::Gt => ord == Ordering::Greater,
+        CmpOp::Ge => ord != Ordering::Less,
+    };
+    TruthValue::from_bool(matched)
+}
+```
+
+此外，针对二级索引的复合键 `[col_0, ..., col_{k-1}, rowid]`，`compare_index_key_slices` 逐列调用 `compare_storage_values`，并对声明了 `SortOrder::Desc` 的列取 `.reverse()`，而末尾的 `rowid` 决胜列默认按 `ASC` 排列——这与官方 SQLite Index B-Tree 的物理排序完全一致。
+
+> **💡 SQLite 内核揭秘：为什么 B-Tree 索引的 `compare_storage_values` 不受 `NULL != NULL` 影响？**
+> B-Tree 要求键之间存在数学上的**严格全序（反自反、反对称、传递）**，否则二分查找和范围扫描就会失效。因此 SQLite 在索引与 `ORDER BY` 中把 `NULL` 统一排在所有非空值之前，且在索引键比较时视两个 `NULL` 相等（以便按末尾 `rowid` 决胜唯一性）；而在 `UNIQUE` 索引约束检查时，再由上层特殊放行多个 `NULL` 值（SQL 标准允许 `UNIQUE` 列出现多个 `NULL`）。
+
+---
+
+## 13.6 语义绑定器 `Binder`：作用域、`rowid` 别名与聚合校验
+
+现在我们把目录元数据（`Catalog`）和未绑定的 `SelectStmt` 连接起来，产出带有完整类型亲和性与列偏移坐标的 `BoundSelect`（`src/sql/binder.rs`）。
+
+### 从“按名字找列”到“按 `(scope_idx, col_idx)` 索引列”
+
+如果把未绑定的 `Expr::Column { table: Some("u"), name: "age" }` 直接交给执行引擎，每扫描 100 万行都要做 100 万次哈希表/字符串查找！`Binder` 在编译期一次性完成所有名称解析，把列引用替换成紧凑的整数坐标 `BoundColumnRef`：
+
+```rust
+/// A bound table instance inside a query scope (`FROM` + `JOIN`s).
+#[derive(Debug, Clone)]
+pub struct BoundTable {
+    pub scope_idx: usize,
+    pub meta: TableMeta,
+    pub alias: String,
+}
+
+/// Column reference resolved to a concrete `(scope_idx, col_idx)` tuple, carrying its `TypeAffinity`.
+#[derive(Debug, Clone)]
+pub struct BoundColumnRef {
+    pub scope_idx: usize,
+    pub col_idx: usize,
+    pub is_rowid_alias: bool,
+    pub affinity: TypeAffinity,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum BoundExpr {
+    Literal(Value),
+    Column(BoundColumnRef),
+    Unary { op: UnaryOp, expr: Box<BoundExpr> },
+    Binary { left: Box<BoundExpr>, op: BinaryOp, right: Box<BoundExpr> },
+    IsNull { expr: Box<BoundExpr>, negated: bool },
+    AggCall { func: AggFuncKind, wildcard: bool, arg: Option<Box<BoundExpr>> },
+}
+
+impl BoundExpr {
+    pub fn affinity(&self) -> Option<TypeAffinity> {
+        match self {
+            Self::Column(c) => Some(c.affinity),
+            _ => None,
+        }
+    }
+}
+```
+
+留意 `BoundExpr::affinity()` 这个 5 行方法：它精准还原了 SQLite 的表达式亲和性规则——**只有直接的列引用（`BoundExpr::Column(c)`）携带列的 `TypeAffinity`，而字面量或复合算术表达式的亲和性为 `None`**！这就是为什么 `WHERE v = '1'` 会触发转换，而 `WHERE (v + 0) = '1'` 或 `WHERE 1 = '1'` 不会触发文本转数字！
+
+### `bind_expr` 与 `rowid` 隐式列解析
+
+来看 `src/sql/binder.rs` 中最核心的列解析与作用域消歧逻辑：
+
+```rust
+pub fn bind_expr(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
+    match expr {
+        Expr::Literal(v) => Ok(BoundExpr::Literal(v.clone())),
+        Expr::Column { table, name } => {
+            if let Some(tname) = table {
+                let bt = tables
+                    .iter()
+                    .find(|t| {
+                        t.alias.eq_ignore_ascii_case(tname)
+                            || t.meta.name.eq_ignore_ascii_case(tname)
+                    })
+                    .ok_or_else(|| Error::Schema(format!("no such table/alias: {tname}")))?;
+                resolve_column_in_table(bt, name)
+            } else {
+                let mut matches = Vec::new();
+                for bt in tables {
+                    if let Ok(bound) = resolve_column_in_table(bt, name) {
+                        matches.push(bound);
+                    }
+                }
+                match matches.len() {
+                    0 => Err(Error::Schema(format!("no such column: {name}"))),
+                    1 => Ok(matches.into_iter().next().unwrap()),
+                    _ => Err(Error::Schema(format!("ambiguous column name: {name}"))),
+                }
+            }
+        }
+        Expr::Unary { op, expr } => Ok(BoundExpr::Unary {
+            op: *op,
+            expr: Box::new(bind_expr(tables, expr)?),
+        }),
+        Expr::Binary { left, op, right } => Ok(BoundExpr::Binary {
+            left: Box::new(bind_expr(tables, left)?),
+            op: *op,
+            right: Box::new(bind_expr(tables, right)?),
+        }),
+        Expr::IsNull { expr, negated } => Ok(BoundExpr::IsNull {
+            expr: Box::new(bind_expr(tables, expr)?),
+            negated: *negated,
+        }),
+        Expr::FuncCall { name, wildcard, args, .. } => {
+            let func = AggFuncKind::from_name(name)
+                .ok_or_else(|| Error::Execution(format!("unknown SQL function: {name}")))?;
+            if *wildcard {
+                if func != AggFuncKind::Count {
+                    return Err(Error::Execution(format!(
+                        "wildcard '*' only allowed with COUNT(*), not {name}(*)"
+                    )));
+                }
+                return Ok(BoundExpr::AggCall { func, wildcard: true, arg: None });
+            }
+            if args.len() != 1 {
+                return Err(Error::Execution(format!(
+                    "{name}() expects 1 argument, got {}",
+                    args.len()
+                )));
+            }
+            Ok(BoundExpr::AggCall {
+                func,
+                wildcard: false,
+                arg: Some(Box::new(bind_expr(tables, &args[0])?)),
+            })
+        }
+    }
+}
+
+fn resolve_column_in_table(bt: &BoundTable, col_name: &str) -> Result<BoundExpr> {
+    if let Some((ci, col)) = bt.meta.find_column(col_name) {
+        return Ok(BoundExpr::Column(BoundColumnRef {
+            scope_idx: bt.scope_idx,
+            col_idx: ci,
+            is_rowid_alias: col.is_rowid_alias,
+            affinity: col.affinity,
+            display_name: col.name.clone(),
+        }));
+    }
+    if col_name.eq_ignore_ascii_case("rowid") {
+        return Ok(BoundExpr::Column(BoundColumnRef {
+            scope_idx: bt.scope_idx,
+            col_idx: usize::MAX,
+            is_rowid_alias: true,
+            affinity: TypeAffinity::Integer,
+            display_name: "rowid".into(),
+        }));
+    }
+    Err(Error::Schema(format!("no such column: {}.{}", bt.alias, col_name)))
+}
+```
+
+注意 `resolve_column_in_table` 中对 `rowid` 的精妙处理：
+1. **用户显式列优先**：先调用 `bt.meta.find_column(col_name)`。如果表本身就定义了一个叫 `rowid` 的普通列，优先绑定到该真实列；如果表定义了 `id INTEGER PRIMARY KEY`，它的 `col.is_rowid_alias` 为 `true`，后续执行器看到这个标志就会直接发出 VDBE 的 `Rowid` 指令，而不是去解码 Record 里的占位 `NULL`！
+2. **隐式 `rowid` 兜底**：如果表里没有叫 `rowid` 的列，但用户查询了 `SELECT rowid, name FROM users`，我们绑定到一个特殊的 `BoundColumnRef { col_idx: usize::MAX, is_rowid_alias: true, affinity: TypeAffinity::Integer, .. }`，同样让执行器直接读取 B-Tree 的 `rowid`！
+3. **多表歧义拦截**：在 `FROM users u JOIN orders o ON u.id = o.user_id` 中，如果用户直接写无限定符的 `SELECT id`，`matches.len() == 2` 会立刻抛出 `Error::Schema("ambiguous column name: id")`。
+
+---
+
+## 13.7 自动化单元测试：锁定全部边界用例
+
+在 `src/sql/comparison.rs` 底部，我们用 `verify_review_cases_sql_comparisons_and_2_pow_53_precision` 永久锁死了本章全部 5 个高危语义边界：
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_review_cases_sql_comparisons_and_2_pow_53_precision() {
+        // 1. NULL = NULL -> Unknown (SQL NULL)
+        assert_eq!(
+            eval_sql_comparison(CmpOp::Eq, &Value::Null, None, &Value::Null, None, Collation::Binary),
+            TruthValue::Unknown
+        );
+
+        // 2. 1 = 1.0 -> True
+        assert_eq!(
+            eval_sql_comparison(CmpOp::Eq, &Value::Integer(1), None, &Value::Real(1.0), None, Collation::Binary),
+            TruthValue::True
+        );
+
+        // 3. Literal 1 = '1' (no affinity) -> False
+        assert_eq!(
+            eval_sql_comparison(CmpOp::Eq, &Value::Integer(1), None, &Value::Text("1".into()), None, Collation::Binary),
+            TruthValue::False
+        );
+
+        // 4. Column `v INTEGER` with value 1: `v = '1'` -> True!
+        assert_eq!(
+            eval_sql_comparison(
+                CmpOp::Eq,
+                &Value::Integer(1),
+                Some(TypeAffinity::Integer),
+                &Value::Text("1".into()),
+                None,
+                Collation::Binary
+            ),
+            TruthValue::True
+        );
+
+        // 5. Precision test: 9007199254740993 = 9007199254740992.0 -> False!
+        assert_eq!(
+            eval_sql_comparison(
+                CmpOp::Eq,
+                &Value::Integer(9_007_199_254_740_993),
+                None,
+                &Value::Real(9_007_199_254_740_992.0),
+                None,
+                Collation::Binary
+            ),
+            TruthValue::False
+        );
+        assert_eq!(
+            cmp_int_real(i64::MAX, i64::MAX as f64),
+            Ordering::Less,
+            "i64::MAX as f64 rounds up to 2^63, so i64::MAX < (i64::MAX as f64)"
+        );
+    }
+}
+```
+
+> **🔬 动手与 sqlite3 互测：验证三值逻辑、亲和性与 `2^53` 精度**
+> 运行单元测试并与本机 `sqlite3` 对比：
+> ```bash
+> cargo test --lib sql::comparison::tests::verify_review_cases_sql_comparisons_and_2_pow_53_precision
+> rm -f /tmp/sem_test.db
+> cargo run --quiet -- /tmp/sem_test.db "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1);"
+> cargo run --quiet -- /tmp/sem_test.db "SELECT NULL = NULL, (0 AND NULL), (1 OR NULL), (1 = '1'), (v = '1'), (9007199254740993 = 9007199254740992.0) FROM t;"
+> sqlite3 -nullvalue NULL /tmp/sem_test.db "SELECT NULL = NULL, (0 AND NULL), (1 OR NULL), (1 = '1'), (v = '1'), (9007199254740993 = 9007199254740992.0) FROM t;"
+> ```
+> 两端输出严格一致：`NULL|0|1|0|1|0`！
+
+---
+
+## 13.8 本章小结与延伸思考
+
+本章对应仓库初版历史 Git Tag：**`ch13-binder-3vl`**。至此，整个 **第三篇（M3 SQL 前端与语义层）** 全部竣工：
+- 我们用 `TruthValue` 彻底替代了 `bool`，实现了 Kleene 三值逻辑；
+- 实现了 SQLite 5 步 `TypeAffinity` 与比较亲和性对称矩阵，修复了 `2^63` 溢出与 `'nan'`/`'inf'` 解析陷阱；
+- 用 `i128` 写出了无损的 `cmp_int_real`，并清晰分离了三值逻辑表达式比较 `eval_sql_comparison` 与 B-Tree 全序比较 `compare_storage_values`；
+- 完成了 `Binder`，将未绑定 AST 转化为携带 `(scope_idx, col_idx, is_rowid_alias, affinity)` 的强类型 `BoundSelect`。
+
+从第 14 章起，我们将进入令人振奋的**第四篇：VDBE 字节码虚拟机与查询执行引擎**，让这些绑定好的查询真正跑在我们的寄存器虚拟机和 B+Tree 存储引擎之上！
+
+### 延伸练习
+
+1. **支持 `NOCASE` 排序规则**：在 `src/sql/collation.rs` 中为 `Collation` 增加 `NoCase` 变体，按 SQLite 规范实现 ASCII 大小写不敏感比较（注意：SQLite 内置的 `NOCASE` 只折叠 ASCII 字母 `A-Z`，不折叠 Unicode 非 ASCII 字母！），并验证 `compare_storage_values` 和 `compare_index_key_slices` 自动透传该排序规则。
+2. **支持 `SELECT` 别名在 `ORDER BY` 中引用**：目前 `bind_select` 仅在表作用域 `tables` 中解析 `ORDER BY` 表达式。尝试扩展 `bind_select`，使 `SELECT a + b AS total FROM t ORDER BY total DESC;` 也能正确绑定到投影列的表达式。
+3. **思考题**：SQLite 中 `SELECT '10' < 2;` 与 `SELECT '10' < '2';` 各自返回什么？为什么当列 `c` 声明为 `TEXT` 且存有 `'10'` 时，`WHERE c < 2` 和 `WHERE '10' < 2` 的结果竟然相反？用本章的比较亲和性转换矩阵推演一遍，再用官方 `sqlite3` 验证你的推演！
+
+## 阶段源码实验（v2）
+
+以下是从**独立的教学源码标签 `v2-ch13-binder-3vl`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+
+```bash
+git switch --detach v2-ch13-binder-3vl
+cargo test --offline --locked --test chapter_13
+```
+
+文件 `tests/chapter_13.rs`：
+
+```rust
+use mini_sqlite::sql::{TruthValue, cmp_int_real};
+use std::cmp::Ordering;
+#[test]
+fn null_logic_and_exact_comparison() {
+    assert_eq!(
+        TruthValue::Unknown.and(TruthValue::False),
+        TruthValue::False
+    );
+    assert_eq!(TruthValue::Unknown.or(TruthValue::True), TruthValue::True);
+    assert!(!TruthValue::Unknown.is_true());
+    assert_eq!(
+        cmp_int_real(9007199254740993, 9007199254740992.0),
+        Ordering::Greater
+    );
+}
+```
+
+可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。

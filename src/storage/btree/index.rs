@@ -419,15 +419,7 @@ pub fn index_btree_insert(
     let encoded_payload = encode_record(&full_key)?;
     let new_leaf_body = encode_index_leaf_cell(tx, &encoded_payload)?;
 
-    match index_insert_recursive(
-        tx,
-        root_page,
-        &full_key,
-        &new_leaf_body,
-        orders,
-        unique,
-        0,
-    )? {
+    match index_insert_recursive(tx, root_page, &full_key, &new_leaf_body, orders, unique, 0)? {
         IndexInsertOutcome::FitInPlace => Ok(()),
         IndexInsertOutcome::Split(split) => {
             let int_cells: Vec<Bytes> = split
@@ -459,7 +451,9 @@ fn index_insert_recursive(
     depth: usize,
 ) -> Result<IndexInsertOutcome> {
     if depth >= MAX_BTREE_DEPTH {
-        return Err(Error::Corrupt("Index B-Tree depth exceeded on insert".into()));
+        return Err(Error::Corrupt(
+            "Index B-Tree depth exceeded on insert".into(),
+        ));
     }
 
     let page_arc = tx.read_page(page_id)?;
@@ -490,7 +484,9 @@ fn index_insert_recursive(
                         Collation::Binary,
                     ) == Ordering::Equal
                 {
-                    return Err(Error::Constraint("UNIQUE constraint failed on index".into()));
+                    return Err(Error::Constraint(
+                        "UNIQUE constraint failed on index".into(),
+                    ));
                 }
             }
             if pos > 0 && unique {
@@ -504,7 +500,9 @@ fn index_insert_recursive(
                         Collation::Binary,
                     ) == Ordering::Equal
                 {
-                    return Err(Error::Constraint("UNIQUE constraint failed on index".into()));
+                    return Err(Error::Constraint(
+                        "UNIQUE constraint failed on index".into(),
+                    ));
                 }
             }
 
@@ -575,7 +573,9 @@ fn index_insert_recursive(
                         Collation::Binary,
                     ) == Ordering::Equal
                 {
-                    return Err(Error::Constraint("UNIQUE constraint failed on index".into()));
+                    return Err(Error::Constraint(
+                        "UNIQUE constraint failed on index".into(),
+                    ));
                 }
             }
 
@@ -621,7 +621,11 @@ fn index_insert_recursive(
                     let r_bodies = &leaf_bodies[mid + 1..];
                     let r_ch = &children[mid + 1..];
 
-                    let l_pid = if !is_root { page_id } else { allocate_page(tx)? };
+                    let l_pid = if !is_root {
+                        page_id
+                    } else {
+                        allocate_page(tx)?
+                    };
                     let r_pid = allocate_page(tx)?;
 
                     let l_cells: Vec<Bytes> = l_ch[..l_bodies.len()]
@@ -772,7 +776,9 @@ fn index_delete_recursive(
     depth: usize,
 ) -> Result<bool> {
     if depth >= MAX_BTREE_DEPTH {
-        return Err(Error::Corrupt("Index B-Tree depth exceeded on delete".into()));
+        return Err(Error::Corrupt(
+            "Index B-Tree depth exceeded on delete".into(),
+        ));
     }
     let page_arc = tx.read_page(page_id)?;
     let view = parse_index_page(page_id, &page_arc)?;
@@ -784,10 +790,15 @@ fn index_delete_recursive(
                 let c = IndexLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
                 let payload = c.read_full_payload(tx)?;
                 let decoded = decode_record(&payload)?;
-                entries.push((decoded, Bytes::copy_from_slice(c.raw_cell), c.first_overflow));
+                entries.push((
+                    decoded,
+                    Bytes::copy_from_slice(c.raw_cell),
+                    c.first_overflow,
+                ));
             }
             let Some(pos) = entries.iter().position(|(k, _, _)| {
-                compare_index_key_slices(k, target_key, orders, Collation::Binary) == Ordering::Equal
+                compare_index_key_slices(k, target_key, orders, Collation::Binary)
+                    == Ordering::Equal
             }) else {
                 return Ok(false);
             };
@@ -831,7 +842,8 @@ fn index_delete_recursive(
             {
                 // Target lives directly inside THIS `0x02` interior node!
                 // Replace with rightmost predecessor from `children[idx]`.
-                let Some((pred_body, _pred_key)) = pop_rightmost_entry(tx, children[idx], depth + 1)?
+                let Some((pred_body, _pred_key)) =
+                    pop_rightmost_entry(tx, children[idx], depth + 1)?
                 else {
                     return Ok(false);
                 };
@@ -868,7 +880,9 @@ fn pop_rightmost_entry(
     depth: usize,
 ) -> Result<Option<(Bytes, Vec<Value>)>> {
     if depth >= MAX_BTREE_DEPTH {
-        return Err(Error::Corrupt("Index B-Tree cycle in pop_rightmost_entry".into()));
+        return Err(Error::Corrupt(
+            "Index B-Tree cycle in pop_rightmost_entry".into(),
+        ));
     }
     let page_arc = tx.read_page(page_id)?;
     let view = parse_index_page(page_id, &page_arc)?;
@@ -990,7 +1004,14 @@ mod tests {
               INSERT INTO b SELECT i FROM seq;
             CREATE INDEX ix_b ON b(v);
         ";
-        assert!(Command::new("sqlite3").arg(tmp.path()).arg(sql).status().unwrap().success());
+        assert!(
+            Command::new("sqlite3")
+                .arg(tmp.path())
+                .arg(sql)
+                .status()
+                .unwrap()
+                .success()
+        );
 
         let pager = Pager::open(Arc::new(FileStorage::open_main_db(tmp.path()).unwrap())).unwrap();
         let catalog = Catalog::load(&pager).unwrap();
@@ -1008,7 +1029,10 @@ mod tests {
         //    and in-order scan MUST return ALL 1000 entries without dropping interior keys!
         let ix_b = catalog.indexes.iter().find(|i| i.name == "ix_b").unwrap();
         let (leaf, interior) = count_index_cells_by_level(&pager, ix_b.root_page).unwrap();
-        assert!(interior > 0, "expected interior keys in ix_b, got leaf={leaf}, interior={interior}");
+        assert!(
+            interior > 0,
+            "expected interior keys in ix_b, got leaf={leaf}, interior={interior}"
+        );
         assert_eq!(leaf + interior, 1000);
 
         let entries_b = scan_index_all(&pager, ix_b.root_page, &[SortOrder::Asc]).unwrap();

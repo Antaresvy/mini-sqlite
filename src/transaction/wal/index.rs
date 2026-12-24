@@ -29,7 +29,11 @@ impl WalIndex {
     pub fn lookup(&self, page_id: PageId, read_mark: FrameNo) -> Option<FrameEntry> {
         let entries = self.pages.get(&page_id)?;
         let pos = entries.partition_point(|e| e.frame_no <= read_mark);
-        if pos == 0 { None } else { Some(entries[pos - 1]) }
+        if pos == 0 {
+            None
+        } else {
+            Some(entries[pos - 1])
+        }
     }
 
     /// Collect the latest frame per page in `(after_frame ..= up_to_frame]` for Checkpoint writeback.

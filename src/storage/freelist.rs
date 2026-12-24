@@ -23,18 +23,9 @@ pub fn allocate_page(tx: &mut impl PageWriter) -> Result<PageId> {
     }
 
     let trunk_arc = tx.read_page(trunk_id)?;
-    let next_trunk = PageId::from_be_bytes_opt([
-        trunk_arc[0],
-        trunk_arc[1],
-        trunk_arc[2],
-        trunk_arc[3],
-    ]);
-    let leaf_count = u32::from_be_bytes([
-        trunk_arc[4],
-        trunk_arc[5],
-        trunk_arc[6],
-        trunk_arc[7],
-    ]);
+    let next_trunk =
+        PageId::from_be_bytes_opt([trunk_arc[0], trunk_arc[1], trunk_arc[2], trunk_arc[3]]);
+    let leaf_count = u32::from_be_bytes([trunk_arc[4], trunk_arc[5], trunk_arc[6], trunk_arc[7]]);
 
     let max_leaves = (PAGE_SIZE - 8) / 4;
     if (leaf_count as usize) > max_leaves {
@@ -82,12 +73,8 @@ pub fn free_page(tx: &mut impl PageWriter, page_id: PageId) -> Result<()> {
 
     if let Some(trunk_id) = tx.header().first_freelist_trunk {
         let trunk_arc = tx.read_page(trunk_id)?;
-        let leaf_count = u32::from_be_bytes([
-            trunk_arc[4],
-            trunk_arc[5],
-            trunk_arc[6],
-            trunk_arc[7],
-        ]);
+        let leaf_count =
+            u32::from_be_bytes([trunk_arc[4], trunk_arc[5], trunk_arc[6], trunk_arc[7]]);
         if (leaf_count as usize) < MAX_FREELIST_LEAVES_PER_TRUNK {
             let mut updated_trunk: PageBuf = *trunk_arc;
             let slot_offset = 8 + (leaf_count as usize) * 4;

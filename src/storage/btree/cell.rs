@@ -42,12 +42,8 @@ impl<'a> TableLeafCellRef<'a> {
         let local_payload = &slice[hdr_len..hdr_len + local_len];
         let first_overflow = if has_overflow {
             let off = hdr_len + local_len;
-            let raw = u32::from_be_bytes([
-                slice[off],
-                slice[off + 1],
-                slice[off + 2],
-                slice[off + 3],
-            ]);
+            let raw =
+                u32::from_be_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]]);
             Some(PageId::try_from_u32(raw, "table leaf overflow pointer")?)
         } else {
             None
@@ -124,12 +120,8 @@ impl<'a> IndexLeafCellRef<'a> {
         let local_payload = &slice[n1..n1 + local_len];
         let first_overflow = if has_overflow {
             let off = n1 + local_len;
-            let raw = u32::from_be_bytes([
-                slice[off],
-                slice[off + 1],
-                slice[off + 2],
-                slice[off + 3],
-            ]);
+            let raw =
+                u32::from_be_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]]);
             Some(PageId::try_from_u32(raw, "index leaf overflow pointer")?)
         } else {
             None

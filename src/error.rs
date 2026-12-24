@@ -17,7 +17,9 @@ pub enum Error {
     #[error("external SQLite journal/WAL file present ({0}); checkpoint or close in sqlite3 first")]
     ExternalJournalPresent(String),
 
-    #[error("snapshot is stale and cannot be upgraded to a write transaction (SQLITE_BUSY_SNAPSHOT)")]
+    #[error(
+        "snapshot is stale and cannot be upgraded to a write transaction (SQLITE_BUSY_SNAPSHOT)"
+    )]
     BusySnapshot,
 
     #[error("payload too large: {actual} bytes exceeds limit {limit}")]

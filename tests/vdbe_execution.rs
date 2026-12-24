@@ -18,8 +18,7 @@ fn vdbe_vm_step_executes_real_bytecode_and_matches_explain() {
     .unwrap();
 
     // 1. Verify EXPLAIN chooses IndexNestedLoopJoin and emits real IdxSeek + SeekRowid bytecode!
-    let join_sql =
-        "SELECT u.name, o.amount FROM users u LEFT JOIN orders o ON u.id = o.user_id ORDER BY u.id ASC, o.id ASC;";
+    let join_sql = "SELECT u.name, o.amount FROM users u LEFT JOIN orders o ON u.id = o.user_id ORDER BY u.id ASC, o.id ASC;";
     let explain = db
         .execute(&format!("EXPLAIN {join_sql}"))
         .unwrap()
@@ -28,7 +27,10 @@ fn vdbe_vm_step_executes_real_bytecode_and_matches_explain() {
         explain.contains("IndexNestedLoopJoin"),
         "expected IndexNestedLoopJoin in EXPLAIN:\n{explain}"
     );
-    assert!(explain.contains("IdxSeek"), "expected IdxSeek opcode in EXPLAIN:\n{explain}");
+    assert!(
+        explain.contains("IdxSeek"),
+        "expected IdxSeek opcode in EXPLAIN:\n{explain}"
+    );
 
     // 2. Drive `Vm::step()` incrementally row-by-row and inspect `trace_pcs`!
     let snap = db.begin_read_snapshot().unwrap();
@@ -70,21 +72,32 @@ fn independent_connections_isolate_explicit_transactions() {
     let conn_b = db.connect();
 
     conn_a.execute("BEGIN;").unwrap();
-    conn_a.execute("UPDATE kv SET v = 99 WHERE id = 1;").unwrap();
+    conn_a
+        .execute("UPDATE kv SET v = 99 WHERE id = 1;")
+        .unwrap();
 
     // Connection A sees its own uncommitted write (99); Connection B still sees committed 10!
     assert_eq!(
-        conn_a.execute("SELECT v FROM kv WHERE id = 1;").unwrap().to_sqlite_list(),
+        conn_a
+            .execute("SELECT v FROM kv WHERE id = 1;")
+            .unwrap()
+            .to_sqlite_list(),
         "99"
     );
     assert_eq!(
-        conn_b.execute("SELECT v FROM kv WHERE id = 1;").unwrap().to_sqlite_list(),
+        conn_b
+            .execute("SELECT v FROM kv WHERE id = 1;")
+            .unwrap()
+            .to_sqlite_list(),
         "10"
     );
 
     conn_a.execute("ROLLBACK;").unwrap();
     assert_eq!(
-        conn_a.execute("SELECT v FROM kv WHERE id = 1;").unwrap().to_sqlite_list(),
+        conn_a
+            .execute("SELECT v FROM kv WHERE id = 1;")
+            .unwrap()
+            .to_sqlite_list(),
         "10"
     );
 }

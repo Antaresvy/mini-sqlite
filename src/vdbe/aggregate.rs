@@ -82,9 +82,8 @@ impl Accumulator {
                         *real_sum += *f;
                     }
                     Value::Text(s) => {
-                        let num = crate::sql::affinity::coerce_for_arithmetic(&Value::Text(
-                            s.clone(),
-                        ));
+                        let num =
+                            crate::sql::affinity::coerce_for_arithmetic(&Value::Text(s.clone()));
                         self.step(&num);
                     }
                     _ => {}
@@ -161,9 +160,7 @@ impl Accumulator {
                     Value::from_f64(*sum / (*count as f64))
                 }
             }
-            Self::Min { current } | Self::Max { current } => {
-                current.clone().unwrap_or(Value::Null)
-            }
+            Self::Min { current } | Self::Max { current } => current.clone().unwrap_or(Value::Null),
         }
     }
 }

@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import markdown
@@ -101,6 +102,8 @@ def transform_callouts(md_html: str) -> str:
 def inject_diagrams(text: str) -> str:
     for key, svg in DIAGRAMS.items():
         text = text.replace(f"[[DIAGRAM:{key}]]", svg)
+    if "[[DIAGRAM:" in text:
+        raise RuntimeError("Unresolved diagram placeholder")
     return text
 
 
@@ -168,12 +171,12 @@ def build_cover_html() -> str:
     </p>
     <div class="cover-stats">
       <div class="cover-stat"><strong>六篇 24 章</strong><span>循序渐进 · 零跳跃</span></div>
-      <div class="cover-stat"><strong>24 个 Git Tag</strong><span>逐章可编译可对照</span></div>
+      <div class="cover-stat"><strong>Rust 2024</strong><span>源码与回归实验</span></div>
       <div class="cover-stat"><strong>SQLite 3.55</strong><span>官方 CLI 交叉互测</span></div>
     </div>
   </div>
   <div class="cover-footer">
-    配套开源内核：<code>/home/krvy/Projects/mini-sqlite</code> &nbsp;|&nbsp;
+    配套教学内核：<code>mini-sqlite</code> &nbsp;|&nbsp;
     测试验证：BTreeMap 属性测试 · 多重集差分测试 · 故障注入崩溃矩阵 · Barrier 确定性并发测试
   </div>
 </section>
@@ -197,37 +200,36 @@ def build_toc_html(toc_entries, page_map) -> str:
 
 
 def extract_page_numbers(pdf_path: Path, toc_entries) -> dict:
-    txt = subprocess.check_output(["pdftotext", str(pdf_path), "-"], text=True)
-    pages = txt.split("\x0c")
-    # Skip cover (page 0) and ALL TOC pages (whose running top header reads "目录").
-    body_start_idx = 1
-    for i in range(1, len(pages)):
-        first_line = re.sub(r"\s+", "", pages[i].lstrip()[:30])
-        if first_line.startswith("目录"):
-            body_start_idx = i + 1
-        elif body_start_idx > 1:
-            break
+    """Resolve the PDF's actual named destinations, never heuristic text matches.
 
+    Chromium creates named destinations for internal hyperlinks. Poppler reports
+    the physical page that each link really targets, even if headings share text
+    or are split across lines. Missing/duplicate destinations are build failures.
+    """
+    output = subprocess.check_output(["pdfinfo", "-dests", str(pdf_path)], text=True)
+    expected = {anchor for _, anchor, _ in toc_entries}
     page_map = {}
-    search_cursor = body_start_idx
-    for level, anchor, title in toc_entries:
-        needle = re.sub(r"\s+", "", title)[:14]
-        found_page = None
-        for i in range(search_cursor, len(pages)):
-            norm = re.sub(r"\s+", "", pages[i])
-            if needle and needle in norm:
-                found_page = i + 1  # 1-based physical PDF page number
-                if level == 1:
-                    search_cursor = i
-                break
-        if found_page is not None:
-            page_map[anchor] = str(found_page)
+    for line in output.splitlines():
+        match = re.match(r'^\s*(\d+)\s+\[.*?\]\s+"([^"]+)"\s*$', line)
+        if not match:
+            continue
+        page, anchor = match.groups()
+        if anchor not in expected:
+            continue
+        if anchor in page_map:
+            raise RuntimeError(f"Duplicate PDF destination: {anchor}")
+        page_map[anchor] = page
     return page_map
 
 
 def compile_pdf(browser: str, html_path: Path, pdf_path: Path):
-    user_data = Path("/tmp/mini-sqlite-chrome-profile")
-    user_data.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="mini-sqlite-chrome-") as user_data:
+        _compile_pdf(browser, html_path, pdf_path, user_data)
+
+
+def _compile_pdf(browser, html_path, pdf_path, user_data):
+    if pdf_path.exists():
+        pdf_path.unlink()
     cmd = [
         browser,
         "--headless",
@@ -242,7 +244,7 @@ def compile_pdf(browser: str, html_path: Path, pdf_path: Path):
         f"--print-to-pdf={pdf_path}",
         html_path.as_uri(),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if res.returncode != 0 or not pdf_path.exists():
         raise RuntimeError(f"Browser PDF render failed: {res.stderr}")
 
@@ -283,14 +285,22 @@ def main():
         compile_pdf(browser, html_path, tmp_pdf)
         new_map = extract_page_numbers(tmp_pdf, toc_entries)
         print(f"  Iteration {it}: resolved {len(new_map)}/{len(toc_entries)} TOC anchors")
-        if new_map == page_map:
+        if new_map == page_map and len(new_map) == len(toc_entries):
             converged = True
             break
         page_map = new_map
 
     if not converged:
-        print("Warning: TOC did not reach exact fixed point within max_iters; using latest stabilized map.")
+        missing = [t for _, a, t in toc_entries if a not in page_map]
+        raise RuntimeError(
+            f"PDF TOC failed to converge to 100% ({len(page_map)}/{len(toc_entries)}). Missing: {missing[:10]}"
+        )
 
+    info = subprocess.check_output(["pdfinfo", str(tmp_pdf)], text=True)
+    count = int(re.search(r"^Pages:\s+(\d+)", info, re.M).group(1))
+    if count < 350:
+        raise RuntimeError(f"PDF publication requires at least 350 pages; got {count}")
+    print(f"Physical pages: {count}; named destinations verified: {len(page_map)}/{len(toc_entries)}")
     shutil.copy2(tmp_pdf, OUT_PDF)
     print(f"PDF exported to {OUT_PDF} ({OUT_PDF.stat().st_size:,} bytes)")
 

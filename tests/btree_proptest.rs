@@ -5,8 +5,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use mini_sqlite::format::{decode_record, encode_record};
 use mini_sqlite::storage::btree::{
-    init_empty_table_root, max_table_rowid, scan_table_all, seek_table_rowid,
-    table_btree_delete, table_btree_insert, table_tree_height,
+    init_empty_table_root, max_table_rowid, scan_table_all, seek_table_rowid, table_btree_delete,
+    table_btree_insert, table_tree_height,
 };
 use mini_sqlite::storage::{
     FileStorage, InMemoryWriteTx, PageReader, PageWriter, Pager, collect_freelist_pages,
@@ -56,16 +56,10 @@ fn three_way_variable_length_split_1800_3000_1800_passes_sqlite3_integrity_check
         tx.header_mut().schema_cookie = 1;
         table_btree_insert(&mut tx, PageId::ROOT, RowId(1), &schema_rec, false).unwrap();
 
-        let rec_1800 = encode_record(&[
-            Value::Null,
-            Value::Blob(Bytes::from(vec![0u8; 1800])),
-        ])
-        .unwrap();
-        let rec_3000 = encode_record(&[
-            Value::Null,
-            Value::Blob(Bytes::from(vec![0x55u8; 3000])),
-        ])
-        .unwrap();
+        let rec_1800 =
+            encode_record(&[Value::Null, Value::Blob(Bytes::from(vec![0u8; 1800]))]).unwrap();
+        let rec_3000 =
+            encode_record(&[Value::Null, Value::Blob(Bytes::from(vec![0x55u8; 3000]))]).unwrap();
 
         table_btree_insert(&mut tx, root, RowId(1), &rec_1800, false).unwrap();
         table_btree_insert(&mut tx, root, RowId(3), &rec_1800, false).unwrap();
@@ -144,7 +138,7 @@ fn property_test_table_btree_against_btreemap_height_ge_3_and_root_shrink() {
 
         for (step, k) in keys.into_iter().enumerate() {
             let text_len = match step % 20 {
-                0 => 4800, // Triggers Overflow Page (> 4061B)!
+                0 => 4800,                      // Triggers Overflow Page (> 4061B)!
                 _ => rng.gen_range(2100..2600), // 1..2 rows per leaf -> >550 leaves -> height >= 3!
             };
             let body = format!("k={k}:{}", "R".repeat(text_len));
@@ -154,7 +148,8 @@ fn property_test_table_btree_against_btreemap_height_ge_3_and_root_shrink() {
             model.insert(k, row);
 
             if step % 100 == 0 {
-                observed_max_height = observed_max_height.max(table_tree_height(&tx, table_root).unwrap());
+                observed_max_height =
+                    observed_max_height.max(table_tree_height(&tx, table_root).unwrap());
             }
         }
         observed_max_height = observed_max_height.max(table_tree_height(&tx, table_root).unwrap());
@@ -189,7 +184,11 @@ fn property_test_table_btree_against_btreemap_height_ge_3_and_root_shrink() {
             } else if op < 75 {
                 // Insert or replace
                 let k: i64 = rng.gen_range(-50_000..50_000);
-                let len = if rng.gen_bool(0.08) { 4500 } else { rng.gen_range(10..600) };
+                let len = if rng.gen_bool(0.08) {
+                    4500
+                } else {
+                    rng.gen_range(10..600)
+                };
                 let row = vec![
                     Value::Null,
                     Value::Integer(k.wrapping_mul(3)),

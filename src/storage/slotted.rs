@@ -79,12 +79,8 @@ impl<'a> SlottedPageRef<'a> {
         let fragmented_free_bytes = buf[base + 7];
 
         let right_most_child = if page_type.is_interior() {
-            let raw_child = u32::from_be_bytes([
-                buf[base + 8],
-                buf[base + 9],
-                buf[base + 10],
-                buf[base + 11],
-            ]);
+            let raw_child =
+                u32::from_be_bytes([buf[base + 8], buf[base + 9], buf[base + 10], buf[base + 11]]);
             Some(PageId::try_from_u32(
                 raw_child,
                 "B-Tree interior right_most_child",

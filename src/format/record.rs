@@ -113,18 +113,19 @@ fn decode_field_body(st: SerialType, slice: &[u8]) -> Result<Value> {
         SerialType::ConstOne => Ok(Value::Integer(1)),
         SerialType::Int8 => Ok(Value::Integer((slice[0] as i8) as i64)),
         SerialType::Int16 => Ok(Value::Integer(
-            i16::from_be_bytes([slice[0], slice[1]]) as i64,
+            i16::from_be_bytes([slice[0], slice[1]]) as i64
         )),
         SerialType::Int24 => {
-            let raw =
-                ((slice[0] as u32) << 16) | ((slice[1] as u32) << 8) | (slice[2] as u32);
+            let raw = ((slice[0] as u32) << 16) | ((slice[1] as u32) << 8) | (slice[2] as u32);
             // Arithmetic right shift sign-extends bit 23 cleanly across bits 24..31.
             let signed = ((raw << 8) as i32) >> 8;
             Ok(Value::Integer(signed as i64))
         }
-        SerialType::Int32 => Ok(Value::Integer(
-            i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as i64,
-        )),
+        SerialType::Int32 => {
+            Ok(Value::Integer(
+                i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as i64,
+            ))
+        }
         SerialType::Int48 => {
             let raw = ((slice[0] as u64) << 40)
                 | ((slice[1] as u64) << 32)
@@ -197,9 +198,6 @@ mod tests {
         }
 
         // Reserved serial type 10 must fail with Corrupt
-        assert!(matches!(
-            decode_record(&[2, 10]),
-            Err(Error::Corrupt(_))
-        ));
+        assert!(matches!(decode_record(&[2, 10]), Err(Error::Corrupt(_))));
     }
 }

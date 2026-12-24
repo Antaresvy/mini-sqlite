@@ -233,7 +233,9 @@ impl TableBtreeCursor {
             .stack
             .last()
             .filter(|f| f.is_leaf && f.slot_idx < f.cell_count)
-            .ok_or_else(|| Error::Execution("TableBtreeCursor is not positioned on a valid row".into()))?;
+            .ok_or_else(|| {
+                Error::Execution("TableBtreeCursor is not positioned on a valid row".into())
+            })?;
         let view = parse_table_page(top.page_id, &top.buf)?;
         let cell = TableLeafCellRef::parse(view.cell_slice_from_offset(top.slot_idx)?)?;
         let payload = cell.read_full_payload(reader)?;
@@ -252,7 +254,9 @@ impl TableBtreeCursor {
             .stack
             .last()
             .filter(|f| f.is_leaf && f.slot_idx < f.cell_count)
-            .ok_or_else(|| Error::Execution("TableBtreeCursor is not positioned on a valid row".into()))?;
+            .ok_or_else(|| {
+                Error::Execution("TableBtreeCursor is not positioned on a valid row".into())
+            })?;
         let view = parse_table_page(top.page_id, &top.buf)?;
         let cell = TableLeafCellRef::parse(view.cell_slice_from_offset(top.slot_idx)?)?;
         Ok(cell.rowid)

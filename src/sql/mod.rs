@@ -11,7 +11,7 @@ pub use affinity::apply_affinity;
 pub use ast::*;
 pub use collation::Collation;
 pub use comparison::{
-     cmp_int_real, compare_index_key_slices, compare_storage_values, eval_sql_comparison,
+    cmp_int_real, compare_index_key_slices, compare_storage_values, eval_sql_comparison,
 };
 pub use lexer::{Span, SpannedToken, Token, tokenize};
 pub use parser::{parse_one_statement, parse_statements};

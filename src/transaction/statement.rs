@@ -32,10 +32,7 @@ pub struct WriteTransaction {
 }
 
 impl WriteTransaction {
-    pub fn new(
-        base_reader: Arc<dyn PageReader + Send + Sync>,
-        catalog: Catalog,
-    ) -> Self {
+    pub fn new(base_reader: Arc<dyn PageReader + Send + Sync>, catalog: Catalog) -> Self {
         let header = base_reader.header().clone();
         Self {
             base_header: header.clone(),

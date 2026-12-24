@@ -8,8 +8,9 @@
    - 兼容 100 字节文件头、4096 字节 Slotted Page、SQLite 1–9 字节大端 Varint、完整 Serial Type Record（含 24/48-bit 整数与常量 0/1）、Payload Overflow Page 溢出页链表与 Freelist 空闲页链表。
    - 严格区分 **Table B+Tree（`0x0D`/`0x05`）** 与 **Index B-Tree（`0x0A`/`0x02` 中序遍历与内部键存储）**，并支持 N-Way 字节感知变长记录分裂。
    - 关闭连接（完成 Checkpoint 与同步）后生成的 `.db` 文件可直接用系统官方 `sqlite3` 打开并执行 `PRAGMA integrity_check;` 及双向 CRUD。
-2. **完整 SQL 编译与 VDBE 虚拟机**
-   - `Lexer → Pratt/递归下降 Parser → Binder → LogicalPlan → PhysicalPlan → BytecodeCompiler → VDBE`。
+2. **SQL 子集编译与 VDBE 虚拟机**
+   - `SELECT`: `Lexer → Pratt/递归下降 Parser → Binder → LogicalPlan → PhysicalPlan → BytecodeCompiler → VDBE`。
+   - `INSERT / UPDATE / DELETE`：经独立的 `DmlProgram` 编译和 `DmlVm::step()` 字节码循环执行，覆盖值求值、亲和性转换、旧行筛选与暂存、表和索引逐项变更；`EXPLAIN` 使用同一程序。DDL 仍使用事务内的直接实现。
    - 独立 SQL 三值逻辑（`TruthValue`）、列类型亲和性（Type Affinity）与零精度损失 `i64`/`f64` 混合比较器。
    - 支持单表/多表 `CRUD`、二级索引自动选路（`EXPLAIN`）、`INNER JOIN` / `LEFT JOIN`、`ORDER BY`、`GROUP BY` / `HAVING` 与流式排序聚合。
 3. **ACID 事务、断电崩溃恢复与单进程 MVCC 并发**
@@ -21,7 +22,9 @@
 
 ```bash
 # 运行全部单元测试、属性测试、差分测试、故障注入与并发测试
-cargo test
+cargo test --offline --locked
+cargo fmt --check
+cargo clippy --offline --locked --all-targets -- -D warnings
 
 # 启动交互式 REPL 打开或创建数据库
 cargo run -- demo.db
@@ -32,11 +35,22 @@ python3 book/build_pdf.py
 
 ## 逐章代码版本导航
 
-本仓库使用 Git Tag 保留了从第 1 章到第 24 章的演进快照：
+本仓库保留 v1 历史，并在独立 `v2-chapters` 分支重建第 1–24 章不同的可编译代码增量，每个阶段含真实实验。
 
 ```bash
-git tag -l
-git diff ch08-schema..ch09-btree-insert
+git tag -l "v2-ch*"
+git diff v2-ch08-sqlite-schema..v2-ch09-btree-insert
+git show v2-ch09-btree-insert:tests/chapter_09.rs
+python3 book/verify_chapter_versions.py
 ```
 
-详细架构与兼容性边界请参阅 [`docs/`](./docs/) 目录下的五份技术规范文档。
+详细架构与兼容性边界请参阅 [`docs/`](./docs/)；逐章提交和真实测试统计见 [章节验收清单](docs/chapter-versions.md)。
+
+## 阅读与验证边界
+
+- 本项目是兼容真实 SQLite 3 文件格式的**教学子集**，不是官方 SQLite 的 Rust 移植。只在支持的 Schema、页大小、编码和日志交接条件下进行离线双向互操作。禁止同时让官方 SQLite 与本项目写同一个文件。
+- 书中代码片段用于讲解某个实现步骤；以仓库中的完整模块、对应测试和可运行实验为准。旧 `chXX-*` 是 v1 里程碑标签，历史上有若干章共用一个提交，不等同于每章独立的最新源代码。
+- PDF 使用 Chrome 生成，目录页码读取 PDF 的实际命名跳转目标；`python3 book/verify_book.py --run` 会验证 PDF 页数和目录目标，并检查书中的 Cargo 测试命令确实命中测试。
+- 生成 PDF 依赖 Python Markdown、Chrome/Chromium（可通过 `CHROME_BIN` 指定）、Poppler 的 `pdfinfo` 与中文字体。完整实现不依赖 Python 或 Chrome。
+
+本次整改记录与交付验收见 [验收报告](docs/takeover-verification.md)。

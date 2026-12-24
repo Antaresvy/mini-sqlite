@@ -32,10 +32,7 @@ pub fn parse_index_page(page_id: PageId, buf: &PageBuf) -> Result<SlottedPageRef
 }
 
 #[inline]
-pub fn assert_page_type(
-    page: &SlottedPageRef<'_>,
-    expected: BtreePageType,
-) -> Result<()> {
+pub fn assert_page_type(page: &SlottedPageRef<'_>, expected: BtreePageType) -> Result<()> {
     if page.page_type() != expected {
         return Err(Error::Corrupt(format!(
             "expected {:?} on {}, found {:?}",

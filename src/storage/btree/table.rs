@@ -102,7 +102,9 @@ pub fn max_table_rowid(reader: &impl PageReader, root_page: PageId) -> Result<Op
             _ => unreachable!(),
         }
     }
-    Err(Error::Corrupt("Table B-Tree cycle in max_table_rowid".into()))
+    Err(Error::Corrupt(
+        "Table B-Tree cycle in max_table_rowid".into(),
+    ))
 }
 
 /// Measure height of the Table B+Tree rooted at `root_page` (leaf-only = 1, root + leaves = 2, etc.).
@@ -125,7 +127,9 @@ pub fn table_tree_height(reader: &impl PageReader, root_page: PageId) -> Result<
             _ => unreachable!(),
         }
     }
-    Err(Error::Corrupt("Table B-Tree cycle in table_tree_height".into()))
+    Err(Error::Corrupt(
+        "Table B-Tree cycle in table_tree_height".into(),
+    ))
 }
 
 #[cfg(test)]
@@ -152,11 +156,7 @@ mod tests {
               INSERT INTO items SELECT i, printf('item-%04d-%0800d', i, i), zeroblob(600) FROM seq;
             INSERT INTO items VALUES(5000, printf('%06000d', 7), zeroblob(10));
         ";
-        let status = Command::new("sqlite3")
-            .arg(path)
-            .arg(sql)
-            .status()
-            .unwrap();
+        let status = Command::new("sqlite3").arg(path).arg(sql).status().unwrap();
         assert!(status.success());
 
         let pager = Pager::open(Arc::new(FileStorage::open_main_db(path).unwrap())).unwrap();
@@ -169,7 +169,10 @@ mod tests {
         };
         let items_root = PageId::new(root_page_num).unwrap();
         let height = table_tree_height(&pager, items_root).unwrap();
-        assert!(height >= 2, "expected multi-level B-Tree, got height={height}");
+        assert!(
+            height >= 2,
+            "expected multi-level B-Tree, got height={height}"
+        );
 
         let all = scan_table_all(&pager, items_root).unwrap();
         assert_eq!(all.len(), 303);
@@ -188,6 +191,9 @@ mod tests {
             }
             other => panic!("expected 6000-byte overflow text, got {other:?}"),
         }
-        assert_eq!(max_table_rowid(&pager, items_root).unwrap(), Some(RowId(5000)));
+        assert_eq!(
+            max_table_rowid(&pager, items_root).unwrap(),
+            Some(RowId(5000))
+        );
     }
 }

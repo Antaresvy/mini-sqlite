@@ -89,8 +89,7 @@ pub fn eval_sql_comparison(
         return TruthValue::Unknown;
     }
 
-    let (coerced_l, coerced_r) =
-        apply_comparison_affinities(lhs, lhs_affinity, rhs, rhs_affinity);
+    let (coerced_l, coerced_r) = apply_comparison_affinities(lhs, lhs_affinity, rhs, rhs_affinity);
     let ord = compare_storage_values(&coerced_l, &coerced_r, collation);
 
     let matched = match op {
@@ -122,9 +121,8 @@ fn apply_comparison_affinities(
             Some(TypeAffinity::Integer | TypeAffinity::Real | TypeAffinity::Numeric)
         )
     };
-    let is_non_num = |a: Option<TypeAffinity>| {
-        matches!(a, None | Some(TypeAffinity::Text | TypeAffinity::Blob))
-    };
+    let is_non_num =
+        |a: Option<TypeAffinity>| matches!(a, None | Some(TypeAffinity::Text | TypeAffinity::Blob));
 
     if is_num(lhs_aff) && is_non_num(rhs_aff) {
         return (lhs.clone(), apply_affinity(rhs, lhs_aff.unwrap()));

@@ -52,6 +52,26 @@ fn lower_logical(catalog: &Catalog, plan: LogicalPlan) -> PhysicalPlan {
                         && let Some(left_key_expr) =
                             match_equijoin_right_col(&on, r_scope, lead.table_col_idx)
                     {
+                        let r_aff = r_table.columns[lead.table_col_idx].affinity;
+                        let l_aff = left_key_expr.affinity();
+                        // P1 fix (`mixed_join`): if left has numeric affinity and right index has
+                        // TEXT/BLOB affinity, SQLite coerces right -> numeric (e.g. '01' -> 1),
+                        // which CANNOT be found by seeking TEXT("1") in the right index!
+                        let r_is_non_num = matches!(
+                            r_aff,
+                            crate::catalog::TypeAffinity::Text | crate::catalog::TypeAffinity::Blob
+                        );
+                        let l_is_num = matches!(
+                            l_aff,
+                            Some(
+                                crate::catalog::TypeAffinity::Integer
+                                    | crate::catalog::TypeAffinity::Real
+                                    | crate::catalog::TypeAffinity::Numeric
+                            )
+                        );
+                        if r_is_non_num && l_is_num {
+                            continue;
+                        }
                         return PhysicalPlan::IndexNestedLoopJoin {
                             kind,
                             left: Box::new(lowered_left),
@@ -119,8 +139,7 @@ fn lower_logical(catalog: &Catalog, plan: LogicalPlan) -> PhysicalPlan {
                         continue;
                     }
                     for (i, cond) in conjuncts.iter().enumerate() {
-                        if let Some(bound) =
-                            match_index_bound(cond, scope_idx, lead.table_col_idx)
+                        if let Some(bound) = match_index_bound(cond, scope_idx, lead.table_col_idx)
                         {
                             let scan = PhysicalPlan::IndexScan {
                                 scope_idx,

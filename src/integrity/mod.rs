@@ -1,70 +1,129 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, SortOrder};
 use crate::error::Result;
+use crate::sql::collation::Collation;
+use crate::sql::comparison::compare_index_key_slices;
 use crate::storage::btree::cell::{
     IndexInteriorCellRef, IndexLeafCellRef, TableInteriorCellRef, TableLeafCellRef,
 };
-use crate::storage::btree::index::count_index_cells_by_level;
+use crate::storage::btree::index::scan_index_all;
 use crate::storage::btree::page::{MAX_BTREE_DEPTH, parse_index_page, parse_table_page};
 use crate::storage::btree::table::scan_table_all;
 use crate::storage::freelist::collect_freelist_pages;
 use crate::storage::pager::PageReader;
 use crate::storage::slotted::BtreePageType;
-use crate::types::PageId;
+use crate::types::{PageId, RowId, Value};
 
-/// Full-database structural integrity verifier checking:
+/// Full-database structural & semantic integrity verifier checking:
 /// 1. `sqlite_schema` readability & Catalog invariants
 /// 2. Freelist chain validity & absence of cycles
-/// 3. Exhaustive page ownership: every page `1..=db_pages` must be owned by EXACTLY ONE owner
-///    (detects orphan "never used" pages left by buggy `DROP TABLE` and duplicate page refs!)
-/// 4. Index entry count == Table row count for every secondary index.
+/// 3. Exhaustive page ownership (orphan detection + duplicate page ref short-circuit guard)
+/// 4. Table B+Tree rowid monotonicity & Index B-Tree full key/rowid cross-verification against table rows.
 pub fn run_integrity_check(reader: &impl PageReader) -> Result<Vec<String>> {
     let mut problems = Vec::new();
     let total_pages = reader.page_count();
     let mut owners: BTreeMap<u32, String> = BTreeMap::new();
 
-    let mut claim = |pid: PageId, owner: &str, problems: &mut Vec<String>| {
-        if let Some(prev) = owners.insert(pid.get(), owner.to_string()) {
-            problems.push(format!(
-                "Page {}: referenced multiple times (by '{}' and '{}')",
-                pid.get(),
-                prev,
-                owner
-            ));
-        }
-    };
-
     // 1. Walk `sqlite_schema` (rooted at Page 1)
-    walk_table_pages(reader, PageId::ROOT, "sqlite_schema", 0, &mut claim, &mut problems)?;
+    walk_table_pages(
+        reader,
+        PageId::ROOT,
+        "sqlite_schema",
+        0,
+        &mut owners,
+        &mut problems,
+    )?;
 
     // 2. Walk Freelist
     match collect_freelist_pages(reader) {
         Ok(free_pages) => {
             for pid in free_pages {
-                claim(pid, "freelist", &mut problems);
+                let _ = claim_page(&mut owners, pid, "freelist", &mut problems);
             }
         }
         Err(e) => problems.push(format!("freelist error: {e}")),
     }
 
-    // 3. Load Catalog and walk every Table & Index B-Tree + Overflow chains
+    // 3. Load Catalog and verify every Table & Index B-Tree + full index key/rowid consistency
     let catalog = Catalog::load(reader)?;
     for tbl in &catalog.tables {
         let tag = format!("table '{}'", tbl.name);
-        walk_table_pages(reader, tbl.root_page, &tag, 0, &mut claim, &mut problems)?;
-        let table_rows = scan_table_all(reader, tbl.root_page)?.len();
+        walk_table_pages(reader, tbl.root_page, &tag, 0, &mut owners, &mut problems)?;
+        let table_rows = scan_table_all(reader, tbl.root_page)?;
+        let row_map: BTreeMap<RowId, Vec<Value>> = table_rows.iter().cloned().collect();
 
         for ix in catalog.indexes_for_table(&tbl.name) {
             let ix_tag = format!("index '{}'", ix.name);
-            walk_index_pages(reader, ix.root_page, &ix_tag, 0, &mut claim, &mut problems)?;
-            let (leaf, interior) = count_index_cells_by_level(reader, ix.root_page)?;
-            if leaf + interior != table_rows {
+            walk_index_pages(reader, ix.root_page, &ix_tag, 0, &mut owners, &mut problems)?;
+
+            let orders: Vec<SortOrder> = ix.columns.iter().map(|c| c.order).collect();
+            let ix_entries = scan_index_all(reader, ix.root_page, &orders)?;
+
+            // Verify key ordering across the entire Index B-Tree!
+            for w in ix_entries.windows(2) {
+                let mut k1 = w[0].0.clone();
+                k1.push(Value::Integer(w[0].1.get()));
+                let mut k2 = w[1].0.clone();
+                k2.push(Value::Integer(w[1].1.get()));
+                if compare_index_key_slices(&k1, &k2, &orders, Collation::Binary)
+                    == Ordering::Greater
+                {
+                    problems.push(format!("out-of-order key in index {}", ix.name));
+                    break;
+                }
+            }
+
+            // Cross-verify every index entry against its corresponding table row!
+            let mut seen_rowids = HashSet::new();
+            for (idx_cols, rid) in &ix_entries {
+                seen_rowids.insert(*rid);
+                let Some(tbl_vals) = row_map.get(rid) else {
+                    problems.push(format!(
+                        "row {} in index {} missing from table {}",
+                        rid.get(),
+                        ix.name,
+                        tbl.name
+                    ));
+                    continue;
+                };
+                let expected: Vec<Value> = ix
+                    .columns
+                    .iter()
+                    .map(|ic| {
+                        if tbl.rowid_alias_col == Some(ic.table_col_idx) {
+                            Value::Integer(rid.get())
+                        } else {
+                            tbl_vals
+                                .get(ic.table_col_idx)
+                                .cloned()
+                                .unwrap_or(Value::Null)
+                        }
+                    })
+                    .collect();
+                if compare_index_key_slices(idx_cols, &expected, &orders, Collation::Binary)
+                    != Ordering::Equal
+                {
+                    problems.push(format!(
+                        "row {} missing from index {} (key mismatch)",
+                        rid.get(),
+                        ix.name
+                    ));
+                }
+            }
+
+            for (rid, _) in &table_rows {
+                if !seen_rowids.contains(rid) {
+                    problems.push(format!("row {} missing from index {}", rid.get(), ix.name));
+                }
+            }
+            if ix_entries.len() != table_rows.len() {
                 problems.push(format!(
                     "wrong # of entries in index {}: found {}, expected {}",
                     ix.name,
-                    leaf + interior,
-                    table_rows
+                    ix_entries.len(),
+                    table_rows.len()
                 ));
             }
         }
@@ -80,21 +139,38 @@ pub fn run_integrity_check(reader: &impl PageReader) -> Result<Vec<String>> {
     Ok(problems)
 }
 
+/// Returns `true` if `pid` was newly claimed, or `false` if already visited (caller MUST stop recursing!).
+fn claim_page(
+    owners: &mut BTreeMap<u32, String>,
+    pid: PageId,
+    owner: &str,
+    problems: &mut Vec<String>,
+) -> bool {
+    if let Some(prev) = owners.get(&pid.get()) {
+        problems.push(format!(
+            "Page {}: referenced multiple times (by '{}' and '{}')",
+            pid.get(),
+            prev,
+            owner
+        ));
+        return false;
+    }
+    owners.insert(pid.get(), owner.to_string());
+    true
+}
+
 fn walk_overflow_pages(
     reader: &impl PageReader,
     first: Option<PageId>,
     owner: &str,
-    claim: &mut impl FnMut(PageId, &str, &mut Vec<String>),
+    owners: &mut BTreeMap<u32, String>,
     problems: &mut Vec<String>,
 ) -> Result<()> {
     let mut cur = first;
-    let mut seen = HashSet::new();
     while let Some(pid) = cur {
-        if !seen.insert(pid) {
-            problems.push(format!("overflow cycle at {pid} in {owner}"));
+        if !claim_page(owners, pid, owner, problems) {
             break;
         }
-        claim(pid, owner, problems);
         let page = reader.read_page(pid)?;
         cur = PageId::from_be_bytes_opt([page[0], page[1], page[2], page[3]]);
     }
@@ -106,14 +182,16 @@ fn walk_table_pages(
     pid: PageId,
     owner: &str,
     depth: usize,
-    claim: &mut impl FnMut(PageId, &str, &mut Vec<String>),
+    owners: &mut BTreeMap<u32, String>,
     problems: &mut Vec<String>,
 ) -> Result<()> {
     if depth >= MAX_BTREE_DEPTH {
         problems.push(format!("Table B-Tree depth exceeded at {pid} in {owner}"));
         return Ok(());
     }
-    claim(pid, owner, problems);
+    if !claim_page(owners, pid, owner, problems) {
+        return Ok(());
+    }
     let buf = reader.read_page(pid)?;
     let view = parse_table_page(pid, &buf)?;
     match view.page_type() {
@@ -127,20 +205,20 @@ fn walk_table_pages(
                     problems.push(format!("out-of-order rowid on {pid} in {owner}"));
                 }
                 prev_rowid = Some(c.rowid);
-                walk_overflow_pages(reader, c.first_overflow, owner, claim, problems)?;
+                walk_overflow_pages(reader, c.first_overflow, owner, owners, problems)?;
             }
         }
         BtreePageType::TableInterior => {
             for i in 0..view.cell_count() {
                 let c = TableInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                walk_table_pages(reader, c.left_child, owner, depth + 1, claim, problems)?;
+                walk_table_pages(reader, c.left_child, owner, depth + 1, owners, problems)?;
             }
             walk_table_pages(
                 reader,
                 view.right_most_child().unwrap(),
                 owner,
                 depth + 1,
-                claim,
+                owners,
                 problems,
             )?;
         }
@@ -154,35 +232,37 @@ fn walk_index_pages(
     pid: PageId,
     owner: &str,
     depth: usize,
-    claim: &mut impl FnMut(PageId, &str, &mut Vec<String>),
+    owners: &mut BTreeMap<u32, String>,
     problems: &mut Vec<String>,
 ) -> Result<()> {
     if depth >= MAX_BTREE_DEPTH {
         problems.push(format!("Index B-Tree depth exceeded at {pid} in {owner}"));
         return Ok(());
     }
-    claim(pid, owner, problems);
+    if !claim_page(owners, pid, owner, problems) {
+        return Ok(());
+    }
     let buf = reader.read_page(pid)?;
     let view = parse_index_page(pid, &buf)?;
     match view.page_type() {
         BtreePageType::IndexLeaf => {
             for i in 0..view.cell_count() {
                 let c = IndexLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                walk_overflow_pages(reader, c.first_overflow, owner, claim, problems)?;
+                walk_overflow_pages(reader, c.first_overflow, owner, owners, problems)?;
             }
         }
         BtreePageType::IndexInterior => {
             for i in 0..view.cell_count() {
                 let c = IndexInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
-                walk_overflow_pages(reader, c.first_overflow, owner, claim, problems)?;
-                walk_index_pages(reader, c.left_child, owner, depth + 1, claim, problems)?;
+                walk_overflow_pages(reader, c.first_overflow, owner, owners, problems)?;
+                walk_index_pages(reader, c.left_child, owner, depth + 1, owners, problems)?;
             }
             walk_index_pages(
                 reader,
                 view.right_most_child().unwrap(),
                 owner,
                 depth + 1,
-                claim,
+                owners,
                 problems,
             )?;
         }

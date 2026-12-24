@@ -39,7 +39,8 @@ pub const fn compute_local_payload_len(
     if total_payload_len <= max_local {
         return (total_payload_len, false);
     }
-    let surplus = MIN_LOCAL_PAYLOAD + ((total_payload_len - MIN_LOCAL_PAYLOAD) % OVERFLOW_CHUNK_CAPACITY);
+    let surplus =
+        MIN_LOCAL_PAYLOAD + ((total_payload_len - MIN_LOCAL_PAYLOAD) % OVERFLOW_CHUNK_CAPACITY);
     let local = if surplus <= max_local {
         surplus
     } else {
@@ -212,8 +213,7 @@ mod tests {
 
         let (local_len, first_ovf) = {
             let mut tx = InMemoryWriteTx::begin(&mut pager);
-            let (l, ovf) =
-                store_overflow_payload(&mut tx, &big, BtreePageType::TableLeaf).unwrap();
+            let (l, ovf) = store_overflow_payload(&mut tx, &big, BtreePageType::TableLeaf).unwrap();
             assert!(ovf.is_some());
             tx.commit_in_place().unwrap();
             (l, ovf)

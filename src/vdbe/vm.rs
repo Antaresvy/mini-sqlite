@@ -449,7 +449,10 @@ impl<'r, R: PageReader> Vm<'r, R> {
                 } => {
                     let row = self.registers.slice(start_reg, count);
                     let seen = &mut self.distinct_sets[set_id];
-                    if seen.iter().any(|r| cmp_row_slices(r, &row) == Ordering::Equal) {
+                    if seen
+                        .iter()
+                        .any(|r| cmp_row_slices(r, &row) == Ordering::Equal)
+                    {
                         self.pc = jump_if_dup;
                     } else {
                         seen.push(row);
@@ -600,6 +603,12 @@ fn eval_sort_group_aggregate_with_order(
     order_exprs: &[BoundExpr],
 ) -> Result<Vec<(Vec<Value>, Vec<Value>)>> {
     if group_by.is_empty() {
+        if let Some(h_expr) = having {
+            let h_val = eval_expr_in_group(h_expr, scope_rows)?;
+            if !to_truth(&h_val).is_true() {
+                return Ok(Vec::new());
+            }
+        }
         let proj = eval_one_group(scope_rows, projection)?;
         let mut keys = Vec::with_capacity(order_exprs.len());
         for oe in order_exprs {

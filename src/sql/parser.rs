@@ -47,7 +47,9 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> &SpannedToken {
-        self.tokens.get(self.pos).unwrap_or(self.tokens.last().unwrap())
+        self.tokens
+            .get(self.pos)
+            .unwrap_or(self.tokens.last().unwrap())
     }
 
     fn peek_tok(&self) -> &Token {
@@ -198,7 +200,6 @@ impl<'a> Parser<'a> {
                                 self.bump();
                                 self.expect(&Token::Key, "KEY")?;
                                 primary_key = true;
-                                col_unique = true;
                             }
                             Token::Not => {
                                 self.bump();

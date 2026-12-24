@@ -1,8 +1,7 @@
 use crate::error::Result;
 use crate::storage::io::Storage;
 use crate::transaction::wal::format::{
-    WAL_FRAME_HEADER_SIZE, WAL_FRAME_SIZE, WAL_HEADER_SIZE, WalFrameHeader, WalHeader,
-    frame_offset,
+    WAL_FRAME_HEADER_SIZE, WAL_FRAME_SIZE, WAL_HEADER_SIZE, WalFrameHeader, WalHeader, frame_offset,
 };
 use crate::transaction::wal::state::{FrameEntry, WalState};
 use crate::types::PageId;
@@ -75,7 +74,7 @@ pub fn recover_wal_into_state(wal_storage: &dyn Storage, state: &mut WalState) -
         if fhdr.db_pages_on_commit > 0 {
             let new_pages = fhdr.db_pages_on_commit;
             for (pid, entry, _) in pending.drain(..) {
-                state.index.entry(pid).or_default().push(entry);
+                state.index.push(pid, entry);
             }
             state.committed_frame = fno;
             state.last_crc = prev_crc;

@@ -19,7 +19,9 @@ impl TextEncoding {
             0 | 1 => Ok(Self::Utf8),
             2 => Ok(Self::Utf16Le),
             3 => Ok(Self::Utf16Be),
-            other => Err(Error::Corrupt(format!("invalid text encoding code {other}"))),
+            other => Err(Error::Corrupt(format!(
+                "invalid text encoding code {other}"
+            ))),
         }
     }
 }
@@ -116,7 +118,12 @@ impl DatabaseHeader {
         }
 
         let read_u32 = |offset: usize| -> u32 {
-            u32::from_be_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
+            u32::from_be_bytes([
+                buf[offset],
+                buf[offset + 1],
+                buf[offset + 2],
+                buf[offset + 3],
+            ])
         };
 
         let header = Self {
@@ -190,7 +197,9 @@ impl DatabaseHeader {
 
     pub fn encode(&self, out: &mut [u8]) -> Result<()> {
         if out.len() < HEADER_SIZE {
-            return Err(Error::Corrupt("buffer too small to encode DatabaseHeader".into()));
+            return Err(Error::Corrupt(
+                "buffer too small to encode DatabaseHeader".into(),
+            ));
         }
         self.validate_supported()?;
 

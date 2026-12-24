@@ -1,28 +1,147 @@
 # 第 23 章：MVCC 快照隔离、活跃读者注册表与安全 Checkpoint
 
+> **本章目标**：在上一章打通 WAL 顺序追加写与崩溃恢复之后，我们终于来到了全书并发架构的巅峰——**MVCC（多版本并发控制）快照隔离与安全 Checkpoint**。本章将先用一个令人拍案叫绝的 4 步反例，揭露“只记 `read_mark` 却不管活跃读者”的朴素 WAL 实现为何会在并发 Checkpoint 下彻底击穿快照隔离；接着一步步构建原子 `SnapshotRegistry`、RAII `WalReadSnapshot`、安全水位计算 `safe_limit = min(readers)`、三层版本感知缓存与 `BusySnapshot` 写升级冲突检测；最后复盘真实的 **P0-4 级漏洞**，并用零 `thread::sleep` 的 `Barrier` 确定性多线程测试将其一锤定音。
+
+---
+
 ## 23.1 全书最隐蔽的并发漏洞：Checkpoint 踩踏旧读者
 
-很多自研 WAL 实现只维护 `PageId -> Vec<(FrameNo, Offset)>` 和一个读水位 `read_mark: u64`，读取时找 `frame_no <= read_mark` 的最新帧，找不到就回退主 `.db`。**这在并发 Checkpoint 下会彻底击穿快照隔离！**
+许多自研 WAL 数据库在写完第 22 章后，会觉得实现 MVCC 快照隔离轻而易举：
+- 内存里维护一个多版本索引 `index: BTreeMap<PageId, Vec<FrameEntry>>`（按 `frame_no` 升序排列）；
+- 读事务开启时，顺手记下当前的 `read_mark = committed_frame`；
+- 读任意页 `pid` 时，在 `index[pid]` 里二分查找满足 `frame_no <= read_mark` 的最大帧；**如果找不到，就回退去读主 `.db` 文件！**
 
-假设主库 `Page 5 = A`：
-1. 读事务 R 开启快照，记录 `read_mark = 0`（尚未读 `Page 5`）；
-2. 写事务 W 修改 `Page 5 = B` 并提交到 `Frame 1`；
-3. Checkpoint 把 `Frame 1 (B)` 回写覆写进了主库 `Page 5`；
-4. R 首次读取 `Page 5`：查 WAL `frame_no <= 0` 找不到 → 回退主库 → **读到了未来的 `B`！**
+听起来天衣无缝，对吧？**错！只要后台（或另一线程）触发了一次 Checkpoint，这套朴素实现就会当场击穿快照隔离（Snapshot Isolation）！**
+
+来看下面这个只需 4 步就能复现的致命反例。假设初始时主库 `Page 5` 的内容是 **`A`（例如 `x = 1`）**，WAL 为空（`committed_frame = 0`）：
+
+| 步骤 | 角色 | 动作 | 主库 `Page 5` | WAL 帧 |
+| :---: | :---: | :--- | :---: | :--- |
+| **t1** | 读事务 `R` | 开启快照，记录 `read_mark = 0`（注意：`R` **尚未**读取 `Page 5`！） | `A` | 空 |
+| **t2** | 写事务 `W` | 将 `Page 5` 改为 `B`（`x = 2`），提交为 **Frame 1** | `A` | `Frame 1: Page 5 = B` |
+| **t3** | Checkpoint | **朴素 Checkpoint 把 `Frame 1 (B)` 回写覆写进了主库 `Page 5`！** | **`B`（已被踩踏！）** | `Frame 1: Page 5 = B` |
+| **t4** | 读事务 `R` | `R` 首次读取 `Page 5`：查 WAL `frame_no <= 0` → **找不到！** → 回退读主库 `Page 5` | **`B`** | — |
+
+**灾难发生**：持有 `read_mark = 0` 的旧读者 `R`，竟然凭空读到了“未来”的 **`B`**！如果 `R` 在 `t1` 之后先读了 `Page 4` 的旧值、又在 `t4` 读到了 `Page 5` 的新值，它看到的甚至是一棵**跨版本撕裂的 B-Tree**（指针指向一个已被释放或重排的页），轻则查错数据，重则直接报 `Corrupt`！
 
 [[DIAGRAM:wal_mvcc_timeline]]
 
-## 23.2 用 RAII `Snapshot Registry` 彻底封堵漏洞
+这个反例揭示了 WAL-MVCC 中最核心的一条并发铁律：
+> **只要还有任何一个活跃读事务的 `read_mark < F`，Checkpoint 就绝对不能把帧号 `> read_mark` 的任何修改回写覆盖主 `.db` 文件！**
 
-在 `src/transaction/wal/state.rs` 与 `engine.rs` 中，我们引入活跃读者注册表并在**同一把写锁临界区内原子捕获 `read_mark` 并登记**：
+---
+
+## 23.2 活跃读者注册表与 RAII `WalReadSnapshot`
+
+怎么确保这条铁律在多线程交错下 100% 不被打破？我们需要两个相互咬合的机制：
+1. **原子注册（Atomic Registration）**：捕获 `read_mark = committed_frame` 与将读者登记到活跃读者表 `readers` 必须发生在**同一把写锁临界区内**——绝不能先读出 `committed_frame = 0`，释放锁，再去登记！否则在两步的缝隙之间，Checkpoint 可能已经把 Frame 1 刷进主库并清空 WAL 了！
+2. **RAII 自动注销（Automatic Unregistration）**：读者无论是正常查询结束、提前 `?` 返回错误、还是所在线程发生 `panic`，离开作用域时必须自动从 `readers` 中注销——否则一个泄漏的幽灵读者会永久卡死 Checkpoint，导致 `-mini-wal` 无限膨胀撑爆磁盘！
+
+来看 `src/transaction/wal/state.rs` 与 `src/transaction/wal/snapshot.rs` 中的精确建模：
 
 ```rust
+// src/transaction/wal/state.rs
+/// In-memory WAL frame index & **Snapshot Registry** protected by `parking_lot::RwLock`.
 pub struct WalState {
+    pub generation: u64,
+    pub salt1: u32,
+    pub salt2: u32,
+    pub last_crc: u32,
+    /// Highest frame number belonging to a **committed** transaction (`db_pages_on_commit > 0`).
     pub committed_frame: FrameNo,
+    /// Highest frame number already written back & synced to the main `.db` file.
     pub checkpointed_frame: FrameNo,
-    /// 活跃读事务注册表：Checkpoint 绝不越过 min(readers.values())！
-    pub readers: BTreeMap<SnapshotId, FrameNo>,
-    pub index: BTreeMap<PageId, Vec<FrameEntry>>,
+    /// Main database page count visible at `committed_frame`.
+    pub db_pages_at_commit: u32,
+    /// Per-commit snapshot of `db_pages` so older readers see exact page bounds.
+    pub commit_db_pages: BTreeMap<FrameNo, u32>,
+    /// Multi-version frame index: `PageId -> Vec<FrameEntry>` sorted ascending by `frame_no`.
+    pub index: WalIndex,
+    /// Active reader Snapshot Registry (`SnapshotId -> read_mark`).
+    ///
+    /// Checkpoint MUST NEVER overwrite main `.db` pages with frames `> min(readers.values())`!
+    pub readers: SnapshotRegistry,
+}
+```
+
+以及 `WalState` 上最关键的四个方法：
+
+```rust
+// src/transaction/wal/state.rs（WalState 的方法节选）
+pub fn register_reader(&mut self) -> (SnapshotId, FrameNo, u32) {
+    let mark = self.committed_frame;
+    let id = self.readers.register(mark);
+    let db_pages = self
+        .commit_db_pages
+        .range(..=mark)
+        .next_back()
+        .map(|(_, &p)| p)
+        .unwrap_or(self.db_pages_at_commit);
+    (id, mark, db_pages)
+}
+
+pub fn unregister_reader(&mut self, id: SnapshotId) {
+    self.readers.unregister(id);
+}
+
+pub fn lookup_frame(&self, page_id: PageId, read_mark: FrameNo) -> Option<(u64, FrameEntry)> {
+    self.index
+        .lookup(page_id, read_mark)
+        .map(|entry| (self.generation, entry))
+}
+
+pub fn checkpoint_safe_limit(&self) -> FrameNo {
+    self.readers.min_read_mark().unwrap_or(self.committed_frame)
+}
+
+// src/transaction/wal/index.rs（WalIndex 的方法节选）
+pub fn lookup(&self, page_id: PageId, read_mark: FrameNo) -> Option<FrameEntry> {
+    let entries = self.pages.get(&page_id)?;
+    let pos = entries.partition_point(|e| e.frame_no <= read_mark);
+    if pos == 0 {
+        None
+    } else {
+        Some(entries[pos - 1])
+    }
+}
+
+pub fn latest_frames_in_range(
+    &self,
+    after_frame: FrameNo,
+    up_to_frame: FrameNo,
+) -> BTreeMap<PageId, FrameEntry> {
+    let mut out = BTreeMap::new();
+    for (&pid, entries) in &self.pages {
+        let pos = entries.partition_point(|e| e.frame_no <= up_to_frame);
+        if pos > 0 {
+            let entry = entries[pos - 1];
+            if entry.frame_no > after_frame {
+                out.insert(pid, entry);
+            }
+        }
+    }
+    out
+}
+```
+
+请注意 `WalIndex::lookup` 里用到的标准库方法 `slice::partition_point`：因为每个页的 `Vec<FrameEntry>` 严格按 `frame_no` 升序追加，`partition_point(|e| e.frame_no <= read_mark)` 会以 $O(\log K)$ 的二分查找找到第一个大于 `read_mark` 的位置 `pos`：
+- 若 `pos == 0`，说明该页在 `read_mark` 及之前从未在 WAL 中修改过，安全回退主库；
+- 若 `pos > 0`，`entries[pos - 1]` 就是 `read_mark` 时刻所能看到的**最新历史版本**！
+
+而 RAII 快照句柄 `WalReadSnapshot`（位于 `src/transaction/wal/engine.rs`）在 `Drop` 中自动注销读者：
+
+```rust
+// src/transaction/wal/engine.rs
+pub struct WalReadSnapshot {
+    snapshot_id: SnapshotId,
+    pub read_mark: FrameNo,
+    db_pages: u32,
+    header: DatabaseHeader,
+    main_db: Arc<dyn Storage>,
+    wal_storage: Arc<dyn Storage>,
+    main_cache: Arc<MainDbCache>,
+    wal_cache: Arc<WalFrameCache>,
+    state: Arc<RwLock<WalState>>,
 }
 
 impl Drop for WalReadSnapshot {
@@ -32,9 +151,556 @@ impl Drop for WalReadSnapshot {
 }
 ```
 
-- **安全 Checkpoint 水位**：`safe_limit = readers.values().copied().min().unwrap_or(committed_frame)`。若存在 `read_mark = 0` 的旧读者，Checkpoint 停驻返回 `busy = true`，绝不覆盖主库里旧读者仍需回退读取的原始页！
-- **写升级冲突检测**：若某连接持有旧读快照（`read_mark < committed_frame`）尝试升级为写事务，返回 `Error::BusySnapshot`（对应 `SQLITE_BUSY_SNAPSHOT`）。
-- **准确并发语义声明**：本实现采用 `parking_lot::RwLock` 的短临界区协调单进程内多读者与单写者快照隔离，**不等同于**学术意义上的无锁（Lock-Free）/无等待（Wait-Free）算法；跨进程仍通过 OS `flock` 保护独占访问。
+> **💡 SQLite 内核揭秘：`wal-index`（`-shm` 共享内存文件）中的 5 个 `aReadMark` 槽位**
+> 官方 SQLite 因为要支持**跨进程**并发读写，把我们内存里的 `WalState::index` 和 `readers` 放进了 mmap 映射的 `-shm` 共享内存文件里，并用 5 个固定读水位槽位 `aReadMark[0..5]` 配合 OS 文件字节范围锁来追踪跨进程活跃读者。我们的 `mini-sqlite` 在单进程多线程内用 `BTreeMap<SnapshotId, FrameNo>` 支持按实际会话数动态增长的读快照注册表，跨进程则通过 `FileStorage` 的 OS `flock` 独占锁保护，因此只允许遵守本项目锁协议的进程独占访问；官方 SQLite 不参与该 flock 协议，必须离线交接。
 
-> **🔬 动手与 sqlite3 互测**
-> 运行 `cargo test --test concurrency`（使用 `std::sync::Barrier` 确定性控制 3 线程交错，**零 `thread::sleep`**）与 `cargo test --test review_reference_cases review_case_4`，完整复现旧读者读 `1`、新读者读 `2`、旧读者 `Drop` 后 `TRUNCATE` Checkpoint 清零的完美并发时序！本章对应 Git Tag：`ch23-mvcc-snapshot`。
+---
+
+## 23.3 安全 Checkpoint：`safe_limit`、`Passive` 与 `Truncate`
+
+有了 `checkpoint_safe_limit()`，现在看 `WalEngine::checkpoint`（位于 `src/transaction/wal/engine.rs`）如何安全地把 WAL 帧回写到主 `.db`：
+
+```rust
+// src/transaction/wal/engine.rs
+pub fn checkpoint(&self, mode: CheckpointMode) -> Result<CheckpointResult> {
+    let _wg = self.write_lock.lock();
+
+    let (committed, already_cp, safe_limit, to_flush, no_readers, db_pages) = {
+        let st = self.state.read();
+        let safe_limit = st.checkpoint_safe_limit();
+        let latest_per_page = st
+            .index
+            .latest_frames_in_range(st.checkpointed_frame, safe_limit);
+        (
+            st.committed_frame,
+            st.checkpointed_frame,
+            safe_limit,
+            latest_per_page,
+            st.readers.is_empty(),
+            st.commit_db_pages
+                .range(..=safe_limit)
+                .next_back()
+                .map(|(_, &p)| p)
+                .unwrap_or(st.db_pages_at_commit),
+        )
+    };
+
+    let target_cp = safe_limit.max(already_cp);
+    if !to_flush.is_empty() || target_cp > already_cp {
+        let wal_gen = self.state.read().generation;
+        for (&pid, entry) in &to_flush {
+            if pid.get() > db_pages {
+                continue;
+            }
+            let page = self.read_wal_frame_page(wal_gen, *entry)?;
+            self.main_db
+                .write_at(pid.file_offset(PAGE_SIZE), page.as_ref())?;
+            self.main_cache.put_clean(pid, page);
+        }
+        self.main_db
+            .set_len((db_pages as u64) * (PAGE_SIZE as u64))?;
+        self.main_db.sync()?;
+
+        self.state.write().checkpointed_frame = target_cp;
+    }
+
+    let blocked = target_cp < committed;
+    if mode == CheckpointMode::Truncate && !blocked && no_readers {
+        let mut st = self.state.write();
+        // Double-check under write lock that no new reader registered concurrently.
+        if st.readers.is_empty() && st.checkpointed_frame == st.committed_frame {
+            self.wal_storage.set_len(0)?;
+            // Once the volatile WAL is truncated, never leave the index
+            // pointing at missing bytes, even if the following sync fails.
+            // The main database is already durable. On power loss, the
+            // previous durable WAL is safe to replay against it.
+            self.wal_cache.clear();
+            let final_pages = st.db_pages_at_commit;
+            st.reset_after_full_checkpoint(final_pages);
+            self.wal_storage.sync()?;
+            return Ok(CheckpointResult {
+                busy: false,
+                log_frames: 0,
+                checkpointed_frames: 0,
+            });
+        }
+    }
+
+    Ok(CheckpointResult {
+        busy: blocked || (mode == CheckpointMode::Truncate && !no_readers),
+        log_frames: committed,
+        checkpointed_frames: target_cp,
+    })
+}
+```
+
+请细品这段代码中两处堪称教科书级的并发防错设计：
+
+1. **只刷 `(checkpointed_frame ..= safe_limit]` 内每页的最新版本**：
+   假设当前 `committed_frame = 8`，有 3 个并发读者分别停在 `R1(mark=0)`、`R2(mark=3)`、`R3(mark=5)`，下表展示了随着读者逐个 `Drop`，`safe_limit` 如何步步安全推进：
+
+   | 活跃读者集合 `readers` | `safe_limit = min(readers)` | `Passive` Checkpoint 动作 | 返回值 `(busy, log, cp)` |
+   | :--- | :---: | :--- | :---: |
+   | `{R1:0, R2:3, R3:5}` | `0` | 什么都不写（保护 `R1` 回退主库！） | `(true, 8, 0)` |
+   | `R1` Drop → `{R2:3, R3:5}` | `3` | 安全回写 Frame `1..=3` 最新页到主库 | `(true, 8, 3)` |
+   | `R2` Drop → `{R3:5}` | `5` | 安全回写 Frame `4..=5` 最新页到主库 | `(true, 8, 5)` |
+   | `R3` Drop → `{}` | `8` | 回写 Frame `6..=8`；Passive 保留日志，仅 Truncate 截断 WAL 归零 | Passive: `(false, 8, 8)`；Truncate: `(false, 0, 0)` |
+
+2. **写锁下的 Double-Check（二次确认）与代际盐值轮换**：
+   Checkpoint 和读者注册现在共享 `write_lock`，避免 rollback 原地提交或代际切换时插入新读者。已注册读者仍可读取历史快照，且析构注销不需等待该门闩。截断 WAL 前在 `state.write()` 锁内再次确认 `st.readers.is_empty() && st.checkpointed_frame == st.committed_frame`。随后调用 `reset_after_full_checkpoint` 递增 `generation` 并使用黄金比例常数轮换 `salt1`/`salt2`：
+
+```rust
+// src/transaction/wal/state.rs
+pub fn reset_after_full_checkpoint(&mut self, final_db_pages: u32) {
+    self.generation += 1;
+    self.salt1 = self.salt1.wrapping_add(0x9E37_79B9);
+    self.salt2 = self.salt2.wrapping_add(0x85EB_CA6B);
+    self.last_crc = 0;
+    self.committed_frame = 0;
+    self.checkpointed_frame = 0;
+    self.db_pages_at_commit = final_db_pages;
+    self.commit_db_pages.clear();
+    self.commit_db_pages.insert(0, final_db_pages);
+    self.index.clear();
+}
+```
+
+---
+
+## 23.4 真实踩坑复盘（P0-4）：`prepare_for_sqlite3()` 与切模式竟静默忽略了 `busy` Checkpoint！
+
+即使 `WalEngine::checkpoint()` 本身写得滴水不漏，只要上层调用者**忘了检查它返回的 `CheckpointResult.busy`**，依然会酿成严重的 **P0 级数据丢失与一致性事故**！
+
+来看外部验收测试 `tests/acceptance_review.rs` 中的两个真实用例：
+
+```rust
+// tests/acceptance_review.rs
+#[test]
+fn handoff_must_report_blocked_checkpoint() {
+    let (_dir, path, db) = file_db();
+    db.set_journal_mode(JournalMode::Wal).unwrap();
+    let old = db.begin_read_snapshot().unwrap();
+    db.execute("UPDATE t SET v=1;").unwrap();
+    // 仍有读者阻止回写时，成功的交接信号会误导调用方。
+    let res = db.prepare_for_sqlite3();
+    if res.is_ok() {
+        let published = _dir.path().join("published.db");
+        std::fs::copy(&path, &published).unwrap();
+        assert_eq!(
+            official(&published, "SELECT v FROM t;"),
+            "1",
+            "交接报告成功，但主库副本仍是旧值"
+        );
+    }
+    drop(old);
+    db.prepare_for_sqlite3().unwrap();
+    drop(db);
+    assert_eq!(official(&path, "SELECT v FROM t;"), "1");
+}
+
+#[test]
+fn switch_mode_must_not_lose_commits() {
+    let (_dir, path, db) = file_db();
+    db.set_journal_mode(JournalMode::Wal).unwrap();
+    let old = db.begin_read_snapshot().unwrap();
+    db.execute("UPDATE t SET v=1;").unwrap();
+    let switch = db.set_journal_mode(JournalMode::RollbackJournal);
+    drop(old);
+    if switch.is_err() {
+        db.set_journal_mode(JournalMode::RollbackJournal).unwrap();
+    }
+    db.execute("UPDATE t SET v=2;").unwrap();
+    db.prepare_for_sqlite3().unwrap();
+    drop(db);
+    assert_eq!(official(&path, "SELECT v FROM t;"), "2");
+}
+```
+
+### 根因与修复
+
+旧版 `Database::prepare_for_sqlite3()` 和 `Database::set_journal_mode()` 里，都只写了短短一行：
+```rust
+// ❌ 旧版代码：忽略了 CheckpointResult 中的 busy 和 log_frames！
+let _ = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
+```
+当有活跃读者 `old` 挡路时，`checkpoint(Truncate)` 忠实地返回了 `Ok(CheckpointResult { busy: true, log_frames: 2, checkpointed_frames: 0 })`——没有报 `Err`，因为被活跃读者阻塞是 Checkpoint 的正常返回值！结果：
+1. `prepare_for_sqlite3()` 误报 `Ok(())`，调用方满心欢喜地把主库 `.db` 拷贝给官方 `sqlite3`，读出来的却是过时的 `0`；
+2. `set_journal_mode(RollbackJournal)` 在 WAL 还没清空的情况下强行切回了 RollbackJournal，导致后续 `UPDATE t SET v=2` 绕过 WAL 写主库，最后被残留 WAL 覆盖丢失！
+
+修复后的 `src/database.rs` 极其果断——**凡是需要保证 WAL 彻底清空交接的入口，只要 `res.busy || res.log_frames > 0`，一律返回 `Err(Error::DatabaseLocked)`**：
+
+```rust
+// src/database.rs
+pub fn set_journal_mode(&self, mode: JournalMode) -> Result<()> {
+    if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+        return Err(Error::Transaction(
+            "database requires recovery; journal mode switch blocked".into(),
+        ));
+    }
+    // Journal mode is a database-wide setting; a live writer must not
+    // change persistence protocol halfway through its transaction.
+    let writer_busy = self.inner.writer_busy.lock();
+    if *writer_busy {
+        return Err(Error::DatabaseLocked);
+    }
+    let mut cur = self.inner.mode.lock();
+    if *cur != mode && self.inner.wal.active_reader_count() > 0 {
+        return Err(Error::DatabaseLocked);
+    }
+    if *cur == JournalMode::Wal && mode == JournalMode::RollbackJournal {
+        // P0-4 fix: NEVER switch away from WAL while active readers block Truncate Checkpoint!
+        let res = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
+        if res.busy || res.log_frames > 0 {
+            return Err(Error::DatabaseLocked);
+        }
+    }
+    *cur = mode;
+    Ok(())
+}
+
+pub fn prepare_for_sqlite3(&self) -> Result<()> {
+    if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+        return Err(Error::Transaction(
+            "database is in RecoveryRequired state; handoff blocked until recovered".into(),
+        ));
+    }
+    let writer_busy = self.inner.writer_busy.lock();
+    if *writer_busy || self.inner.wal.active_reader_count() > 0 {
+        return Err(Error::DatabaseLocked);
+    }
+    let res = self.inner.wal.checkpoint(CheckpointMode::Truncate)?;
+    if res.busy || res.log_frames > 0 {
+        return Err(Error::DatabaseLocked);
+    }
+    self.inner.main_db.sync()?;
+    if let Some(ref p) = self.inner.db_path {
+        let _ = sync_parent_dir(p);
+    }
+    Ok(())
+}
+```
+
+---
+
+## 23.5 三层版本感知缓存与 `BusySnapshot` 写升级检测
+
+### 1. 为什么 MVCC 绝不能把未提交脏页或 WAL 帧塞进全局 `MainDbCache`？
+
+设想一下：如果我们只有一个按 `PageId` 索引的全局 LRU 缓存，写事务一改 `Page 5` 就放进缓存，或者新读者把 `Frame 1` 的 `Page 5` 放进全局 `MainDbCache`，那么旧读者查 `MainDbCache.get(PageId(5))` 瞬间就会读到错误版本！
+
+因此在 `src/storage/cache.rs` 与 `src/transaction/` 中，我们严格实行 **三层隔离的版本感知缓存架构**：
+
+| 缓存层级 | 数据结构 | 缓存键 | 存放内容与不变量 |
+| :---: | :--- | :--- | :--- |
+| **L1：事务私有写集** | `WriteTransaction::dirty_pages` | `PageId` | 仅当前未提交写事务可见；事务回滚直接丢弃，**永不污染全局缓存** |
+| **L2：WAL 帧缓存** | `WalFrameCache` | **`(wal_generation, frame_no)`** | 某一代 WAL 内的帧一旦写入即**永久不可变**！不同 `read_mark` 的并发读者安全共享，绝不串版本 |
+| **L3：主库净页缓存** | `MainDbCache` | `PageId` | **仅存主 `.db` 中已提交的干净页**；驱逐（Eviction）永不触发写盘，绝不破坏事务原子性 |
+
+来看 `src/storage/cache.rs` 中 `MainDbCache` 与 `WalFrameCache` 的极简高效实现——两者均以 `Arc<PageBuf>` 为值，并发读者命中缓存时只需原子引用计数 `+1`，彻底消灭 4KB 内存拷贝：
+
+```rust
+// src/storage/cache.rs
+pub struct MainDbCache {
+    inner: Mutex<LruCache<PageId, Arc<PageBuf>>>,
+}
+
+impl MainDbCache {
+    pub fn get(&self, id: PageId) -> Option<Arc<PageBuf>> {
+        self.inner.lock().get(&id).cloned()
+    }
+    pub fn put_clean(&self, id: PageId, page: Arc<PageBuf>) {
+        self.inner.lock().put(id, page);
+    }
+    pub fn clear(&self) {
+        self.inner.lock().clear();
+    }
+}
+
+pub struct WalFrameCache {
+    inner: Mutex<LruCache<(u64, u64), Arc<PageBuf>>>,
+}
+
+impl WalFrameCache {
+    pub fn get(&self, generation: u64, frame_no: u64) -> Option<Arc<PageBuf>> {
+        self.inner.lock().get(&(generation, frame_no)).cloned()
+    }
+    pub fn put(&self, generation: u64, frame_no: u64, page: Arc<PageBuf>) {
+        self.inner.lock().put((generation, frame_no), page);
+    }
+    pub fn clear(&self) {
+        self.inner.lock().clear();
+    }
+}
+```
+
+看看 `WalReadSnapshot::read_page`（位于 `src/transaction/wal/engine.rs`）如何按 `WAL Index -> WalFrameCache -> wal_storage -> MainDbCache -> main_db` 的清晰层次穿透读取：
+
+```rust
+// src/transaction/wal/engine.rs
+impl PageReader for WalReadSnapshot {
+    fn read_page(&self, id: PageId) -> Result<Arc<PageBuf>> {
+        if id.get() > self.db_pages {
+            return Err(Error::Corrupt(format!(
+                "{id} exceeds snapshot page count {}",
+                self.db_pages
+            )));
+        }
+        let found = self.state.read().lookup_frame(id, self.read_mark);
+        if let Some((wal_gen, entry)) = found {
+            if let Some(cached) = self.wal_cache.get(wal_gen, entry.frame_no) {
+                return Ok(cached);
+            }
+            let mut buf = [0u8; PAGE_SIZE];
+            self.wal_storage
+                .read_at(entry.file_offset + (WAL_FRAME_HEADER_SIZE as u64), &mut buf)?;
+            let arc = Arc::new(buf);
+            self.wal_cache.put(wal_gen, entry.frame_no, Arc::clone(&arc));
+            return Ok(arc);
+        }
+        if let Some(cached) = self.main_cache.get(id) {
+            return Ok(cached);
+        }
+        let mut buf = [0u8; PAGE_SIZE];
+        self.main_db.read_at(id.file_offset(PAGE_SIZE), &mut buf)?;
+        let arc = Arc::new(buf);
+        self.main_cache.put_clean(id, Arc::clone(&arc));
+        Ok(arc)
+    }
+}
+```
+
+### 2. `Error::BusySnapshot`：防止“陈旧读快照升级写入”引发写偏斜与覆盖丢失
+
+假设事务 A 在 `read_mark = 0` 时开启 `BEGIN;`，读到 `val = 100`；随后事务 B 把 `val` 改成了 `200` 并提交（`committed_frame = 2`）；现在事务 A 试图基于 `mark = 0` 的过时快照提交 `UPDATE state SET val = 150`！如果放行，事务 B 的修改就会被静默覆盖（Lost Update）！
+
+在 `WalEngine::validate_write_upgrade` 与 `commit_pages` 中，我们严格校验快照基准帧：
+
+```rust
+// src/transaction/wal/engine.rs
+pub fn validate_write_upgrade(&self, snapshot_read_mark: FrameNo) -> Result<()> {
+    let cur = self.state.read().committed_frame;
+    if snapshot_read_mark < cur {
+        return Err(Error::BusySnapshot);
+    }
+    Ok(())
+}
+```
+
+同时在 `commit_pages` 持有 `write_lock` 后，还会再次检查 `if let Some(base) = expected_base_frame && base < st.committed_frame { return Err(Error::BusySnapshot); }`——对应官方 SQLite 著名的 `SQLITE_BUSY_SNAPSHOT` 错误码！
+
+> **🦀 Rust 惯用法与避坑：诚实准确的并发模型声明**
+> 在工程文档与代码注释中，切忌把所有高并发设计都盲目吹嘘为“无锁（Lock-Free）”。我们在 `src/transaction/wal/engine.rs` 的文档注释中明确声明：**`WalEngine` 采用 `parking_lot::RwLock` 与 `Mutex` 的短临界区协调单进程内多读者与单写者的 MVCC 快照隔离，而非学术意义上的 Lock-Free / Wait-Free 算法；大部分页读写 I/O 不持有状态读写锁；新读者注册可能等待写者或 Checkpoint 的门闩，最终 Truncate 过程中状态锁保证代际切换的一致性；跨进程则通过 OS `flock` 保障独占访问。**
+
+---
+
+## 23.6 零 `thread::sleep` 的确定性并发测试与 `sqlite3` 互测
+
+很多并发测试喜欢用 `thread::sleep(Duration::from_millis(50))` 来碰运气制造线程交错——这在 CI 负载波动时极易变成随机抖动的 Flaky Test。在 `tests/concurrency.rs` 中，我们用 `std::sync::Barrier` 实现了 **100% 确定性**的三线程（2 读者 + 1 写者/Checkpoint）并发交错测试：
+
+```rust
+// tests/concurrency.rs
+#[test]
+fn deterministic_mvcc_readers_writer_and_checkpoint_protection() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(dir.path().join("mvcc.db")).unwrap();
+    db.set_journal_mode(JournalMode::Wal).unwrap();
+    db.execute("CREATE TABLE state(id INTEGER PRIMARY KEY, val INTEGER); INSERT INTO state VALUES(1, 100);")
+        .unwrap();
+    let _ = db.wal_checkpoint(CheckpointMode::Truncate).unwrap();
+
+    // Deterministic barrier schedule (NO thread::sleep!).
+    let b_snap_taken = Arc::new(Barrier::new(3));
+    let b_writer_done = Arc::new(Barrier::new(3));
+    let b_readers_verified = Arc::new(Barrier::new(3));
+
+    let db_r1 = db.clone();
+    let (bs1, bw1, br1) = (b_snap_taken.clone(), b_writer_done.clone(), b_readers_verified.clone());
+    let r1 = thread::spawn(move || {
+        let snap = db_r1.begin_read_snapshot().unwrap();
+        assert_eq!(snap.read_mark(), 0);
+        bs1.wait();
+        bw1.wait();
+        // Old snapshot MUST still read 100 even after writer committed 200 AND ran PASSIVE checkpoint!
+        let cat = mini_sqlite::catalog::Catalog::load(&snap).unwrap();
+        let stmt = match mini_sqlite::sql::parse_one_statement("SELECT val FROM state WHERE id = 1").unwrap() {
+            mini_sqlite::sql::Statement::Select(s) => s,
+            _ => unreachable!(),
+        };
+        let bound = mini_sqlite::sql::binder::bind_select(&cat, &stmt).unwrap();
+        let plan = mini_sqlite::planner::build_physical_plan(&cat, &bound);
+        let got = mini_sqlite::vdbe::execute_physical_plan(&snap, &plan, bound.tables.len()).unwrap();
+        assert_eq!(got.to_sqlite_list(), "100");
+        br1.wait();
+        drop(snap);
+    });
+
+    let db_r2 = db.clone();
+    let (bs2, bw2, br2) = (b_snap_taken.clone(), b_writer_done.clone(), b_readers_verified.clone());
+    let r2 = thread::spawn(move || {
+        let snap = db_r2.begin_read_snapshot().unwrap();
+        assert_eq!(snap.read_mark(), 0);
+        bs2.wait();
+        bw2.wait();
+        // Verify stale-snapshot write upgrade raises Error::BusySnapshot!
+        assert!(matches!(
+            db_r2.check_snapshot_upgrade(&snap),
+            Err(Error::BusySnapshot)
+        ));
+        br2.wait();
+        drop(snap);
+    });
+
+    b_snap_taken.wait();
+    db.execute("UPDATE state SET val = 200 WHERE id = 1;").unwrap();
+    let cp_mid = db.wal_checkpoint(CheckpointMode::Passive).unwrap();
+    assert!(cp_mid.busy, "checkpoint must stop before overwriting active readers' base pages");
+    b_writer_done.wait();
+
+    // New reader outside old snapshots sees 200 immediately!
+    assert_eq!(
+        db.execute("SELECT val FROM state WHERE id = 1;").unwrap().to_sqlite_list(),
+        "200"
+    );
+    b_readers_verified.wait();
+
+    r1.join().unwrap();
+    r2.join().unwrap();
+
+    // Once all readers drop (via RAII Drop), TRUNCATE checkpoint resets WAL to 0!
+    assert_eq!(db.active_reader_count(), 0);
+    let cp_final = db.wal_checkpoint(CheckpointMode::Truncate).unwrap();
+    assert!(!cp_final.busy);
+    assert_eq!(cp_final.log_frames, 0);
+    assert_eq!(
+        db.execute("SELECT val FROM state WHERE id = 1;").unwrap().to_sqlite_list(),
+        "200"
+    );
+}
+```
+
+> **🔬 动手与 sqlite3 互测：验证 MVCC、Checkpoint 保护与 P0-4 回归**
+> 在终端运行以下 4 条测试，亲眼见证 3 线程确定性交错与官方 `sqlite3` 双向校验全绿通过：
+> ```bash
+> cargo test --test concurrency
+> cargo test --test review_reference_cases review_case_4
+> cargo test --test acceptance_review handoff_must_report_blocked_checkpoint
+> cargo test --offline --locked --test acceptance_review switch_mode_must_not_lose_commits
+> cargo test --offline --locked --test durability_matrix connection_barrier_schedule_rejects_stale_wal_upgrade
+> cargo test --offline --locked --test durability_matrix failed_snapshot_header_read_releases_registration
+> cargo test --offline --locked --test durability_matrix failed_checkpoint_wal_truncate_sync_does_not_leave_dangling_frame_index
+> cargo test --offline --locked --test durability_matrix journal_mode_switch_and_handoff_are_blocked_by_active_writer
+> ```
+> 下面是 `tests/review_reference_cases.rs` 中 `review_case_4` 的核心验证步骤，完整覆盖了本章开场反例（旧读者首次读 `target` 看到 `1`、新读者看到 `2`、旧读者 `Drop` 后 `Truncate` Checkpoint 归零、最后交由官方 `sqlite3` 校验 `PRAGMA integrity_check == ok`）：
+>
+> ```rust
+> // tests/review_reference_cases.rs (节选)
+> let old_snap = db.begin_read_snapshot().unwrap();
+> assert_eq!(old_snap.read_mark(), 0);
+> db.execute("UPDATE target SET x = 2;").unwrap();
+>
+> // PASSIVE Checkpoint MUST NOT overwrite main DB pages needed by `old_snap`!
+> let cp_during = db.wal_checkpoint(CheckpointMode::Passive).unwrap();
+> assert!(cp_during.busy);
+> assert!(cp_during.log_frames > cp_during.checkpointed_frames);
+>
+> // Old reader reads `target` for the VERY FIRST TIME and MUST still see `1`!
+> let old_val = execute_physical_plan(&old_snap, &plan, bound.tables.len()).unwrap();
+> assert_eq!(old_val.to_sqlite_list(), "1");
+> assert_eq!(db.execute("SELECT x FROM target;").unwrap().to_sqlite_list(), "2");
+>
+> drop(old_snap);
+> let cp_done = db.wal_checkpoint(CheckpointMode::Truncate).unwrap();
+> assert!(!cp_done.busy && cp_done.log_frames == 0 && cp_done.checkpointed_frames == 0);
+> db.prepare_for_sqlite3().unwrap();
+> ```
+
+### 一次失败的注册，为什么会永久阻塞 Checkpoint？
+
+RAII 注销依赖成功创建 `WalReadSnapshot`。但是 `begin_read` 在登记读者后需要读取并解析根页；如果第一张页读失败，RAII 对象尚未构建，简单写成 `let header = ...?;` 会遗留一个幽灵读者。实际实现的错误分支需要显式注销：
+
+```rust
+// src/transaction/wal/engine.rs（生产路径）
+pub fn begin_read(&self) -> Result<WalReadSnapshot> {
+    // Serialize registration with rollback-mode in-place writes and WAL checkpoint reset.
+    let _wg = self.write_lock.lock();
+    let (snapshot_id, read_mark, db_pages) = self.state.write().register_reader();
+    let header = match self.read_header_at_mark(read_mark, db_pages) {
+        Ok(header) => header,
+        Err(error) => {
+            self.state.write().unregister_reader(snapshot_id);
+            return Err(error);
+        }
+    };
+    Ok(WalReadSnapshot {
+        snapshot_id,
+        read_mark,
+        db_pages,
+        header,
+        main_db: Arc::clone(&self.main_db),
+        wal_storage: Arc::clone(&self.wal_storage),
+        main_cache: Arc::clone(&self.main_cache),
+        wal_cache: Arc::clone(&self.wal_cache),
+        state: Arc::clone(&self.state),
+    })
+}
+```
+
+回归 `failed_snapshot_header_read_releases_registration` 使用一个空缓存的底层 `WalEngine`，在第一次 `read_at` 注入瞬时 I/O 错误。它检查 `begin_read` 报错后 `active_reader_count() == 0`，接着再次成功注册并通过 RAII 注销。另一个回归 `failed_checkpoint_wal_truncate_sync_does_not_leave_dangling_frame_index` 使用 24 个 WAL 帧和容量仅 16 页的缓存。它令 `set_len(0)` 成功、紧随其后的 WAL flush 报错，再读已经被换出缓存的页。旧顺序会通过索引读取一个已被截断的文件；新顺序在主库同步成功之后、截断 WAL 后先清除当前代际索引，再尝试同步 WAL 文件长度。如果最终同步失败，主库已持久化，新读者仍可正确读取；若突然断电导致旧 WAL 重现，其完整前缀仍可安全回放。
+
+在实际 `Connection` 层的 Barrier 实验中，旧读者 `BEGIN; SELECT` 看到 10，新写者独立提交后看到 11；旧读者再次 SELECT 必须仍为 10；试图升级 UPDATE 时得到 `Error::BusySnapshot`，纯读 COMMIT 正常结束；释放最后一个读者后才能完成 Truncate。没有用 sleep 猜测顺序。需要注意，当前数据库采用数据库级写者版本而非行级冲突检测，过时快照即使尝试修改一条无关记录也会被保守拒绝。
+
+---
+
+## 23.7 本章小结与关键不变量
+
+至此，**Part 5：事务、崩溃恢复与并发控制** 圆满收官！我们用不到 1500 行清晰可审阅的 Rust 代码，把工业界嵌入式数据库最难啃的语句级保存点、11 步 Rollback Journal、WAL 顺序日志、MVCC 快照隔离与安全 Checkpoint 全部打通并通过了严苛的故障注入与并发验证。
+
+| 不变量编号 | 核心不变量 | 所在文件 |
+| :---: | :--- | :--- |
+| **I-23.1** | `register_reader` 必须在同一把 `state.write()` 锁内原子捕获 `read_mark` 并登记至 `readers` | `src/transaction/wal/state.rs` |
+| **I-23.2** | Checkpoint 绝不向主 `.db` 回写任何 `frame_no > safe_limit`（`min(readers)`）的帧 | `src/transaction/wal/engine.rs` |
+| **I-23.3** | `WalReadSnapshot` 必须通过 RAII `Drop` 自动注销，防止僵尸读者永久卡死 Checkpoint | `src/transaction/wal/engine.rs` |
+| **I-23.4** | `prepare_for_sqlite3()` 与切回 `RollbackJournal` 必须拦截 `busy \|\| log_frames > 0` 并返回 `DatabaseLocked`（P0-4） | `src/database.rs` |
+| **I-23.5** | 三层缓存严格隔离：`dirty_pages`（未提交）→ `WalFrameCache(gen, frame)` → `MainDbCache(pid)` | `src/storage/cache.rs`, `engine.rs` |
+| **I-23.6** | 陈旧快照升级写入（`read_mark < committed_frame`）必须拒绝并返回 `Error::BusySnapshot` | `src/transaction/wal/engine.rs` |
+
+本章对应初版历史 Git Tag：`ch23-mvcc-snapshot`。下一章（第 24 章）将是全书的终章：我们将汇总差分测试、属性测试（Proptest）、破坏性 Fuzzing 与面向未来的架构演进路线图！
+
+---
+
+## 23.8 思考题与动手练习
+
+1. **长事务导致 WAL 无限膨胀（Checkpoint Starvation）**：
+   假设后台有一个分析报表线程开启了 `WalReadSnapshot` 并一连跑了 30 分钟，期间前台每秒提交 1000 笔写事务。按照本章的安全规则，`-mini-wal` 会不断增长到数 GB！思考：为什么 SQLite 提供了 `PRAGMA wal_checkpoint(RESTART)` 和 `PRAGMA wal_checkpoint(FULL)`？它们是如何通过阻塞新读者来给 Checkpoint 腾出重置窗口的？
+2. **为什么 `WalState::commit_db_pages` 要按 `FrameNo` 记录历史页数？**
+   设想 `read_mark = 2` 时数据库只有 4 页，随后 Frame 3 执行 `DROP TABLE` 并把数据库截断收缩到了 3 页（或扩展到了 6 页）。如果 `WalReadSnapshot` 只读取最新的 `db_pages_at_commit` 而不是 `commit_db_pages.range(..=mark).next_back()`，旧读者在访问第 4 页时会发生什么？
+3. **验证 `WalFrameCache` 为什么必须带上 `wal_generation`**：
+   假设 `WalFrameCache` 的键只有 `frame_no: u64`（没有 `generation`），请构造一个 3 步复现序列：先读 `Frame 1`，触发一次 `Truncate` Checkpoint 后忘记清空 `wal_cache`，新写入下一代的 `Frame 1`——会发生什么灾难？有了 `(generation, frame_no)` 作为复合键后，即使不立刻清空缓存，旧代的缓存项还会被误命中吗？
+4. **多写者冲突与 `BUSY` 重试策略**：
+   当两个 `Connection` 同时开启 `BEGIN;`、各自读完快照后都尝试 `UPDATE` 并 `COMMIT;` 时，后提交的那个会收到 `Error::BusySnapshot`。请仿照 SQLite 的 `BEGIN IMMEDIATE`（在事务开始时就抢占写锁），思考如何在 `Connection` 中增加 `BEGIN IMMEDIATE` 语法，把写冲突提前到事务起始阶段而非提交阶段！
+
+## 阶段源码实验（v2）
+
+以下是从**独立的教学源码标签 `v2-ch23-mvcc-snapshot`** 直接读取的完整测试文件。此版本是逐章可编译的阶段实现；本章其他较晚出现的 SQL 或综合审核实验应在 `v2-ch24-final` 中运行。在学习副本中切换标签，不要切换有未提交修改的工作区。
+
+```bash
+git switch --detach v2-ch23-mvcc-snapshot
+cargo test --offline --locked --test chapter_23
+```
+
+文件 `tests/chapter_23.rs`：
+
+```rust
+use mini_sqlite::transaction::wal::SnapshotRegistry;
+#[test]
+fn oldest_snapshot_watermark() {
+    let mut r = SnapshotRegistry::new();
+    let first = r.register(2);
+    let _second = r.register(9);
+    assert_eq!(r.min_read_mark(), Some(2));
+    r.unregister(first);
+    assert_eq!(r.min_read_mark(), Some(9));
+}
+```
+
+可进一步运行该阶段全部测试：`cargo test --offline --locked`。先阅读本阶段断言，再对照前一章的源码增量；如需复核全部阶段，无需手动切换主仓库，运行最终工程中的 `python3 book/verify_chapter_versions.py` 即可。

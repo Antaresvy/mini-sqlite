@@ -1,15 +1,11 @@
 use std::collections::BTreeMap;
 
+use crate::transaction::wal::index::WalIndex;
+use crate::transaction::wal::snapshot::SnapshotRegistry;
 use crate::types::PageId;
 
-pub type SnapshotId = u64;
-pub type FrameNo = u64;
-
-#[derive(Debug, Clone, Copy)]
-pub struct FrameEntry {
-    pub frame_no: FrameNo,
-    pub file_offset: u64,
-}
+pub use crate::transaction::wal::index::{FrameEntry, FrameNo};
+pub use crate::transaction::wal::snapshot::SnapshotId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointMode {
@@ -42,12 +38,11 @@ pub struct WalState {
     /// Per-commit snapshot of `db_pages` so older readers see exact page bounds.
     pub commit_db_pages: BTreeMap<FrameNo, u32>,
     /// Multi-version frame index: `PageId -> Vec<FrameEntry>` sorted ascending by `frame_no`.
-    pub index: BTreeMap<PageId, Vec<FrameEntry>>,
+    pub index: WalIndex,
     /// Active reader Snapshot Registry (`SnapshotId -> read_mark`).
     ///
     /// Checkpoint MUST NEVER overwrite main `.db` pages with frames `> min(readers.values())`!
-    pub readers: BTreeMap<SnapshotId, FrameNo>,
-    next_snapshot_id: SnapshotId,
+    pub readers: SnapshotRegistry,
 }
 
 impl WalState {
@@ -63,18 +58,15 @@ impl WalState {
             checkpointed_frame: 0,
             db_pages_at_commit: initial_db_pages,
             commit_db_pages,
-            index: BTreeMap::new(),
-            readers: BTreeMap::new(),
-            next_snapshot_id: 1,
+            index: WalIndex::new(),
+            readers: SnapshotRegistry::new(),
         }
     }
 
     /// Atomically capture `read_mark = committed_frame` and register the active reader.
     pub fn register_reader(&mut self) -> (SnapshotId, FrameNo, u32) {
-        let id = self.next_snapshot_id;
-        self.next_snapshot_id += 1;
         let mark = self.committed_frame;
-        self.readers.insert(id, mark);
+        let id = self.readers.register(mark);
         let db_pages = self
             .commit_db_pages
             .range(..=mark)
@@ -85,28 +77,20 @@ impl WalState {
     }
 
     pub fn unregister_reader(&mut self, id: SnapshotId) {
-        self.readers.remove(&id);
+        self.readers.unregister(id);
     }
 
     /// Locate the latest frame entry for `page_id` visible to snapshot `read_mark` (`frame_no <= read_mark`).
     pub fn lookup_frame(&self, page_id: PageId, read_mark: FrameNo) -> Option<(u64, FrameEntry)> {
-        let entries = self.index.get(&page_id)?;
-        let pos = entries.partition_point(|e| e.frame_no <= read_mark);
-        if pos == 0 {
-            None
-        } else {
-            Some((self.generation, entries[pos - 1]))
-        }
+        self.index
+            .lookup(page_id, read_mark)
+            .map(|entry| (self.generation, entry))
     }
 
     /// Safe upper bound of frames that Checkpoint may write back to main `.db`
     /// without destroying older page images still required by active readers.
     pub fn checkpoint_safe_limit(&self) -> FrameNo {
-        self.readers
-            .values()
-            .copied()
-            .min()
-            .unwrap_or(self.committed_frame)
+        self.readers.min_read_mark().unwrap_or(self.committed_frame)
     }
 
     pub fn reset_after_full_checkpoint(&mut self, final_db_pages: u32) {

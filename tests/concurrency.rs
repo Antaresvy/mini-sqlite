@@ -21,7 +21,11 @@ fn deterministic_mvcc_readers_writer_and_checkpoint_protection() {
     let b_readers_verified = Arc::new(Barrier::new(3));
 
     let db_r1 = db.clone();
-    let (bs1, bw1, br1) = (b_snap_taken.clone(), b_writer_done.clone(), b_readers_verified.clone());
+    let (bs1, bw1, br1) = (
+        b_snap_taken.clone(),
+        b_writer_done.clone(),
+        b_readers_verified.clone(),
+    );
     let r1 = thread::spawn(move || {
         let snap = db_r1.begin_read_snapshot().unwrap();
         assert_eq!(snap.read_mark(), 0);
@@ -29,20 +33,27 @@ fn deterministic_mvcc_readers_writer_and_checkpoint_protection() {
         bw1.wait();
         // Old snapshot MUST still read 100 even after writer committed 200 AND ran PASSIVE checkpoint!
         let cat = mini_sqlite::catalog::Catalog::load(&snap).unwrap();
-        let stmt = match mini_sqlite::sql::parse_one_statement("SELECT val FROM state WHERE id = 1").unwrap() {
+        let stmt = match mini_sqlite::sql::parse_one_statement("SELECT val FROM state WHERE id = 1")
+            .unwrap()
+        {
             mini_sqlite::sql::Statement::Select(s) => s,
             _ => unreachable!(),
         };
         let bound = mini_sqlite::sql::binder::bind_select(&cat, &stmt).unwrap();
         let plan = mini_sqlite::planner::build_physical_plan(&cat, &bound);
-        let got = mini_sqlite::vdbe::execute_physical_plan(&snap, &plan, bound.tables.len()).unwrap();
+        let got =
+            mini_sqlite::vdbe::execute_physical_plan(&snap, &plan, bound.tables.len()).unwrap();
         assert_eq!(got.to_sqlite_list(), "100");
         br1.wait();
         drop(snap);
     });
 
     let db_r2 = db.clone();
-    let (bs2, bw2, br2) = (b_snap_taken.clone(), b_writer_done.clone(), b_readers_verified.clone());
+    let (bs2, bw2, br2) = (
+        b_snap_taken.clone(),
+        b_writer_done.clone(),
+        b_readers_verified.clone(),
+    );
     let r2 = thread::spawn(move || {
         let snap = db_r2.begin_read_snapshot().unwrap();
         assert_eq!(snap.read_mark(), 0);
@@ -58,14 +69,20 @@ fn deterministic_mvcc_readers_writer_and_checkpoint_protection() {
     });
 
     b_snap_taken.wait();
-    db.execute("UPDATE state SET val = 200 WHERE id = 1;").unwrap();
+    db.execute("UPDATE state SET val = 200 WHERE id = 1;")
+        .unwrap();
     let cp_mid = db.wal_checkpoint(CheckpointMode::Passive).unwrap();
-    assert!(cp_mid.busy, "checkpoint must stop before overwriting active readers' base pages");
+    assert!(
+        cp_mid.busy,
+        "checkpoint must stop before overwriting active readers' base pages"
+    );
     b_writer_done.wait();
 
     // New reader outside old snapshots sees 200 immediately!
     assert_eq!(
-        db.execute("SELECT val FROM state WHERE id = 1;").unwrap().to_sqlite_list(),
+        db.execute("SELECT val FROM state WHERE id = 1;")
+            .unwrap()
+            .to_sqlite_list(),
         "200"
     );
     b_readers_verified.wait();
@@ -79,7 +96,9 @@ fn deterministic_mvcc_readers_writer_and_checkpoint_protection() {
     assert!(!cp_final.busy);
     assert_eq!(cp_final.log_frames, 0);
     assert_eq!(
-        db.execute("SELECT val FROM state WHERE id = 1;").unwrap().to_sqlite_list(),
+        db.execute("SELECT val FROM state WHERE id = 1;")
+            .unwrap()
+            .to_sqlite_list(),
         "200"
     );
 }

@@ -27,6 +27,4 @@ pub use cell::{
     encode_table_leaf_cell,
 };
 pub use cursor::TableBtreeCursor;
-pub use table::{
-    max_table_rowid, scan_table_all, seek_table_rowid, table_tree_height,
-};
+pub use table::{max_table_rowid, scan_table_all, seek_table_rowid, table_tree_height};

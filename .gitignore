@@ -7,3 +7,5 @@
 *.db-shm
 *.db-mini-journal
 *.db-mini-wal
+
+/book/__pycache__/

@@ -219,4 +219,46 @@ DIAGRAMS = {
 </svg>
 <figcaption>图 23-1：RAII Snapshot Registry 保护下的 WAL 并发时间线</figcaption>
 </figure>""",
+
+    "varint_vs_leb128": """<figure class="diagram-box">
+<svg viewBox="0 0 760 155" xmlns="http://www.w3.org/2000/svg" font-family="'Noto Sans CJK SC', sans-serif">
+  <rect x="0" y="0" width="760" height="155" rx="8" fill="#fafbfc" stroke="#d8dee9"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#1e293b">SQLite 1–9 字节大端 Varint 位布局（区别于小端 LEB128）</text>
+  <rect x="35" y="45" width="72" height="44" rx="4" fill="#dbeafe" stroke="#2563eb"/><text x="71" y="64" text-anchor="middle" font-size="10" font-weight="700" fill="#1e40af">Byte 0</text><text x="71" y="80" text-anchor="middle" font-size="9" fill="#1d4ed8">1 | 7b MSB</text>
+  <rect x="115" y="45" width="72" height="44" rx="4" fill="#dbeafe" stroke="#2563eb"/><text x="151" y="64" text-anchor="middle" font-size="10" font-weight="700" fill="#1e40af">Byte 1</text><text x="151" y="80" text-anchor="middle" font-size="9" fill="#1d4ed8">1 | 7 bits</text>
+  <text x="235" y="72" text-anchor="middle" font-size="14" fill="#64748b">· · ·</text>
+  <rect x="285" y="45" width="84" height="44" rx="4" fill="#dbeafe" stroke="#2563eb"/><text x="327" y="64" text-anchor="middle" font-size="10" font-weight="700" fill="#1e40af">Byte 7</text><text x="327" y="80" text-anchor="middle" font-size="9" fill="#1d4ed8">1 | 7 bits</text>
+  <rect x="378" y="45" width="118" height="44" rx="4" fill="#fef3c7" stroke="#d97706" stroke-width="1.5"/><text x="437" y="64" text-anchor="middle" font-size="10" font-weight="700" fill="#92400e">Byte 8 (第9字节)</text><text x="437" y="80" text-anchor="middle" font-size="9" fill="#b45309">完整 8 bits (无续接位!)</text>
+  <rect x="520" y="45" width="205" height="44" rx="4" fill="#ecfdf5" stroke="#059669"/><text x="622" y="64" text-anchor="middle" font-size="10.5" font-weight="700" fill="#065f46">总有效位 = 8×7 + 8 = 64b</text><text x="622" y="80" text-anchor="middle" font-size="9" fill="#047857">覆盖完整 u64 / 补码负 rowid</text>
+  <text x="380" y="132" text-anchor="middle" font-size="10" fill="#475569">高位先行（大端）：前 8 字节最高位 0x80 表示后继存在；第 9 字节全部 8 位皆为有效数值位</text>
+</svg>
+<figcaption>图 4-1：SQLite 1–9 字节大端 Varint 位结构与 64 位无损编码原理</figcaption>
+</figure>""",
+
+    "vdbe_execution_loop": """<figure class="diagram-box">
+<svg viewBox="0 0 760 185" xmlns="http://www.w3.org/2000/svg" font-family="'Noto Sans CJK SC', sans-serif">
+  <rect x="0" y="0" width="760" height="185" rx="8" fill="#fafbfc" stroke="#d8dee9"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#1e293b">VDBE 寄存器字节码虚拟机执行循环（Vm::step）</text>
+  <rect x="35" y="48" width="145" height="92" rx="6" fill="#eff6ff" stroke="#3b82f6"/><text x="107" y="70" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8">CompiledProgram</text><text x="107" y="90" text-anchor="middle" font-size="9.5" fill="#1e40af">00: Init -&gt; 1</text><text x="107" y="106" text-anchor="middle" font-size="9.5" fill="#1e40af">02: OpenReadTable</text><text x="107" y="122" text-anchor="middle" font-size="9.5" fill="#1e40af">05: ResultRow / Next</text>
+  <rect x="215" y="48" width="160" height="92" rx="6" fill="#f3e8ff" stroke="#7c3aed" stroke-width="1.5"/><text x="295" y="72" text-anchor="middle" font-size="11.5" font-weight="700" fill="#5b21b6">Dispatch Loop (pc)</text><text x="295" y="94" text-anchor="middle" font-size="9.5" fill="#6d28d9">trace_pcs.push(pc)</text><text x="295" y="112" text-anchor="middle" font-size="9.5" fill="#6d28d9">pc += 1; match op</text><text x="295" y="128" text-anchor="middle" font-size="9.5" fill="#7c3aed">ResultRow 暂停交还控制权</text>
+  <rect x="410" y="48" width="145" height="92" rx="6" fill="#fef3c7" stroke="#d97706"/><text x="482" y="70" text-anchor="middle" font-size="11" font-weight="700" fill="#92400e">RegisterFile</text><text x="482" y="90" text-anchor="middle" font-size="9.5" fill="#78350f">r[1]: key / pred</text><text x="482" y="106" text-anchor="middle" font-size="9.5" fill="#78350f">r[2..k]: 投影输出</text><text x="482" y="122" text-anchor="middle" font-size="9.5" fill="#78350f">r[m]: Limit 计数器</text>
+  <rect x="585" y="48" width="145" height="92" rx="6" fill="#ecfdf5" stroke="#059669"/><text x="657" y="70" text-anchor="middle" font-size="11" font-weight="700" fill="#065f46">Cursors &amp; Sorter</text><text x="657" y="90" text-anchor="middle" font-size="9.5" fill="#047857">TableBtreeCursor</text><text x="657" y="106" text-anchor="middle" font-size="9.5" fill="#047857">IndexBtreeCursor</text><text x="657" y="122" text-anchor="middle" font-size="9.5" fill="#047857">EphemeralSorter</text>
+  <text x="380" y="166" text-anchor="middle" font-size="10" fill="#475569">EXPLAIN SELECT 与真实 SELECT 共享同一份 CompiledProgram，100% 所见即所执</text>
+</svg>
+<figcaption>图 14-1：mini-sqlite VDBE 寄存器虚拟机核心运行状态机</figcaption>
+</figure>""",
+
+    "journal_11_steps": """<figure class="diagram-box">
+<svg viewBox="0 0 760 165" xmlns="http://www.w3.org/2000/svg" font-family="'Noto Sans CJK SC', sans-serif">
+  <rect x="0" y="0" width="760" height="165" rx="8" fill="#fafbfc" stroke="#d8dee9"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#1e293b">Rollback Journal 持久化屏障与崩溃恢复状态机</text>
+  <rect x="25" y="48" width="122" height="54" rx="5" fill="#dbeafe" stroke="#2563eb"/><text x="86" y="70" text-anchor="middle" font-size="10" font-weight="700" fill="#1e40af">1. 写原始页镜像</text><text x="86" y="88" text-anchor="middle" font-size="9" fill="#1d4ed8">零头占位 + CRC32</text>
+  <rect x="167" y="48" width="115" height="54" rx="5" fill="#fef3c7" stroke="#d97706"/><text x="224" y="70" text-anchor="middle" font-size="10" font-weight="700" fill="#92400e">2. sync + 魔数头</text><text x="224" y="88" text-anchor="middle" font-size="9" fill="#b45309">sync → Hot Journal</text>
+  <rect x="302" y="48" width="132" height="54" rx="5" fill="#fee2e2" stroke="#dc2626"/><text x="368" y="70" text-anchor="middle" font-size="10" font-weight="700" fill="#991b1b">3. 写主库 .db</text><text x="368" y="88" text-anchor="middle" font-size="9" fill="#b91c1c">失败→立即回滚/锁定</text>
+  <rect x="454" y="48" width="118" height="54" rx="5" fill="#f3e8ff" stroke="#7c3aed"/><text x="513" y="70" text-anchor="middle" font-size="10" font-weight="700" fill="#5b21b6">4. main_db.sync</text><text x="513" y="88" text-anchor="middle" font-size="9" fill="#6d28d9">新状态持久化落盘</text>
+  <rect x="592" y="48" width="142" height="54" rx="5" fill="#dcfce7" stroke="#16a34a"/><text x="663" y="70" text-anchor="middle" font-size="10" font-weight="700" fill="#166534">5. 清零截断日志</text><text x="663" y="88" text-anchor="middle" font-size="9" fill="#15803d">journal.sync 正式提交</text>
+  <text x="380" y="135" text-anchor="middle" font-size="10" fill="#dc2626">关键约束：若步骤 3 中途失败，必须通过 Hot Journal 恢复或进入 RecoveryRequired，绝不允许下次提交清空日志！</text>
+</svg>
+<figcaption>图 21-1：Rollback Journal 双重 sync 屏障与失败恢复状态保护</figcaption>
+</figure>""",
 }

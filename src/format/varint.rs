@@ -83,7 +83,9 @@ pub fn put_varint_i64(v: i64, dst: &mut BytesMut) {
 /// Decode a SQLite 1–9 byte big-endian varint from `buf`, returning `(value, bytes_consumed)`.
 pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize)> {
     if buf.is_empty() {
-        return Err(Error::Corrupt("unexpected EOF while decoding varint".into()));
+        return Err(Error::Corrupt(
+            "unexpected EOF while decoding varint".into(),
+        ));
     }
     if buf[0] < 0x80 {
         return Ok((buf[0] as u64, 1));
@@ -157,9 +159,6 @@ mod tests {
         // Truncated varint must return Error::Corrupt, never panic
         assert!(matches!(decode_varint(&[]), Err(Error::Corrupt(_))));
         assert!(matches!(decode_varint(&[0x81]), Err(Error::Corrupt(_))));
-        assert!(matches!(
-            decode_varint(&[0x81; 8]),
-            Err(Error::Corrupt(_))
-        ));
+        assert!(matches!(decode_varint(&[0x81; 8]), Err(Error::Corrupt(_))));
     }
 }

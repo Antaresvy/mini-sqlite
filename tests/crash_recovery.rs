@@ -18,7 +18,9 @@ fn statement_guard_rolls_back_only_failing_statement_inside_explicit_tx() {
 
     // Alice(1) MUST still be present; Bob(2) and Charlie(3) MUST be rolled back!
     db.execute("COMMIT;").unwrap();
-    let res = db.execute("SELECT id, name FROM users ORDER BY id ASC;").unwrap();
+    let res = db
+        .execute("SELECT id, name FROM users ORDER BY id ASC;")
+        .unwrap();
     assert_eq!(res.to_sqlite_list(), "1|Alice");
 }
 
@@ -50,7 +52,10 @@ fn rollback_journal_recovers_from_hot_journal_and_double_crash() {
         // Simulate abrupt power loss discarding unsynced writes while leaving Hot Journal intact!
         main_db.simulate_power_loss();
         journal.simulate_power_loss();
-        assert!(journal.len().unwrap() > 0, "Hot Journal must still be on disk for crash recovery");
+        assert!(
+            journal.len().unwrap() > 0,
+            "Hot Journal must still be on disk for crash recovery"
+        );
     }
 
     // Reopen #1: inject failure DURING Hot-Journal recovery itself (genuine Double Crash!).
@@ -66,7 +71,10 @@ fn rollback_journal_recovers_from_hot_journal_and_double_crash() {
     );
     main_db.simulate_power_loss();
     journal.simulate_power_loss();
-    assert!(journal.len().unwrap() > 0, "Hot Journal must survive crashed recovery for idempotent retry");
+    assert!(
+        journal.len().unwrap() > 0,
+        "Hot Journal must survive crashed recovery for idempotent retry"
+    );
 
     // Reopen #2: idempotent Hot-Journal recovery completes cleanly -> MUST restore (100, 200)!
     let recovered = Database::open_with_storages(
@@ -76,9 +84,17 @@ fn rollback_journal_recovers_from_hot_journal_and_double_crash() {
         JournalMode::RollbackJournal,
     )
     .unwrap();
-    let rows = recovered.execute("SELECT id, bal FROM acct ORDER BY id ASC;").unwrap();
+    let rows = recovered
+        .execute("SELECT id, bal FROM acct ORDER BY id ASC;")
+        .unwrap();
     assert_eq!(rows.to_sqlite_list(), "1|100\n2|200");
-    assert_eq!(recovered.execute("PRAGMA integrity_check;").unwrap().to_sqlite_list(), "ok");
+    assert_eq!(
+        recovered
+            .execute("PRAGMA integrity_check;")
+            .unwrap()
+            .to_sqlite_list(),
+        "ok"
+    );
 }
 
 #[test]
@@ -95,8 +111,10 @@ fn rollback_journal_ignores_unsynced_torn_journal_header() {
             JournalMode::RollbackJournal,
         )
         .unwrap();
-        db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES(1, 42);")
-            .unwrap();
+        db.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES(1, 42);",
+        )
+        .unwrap();
     }
 
     // Simulate a torn journal write (only 10 bytes hit disk before power loss).
@@ -110,7 +128,10 @@ fn rollback_journal_ignores_unsynced_torn_journal_header() {
         JournalMode::RollbackJournal,
     )
     .unwrap();
-    assert_eq!(db2.execute("SELECT v FROM t;").unwrap().to_sqlite_list(), "42");
+    assert_eq!(
+        db2.execute("SELECT v FROM t;").unwrap().to_sqlite_list(),
+        "42"
+    );
     assert_eq!(journal.len().unwrap(), 0);
 }
 
@@ -130,7 +151,8 @@ fn wal_recovery_truncates_uncommitted_and_torn_trailing_frames() {
         .unwrap();
         db.execute("CREATE TABLE kv(id INTEGER PRIMARY KEY, v TEXT);")
             .unwrap();
-        db.execute("INSERT INTO kv VALUES(1, 'committed');").unwrap();
+        db.execute("INSERT INTO kv VALUES(1, 'committed');")
+            .unwrap();
         let valid_len = wal.len().unwrap();
         assert!(valid_len > 32);
 
@@ -148,11 +170,15 @@ fn wal_recovery_truncates_uncommitted_and_torn_trailing_frames() {
     )
     .unwrap();
     assert_eq!(
-        db2.execute("SELECT id, v FROM kv;").unwrap().to_sqlite_list(),
+        db2.execute("SELECT id, v FROM kv;")
+            .unwrap()
+            .to_sqlite_list(),
         "1|committed"
     );
     assert_eq!(
-        db2.execute("PRAGMA integrity_check;").unwrap().to_sqlite_list(),
+        db2.execute("PRAGMA integrity_check;")
+            .unwrap()
+            .to_sqlite_list(),
         "ok"
     );
 }

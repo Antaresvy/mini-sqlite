@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use crate::error::{Error, Result};
 use crate::format::header::{DatabaseHeader, HEADER_SIZE};
@@ -9,8 +9,7 @@ use crate::storage::cache::{MainDbCache, WalFrameCache};
 use crate::storage::io::{PAGE_SIZE, PageBuf, Storage};
 use crate::storage::pager::PageReader;
 use crate::transaction::wal::format::{
-    WAL_FRAME_HEADER_SIZE, WAL_FRAME_SIZE, WAL_HEADER_SIZE, WalFrameHeader, WalHeader,
-    frame_offset,
+    WAL_FRAME_HEADER_SIZE, WAL_FRAME_SIZE, WalFrameHeader, WalHeader, frame_offset,
 };
 use crate::transaction::wal::state::{
     CheckpointMode, CheckpointResult, FrameEntry, FrameNo, SnapshotId, WalState,
@@ -43,83 +42,11 @@ impl WalEngine {
         main_db_pages: u32,
     ) -> Result<Self> {
         let mut state = WalState::new(main_db_pages);
-        let wal_len = wal_storage.len()?;
-
-        if wal_len >= WAL_HEADER_SIZE as u64 {
-            let mut hbuf = [0u8; WAL_HEADER_SIZE];
-            wal_storage.read_at(0, &mut hbuf)?;
-            if let Some(wh) = WalHeader::decode(&hbuf) {
-                state.generation = wh.generation;
-                state.salt1 = wh.salt1;
-                state.salt2 = wh.salt2;
-
-                let max_frames = (wal_len - WAL_HEADER_SIZE as u64) / (WAL_FRAME_SIZE as u64);
-                let mut prev_crc = 0u32;
-                let mut pending: Vec<(PageId, FrameEntry, u32)> = Vec::new();
-                let mut valid_tail_frames = 0u64;
-
-                for fno in 1..=max_frames {
-                    let off = frame_offset(fno);
-                    let mut fbuf = vec![0u8; WAL_FRAME_SIZE];
-                    // P0-2 fix: propagate transient read_at I/O errors instead of breaking & truncating WAL!
-                    wal_storage.read_at(off, &mut fbuf)?;
-                    let fhdr_arr: [u8; WAL_FRAME_HEADER_SIZE] =
-                        fbuf[..WAL_FRAME_HEADER_SIZE].try_into().unwrap();
-                    let Ok(fhdr) = WalFrameHeader::decode(&fhdr_arr) else {
-                        break;
-                    };
-                    if fhdr.salt1 != wh.salt1 || fhdr.salt2 != wh.salt2 {
-                        break;
-                    }
-                    let page_slice = &fbuf[WAL_FRAME_HEADER_SIZE..];
-                    let expected_crc = WalFrameHeader::compute_cumulative_crc(
-                        prev_crc,
-                        fhdr.page_id,
-                        fhdr.db_pages_on_commit,
-                        fhdr.salt1,
-                        fhdr.salt2,
-                        page_slice,
-                    );
-                    if fhdr.cumulative_crc != expected_crc {
-                        break;
-                    }
-                    prev_crc = expected_crc;
-                    pending.push((
-                        fhdr.page_id,
-                        FrameEntry {
-                            frame_no: fno,
-                            file_offset: off,
-                        },
-                        fhdr.db_pages_on_commit,
-                    ));
-
-                    // Commit boundary: only publish frames up to the last `db_pages_on_commit > 0`!
-                    if fhdr.db_pages_on_commit > 0 {
-                        let new_pages = fhdr.db_pages_on_commit;
-                        for (pid, entry, _) in pending.drain(..) {
-                            state.index.entry(pid).or_default().push(entry);
-                        }
-                        state.committed_frame = fno;
-                        state.last_crc = prev_crc;
-                        state.db_pages_at_commit = new_pages;
-                        state.commit_db_pages.insert(fno, new_pages);
-                        valid_tail_frames = fno;
-                    }
-                }
-
-                // Truncate away any uncommitted or torn tail frames.
-                let valid_len =
-                    (WAL_HEADER_SIZE as u64) + valid_tail_frames * (WAL_FRAME_SIZE as u64);
-                if wal_len > valid_len {
-                    wal_storage.set_len(valid_len)?;
-                    wal_storage.sync()?;
-                }
-            } else {
-                // Corrupt/incomplete WAL header => start fresh.
-                wal_storage.set_len(0)?;
-                wal_storage.sync()?;
-            }
-        }
+        // Single source of truth for WAL crash recovery (`src/transaction/wal/recovery.rs`).
+        crate::transaction::wal::recovery::recover_wal_into_state(
+            wal_storage.as_ref(),
+            &mut state,
+        )?;
 
         Ok(Self {
             main_db,
@@ -134,8 +61,16 @@ impl WalEngine {
     /// Begin an isolated MVCC read transaction, atomically registering its snapshot `read_mark`
     /// inside `WalState::readers` so concurrent Checkpoints cannot overwrite its required base pages.
     pub fn begin_read(&self) -> Result<WalReadSnapshot> {
+        // Serialize registration with rollback-mode in-place writes and WAL checkpoint reset.
+        let _wg = self.write_lock.lock();
         let (snapshot_id, read_mark, db_pages) = self.state.write().register_reader();
-        let header = self.read_header_at_mark(read_mark, db_pages)?;
+        let header = match self.read_header_at_mark(read_mark, db_pages) {
+            Ok(header) => header,
+            Err(error) => {
+                self.state.write().unregister_reader(snapshot_id);
+                return Err(error);
+            }
+        };
         Ok(WalReadSnapshot {
             snapshot_id,
             read_mark,
@@ -147,6 +82,20 @@ impl WalEngine {
             wal_cache: Arc::clone(&self.wal_cache),
             state: Arc::clone(&self.state),
         })
+    }
+
+    /// Reserve the main database for an in-place rollback-journal commit.
+    ///
+    /// The committing transaction owns one registered base snapshot. Any other
+    /// snapshot still requires the old page versions, so return busy. Holding
+    /// this guard also prevents registration of a reader until the main pages
+    /// and cache are fully published (or recovery finishes).
+    pub(crate) fn lock_main_db_for_commit(&self) -> Result<MutexGuard<'_, ()>> {
+        let guard = self.write_lock.lock();
+        if self.state.read().readers.len() > 1 {
+            return Err(Error::DatabaseLocked);
+        }
+        Ok(guard)
     }
 
     /// Check whether a read snapshot can legally upgrade to a write transaction.
@@ -187,6 +136,18 @@ impl WalEngine {
                 st.committed_frame + 1,
             )
         };
+
+        // Remove bytes left by an earlier failed append before writing a new one.
+        // A committed prefix is never truncated here. A sync error may have
+        // persisted some tail bytes; subsequent success must not publish them.
+        let prefix_len = if next_fno == 1 {
+            0
+        } else {
+            frame_offset(next_fno)
+        };
+        if self.wal_storage.len()? > prefix_len {
+            self.wal_storage.set_len(prefix_len)?;
+        }
 
         // Ensure WAL header is written when starting a new generation.
         if next_fno == 1 {
@@ -246,7 +207,7 @@ impl WalEngine {
         {
             let mut st = self.state.write();
             for (pid, entry) in new_entries {
-                st.index.entry(pid).or_default().push(entry);
+                st.index.push(pid, entry);
             }
             st.committed_frame = final_committed;
             st.last_crc = prev_crc;
@@ -264,16 +225,9 @@ impl WalEngine {
         let (committed, already_cp, safe_limit, to_flush, no_readers, db_pages) = {
             let st = self.state.read();
             let safe_limit = st.checkpoint_safe_limit();
-            let mut latest_per_page: BTreeMap<PageId, FrameEntry> = BTreeMap::new();
-            for (&pid, entries) in &st.index {
-                let pos = entries.partition_point(|e| e.frame_no <= safe_limit);
-                if pos > 0 {
-                    let entry = entries[pos - 1];
-                    if entry.frame_no > st.checkpointed_frame {
-                        latest_per_page.insert(pid, entry);
-                    }
-                }
-            }
+            let latest_per_page = st
+                .index
+                .latest_frames_in_range(st.checkpointed_frame, safe_limit);
             (
                 st.committed_frame,
                 st.checkpointed_frame,
@@ -313,10 +267,14 @@ impl WalEngine {
             // Double-check under write lock that no new reader registered concurrently.
             if st.readers.is_empty() && st.checkpointed_frame == st.committed_frame {
                 self.wal_storage.set_len(0)?;
-                self.wal_storage.sync()?;
+                // Once the volatile WAL is truncated, never leave the index
+                // pointing at missing bytes, even if the following sync fails.
+                // The main database is already durable. On power loss, the
+                // previous durable WAL is safe to replay against it.
                 self.wal_cache.clear();
                 let final_pages = st.db_pages_at_commit;
                 st.reset_after_full_checkpoint(final_pages);
+                self.wal_storage.sync()?;
                 return Ok(CheckpointResult {
                     busy: false,
                     log_frames: 0,
@@ -326,7 +284,7 @@ impl WalEngine {
         }
 
         Ok(CheckpointResult {
-            busy: blocked,
+            busy: blocked || (mode == CheckpointMode::Truncate && !no_readers),
             log_frames: committed,
             checkpointed_frames: target_cp,
         })
@@ -358,12 +316,7 @@ impl WalEngine {
         Ok(hdr)
     }
 
-    fn read_page_at_mark(
-        &self,
-        id: PageId,
-        mark: FrameNo,
-        max_pages: u32,
-    ) -> Result<Arc<PageBuf>> {
+    fn read_page_at_mark(&self, id: PageId, mark: FrameNo, max_pages: u32) -> Result<Arc<PageBuf>> {
         if id.get() > max_pages {
             return Err(Error::Corrupt(format!(
                 "{id} exceeds snapshot page count {max_pages}"
@@ -391,7 +344,8 @@ impl WalEngine {
         self.wal_storage
             .read_at(entry.file_offset + (WAL_FRAME_HEADER_SIZE as u64), &mut buf)?;
         let arc = Arc::new(buf);
-        self.wal_cache.put(generation, entry.frame_no, Arc::clone(&arc));
+        self.wal_cache
+            .put(generation, entry.frame_no, Arc::clone(&arc));
         Ok(arc)
     }
 }
@@ -442,7 +396,8 @@ impl PageReader for WalReadSnapshot {
             self.wal_storage
                 .read_at(entry.file_offset + (WAL_FRAME_HEADER_SIZE as u64), &mut buf)?;
             let arc = Arc::new(buf);
-            self.wal_cache.put(wal_gen, entry.frame_no, Arc::clone(&arc));
+            self.wal_cache
+                .put(wal_gen, entry.frame_no, Arc::clone(&arc));
             return Ok(arc);
         }
         if let Some(cached) = self.main_cache.get(id) {
