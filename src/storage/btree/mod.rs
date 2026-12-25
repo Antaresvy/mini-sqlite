@@ -17,3 +17,9 @@ pub use cell::{
     encode_index_interior_cell, encode_index_leaf_cell, encode_table_interior_cell,
     encode_table_leaf_cell,
 };
+pub mod index;
+pub use index::{
+    IndexBtreeCursor, count_index_cells_by_level, decode_index_key, encode_index_key,
+    free_index_btree, index_btree_delete, index_btree_insert, init_empty_index_root,
+    scan_index_all,
+};

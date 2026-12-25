@@ -1,6 +1,6 @@
-# Mini-SQLite 第 15 章（第十一轮修订教材同步（主线 0d681cc））
+# Mini-SQLite 第 16 章（第十一轮修订教材同步（主线 0d681cc））
 
-本章的源码与测试位于 `ch15`。先运行 `cargo test --offline --locked --test chapter_15`，再运行 `cargo test --offline --locked` 检查已经完成的各章。
+本章的源码与测试位于 `ch16`。先运行 `cargo test --offline --locked --test chapter_16`，再运行 `cargo test --offline --locked` 检查已经完成的各章。
 
 完整 CLI、交接和 SQL 实验使用 `ch24`。全书复核脚本随主线提供，在干净的学习副本运行以下命令。
 
