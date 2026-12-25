@@ -56,11 +56,33 @@ fn main() -> anyhow::Result<()> {
 fn run_meta_or_sql(db_path: Option<&PathBuf>, cmd: &str) -> anyhow::Result<()> {
     if cmd == ".help" {
         println!(".dbinfo          Show parsed 100-byte SQLite file header");
+        println!(".tables          List user tables in sqlite_schema");
+        println!(".schema          Print CREATE DDL statements from sqlite_schema");
         println!(".hex [page] [n]  Hex-dump first n bytes (default 128) of 1-based page");
         println!(".quit            Exit REPL");
         return Ok(());
     }
     let path = db_path.ok_or_else(|| anyhow::anyhow!("no database file opened"))?;
+
+    if matches!(cmd, ".tables" | ".schema") {
+        let storage = std::sync::Arc::new(mini_sqlite::storage::FileStorage::open_main_db(path)?);
+        let pager = mini_sqlite::storage::Pager::open(storage)?;
+        let catalog = mini_sqlite::catalog::Catalog::load(&pager)?;
+        if cmd == ".tables" {
+            let names: Vec<&str> = catalog.tables.iter().map(|t| t.name.as_str()).collect();
+            if !names.is_empty() {
+                println!("{}", names.join("  "));
+            }
+        } else {
+            for entry in &catalog.raw_entries {
+                if let Some(sql) = &entry.sql {
+                    println!("{sql};");
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let mut file = File::open(path)?;
 
     if cmd == ".dbinfo" {
