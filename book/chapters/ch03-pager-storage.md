@@ -693,12 +693,26 @@ PageWriter: PageReader 是 Rust 的 supertrait 语法。能写的事务通常也
             });
         }
 
+        let (page1, header) = Self::read_existing_header(storage.as_ref(), file_len)?;
+        main_cache.put_clean(PageId::ROOT, Arc::new(page1));
+        Ok(Self {
+            storage,
+            main_cache,
+            wal_cache,
+            header,
+        })
+    }
+
+    fn read_existing_header(
+        storage: &dyn Storage,
+        file_len: u64,
+    ) -> Result<(PageBuf, DatabaseHeader)> {
         if file_len < HEADER_SIZE as u64 {
             return Err(Error::Corrupt(format!(
                 "file size {file_len} is smaller than 100-byte SQLite header"
             )));
         }
-        if file_len % (PAGE_SIZE as u64) != 0 {
+        if !file_len.is_multiple_of(PAGE_SIZE as u64) {
             return Err(Error::Corrupt(format!(
                 "file size {file_len} is not a multiple of {PAGE_SIZE}-byte page size"
             )));
@@ -720,13 +734,7 @@ PageWriter: PageReader 是 Rust 的 supertrait 语法。能写的事务通常也
             )));
         }
 
-        main_cache.put_clean(PageId::ROOT, Arc::new(page1));
-        Ok(Self {
-            storage,
-            main_cache,
-            wal_cache,
-            header,
-        })
+        Ok((page1, header))
     }
 ```
 
@@ -858,29 +866,9 @@ WAL generation 不能省略。举例：某一时刻日志的第 1 帧属于版�
     }
 
     pub fn reload_header_from_main(&mut self) -> Result<()> {
-        let len = self.storage.len()?;
-        if len < PAGE_SIZE as u64 {
-            return Err(Error::Corrupt("main database missing Page 1".into()));
-        }
-        let mut page1 = [0u8; PAGE_SIZE];
-        self.storage.read_at(0, &mut page1)?;
-        let mut hdr = DatabaseHeader::parse(&page1[..HEADER_SIZE])?;
-        if len % PAGE_SIZE as u64 != 0 {
-            return Err(Error::Corrupt(format!(
-                "file size {len} is not a multiple of {PAGE_SIZE}-byte page size"
-            )));
-        }
-        let phys = u32::try_from(len / PAGE_SIZE as u64)
-            .map_err(|_| Error::Corrupt("main page count exceeds u32".into()))?;
-        if !hdr.has_valid_db_size() {
-            hdr.db_size_pages = phys;
-        } else if hdr.db_size_pages > phys {
-            return Err(Error::Corrupt(format!(
-                "header declares {} pages, but file only holds {} pages",
-                hdr.db_size_pages, phys
-            )));
-        }
-        self.header = hdr;
+        let (page1, header) =
+            Self::read_existing_header(self.storage.as_ref(), self.storage.len()?)?;
+        self.header = header;
         self.main_cache.clear();
         self.main_cache.put_clean(PageId::ROOT, Arc::new(page1));
         Ok(())

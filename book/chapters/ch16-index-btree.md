@@ -80,7 +80,7 @@ pub fn decode_index_key(payload: &[u8]) -> Result<(Vec<Value>, RowId)> {
 }
 ```
 
-### 16.3.2 复合索引与 `DESC` 排序比较（含 $2^{53}$ 精确整数/浮点比较）
+### 16.3.2 复合索引与 `DESC` 排序比较（含 2⁵³ 精确整数/浮点比较）
 
 二级索引可能是多列复合索引，且每一列可以独立声明 `ASC` 或 `DESC`（例如 `CREATE INDEX idx ON t(a ASC, b DESC)`）。在 `src/sql/comparison.rs` 中，`compare_index_key_slices` 严格按 SQLite 存储类全序 `NULL < Numeric < Text < Blob` 逐列比较，对标记为 `SortOrder::Desc` 的列翻转比较结果，而末尾的 `rowid` 决胜列保持默认的 `ASC`：
 
@@ -106,7 +106,7 @@ pub fn compare_index_key_slices(
 }
 ```
 
-而在 `compare_storage_values` 内部，混合比较 `Value::Integer(i)` 与 `Value::Real(f)` 时绝对不能偷懒写 `(i as f64).total_cmp(&f)`——当 $|i| > 2^{53}$ 时（例如 `9007199254740993_i64` 对比 `9007199254740992.0_f64`），`i as f64` 会发生精度舍入导致两个不等的值被误判为 `Ordering::Equal`！我们的 `cmp_int_real` 先检查 `f` 是否超出 `[-2^63, 2^63)` 边界，再将 `f.trunc()` 无损转为 `i128` 与 `i as i128` 比较，最后比较小数部分 `f - f.trunc()`，保证全 64 位整数与 IEEE-754 双精度浮点的数值等价类有一致的全序。
+而在 `compare_storage_values` 内部，混合比较 `Value::Integer(i)` 与 `Value::Real(f)` 时绝对不能偷懒写 `(i as f64).total_cmp(&f)`——当 abs(i) > 2⁵³ 时（例如 `9007199254740993_i64` 对比 `9007199254740992.0_f64`），`i as f64` 会发生精度舍入导致两个不等的值被误判为 `Ordering::Equal`！我们的 `cmp_int_real` 先检查 `f` 是否超出 `[-2^63, 2^63)` 边界，再将 `f.trunc()` 无损转为 `i128` 与 `i as i128` 比较，最后比较小数部分 `f - f.trunc()`，保证全 64 位整数与 IEEE-754 双精度浮点的数值等价类有一致的全序。
 
 ### 16.3.3 `IndexInteriorCellRef` 与溢出链零复制提升
 
@@ -910,7 +910,7 @@ cargo test --offline --locked --test index_integrity_v3
 2. **显式栈严格中序遍历**：`IndexBtreeCursor` 利用 `IndexStackFrame` 的 `slot_idx` 语义，在叶子耗尽回溯父帧时产出内节点键，再推进到右邻子树最左叶，完美兼容 `seek_prefix` 定位与 VDBE 逐行步进。
 3. **无重复分裂与安全删除**：字节平衡 pivot 将真实 Cell 移至内节点；安全前驱/后继移动预先检查源叶和目标容量，复杂下溢使用事务内根页保留重建，`free_index_btree` 释放内节点和叶子的全部溢出链。
 
-现在底层已经同时拥有了高速的 `Table B+Tree`（按 `rowid` $O(\log N)$ 定位）和 `Index B-Tree`（按索引列 $O(\log N + K)$ 范围扫描）。下一章，我们就来打造查询规划器（Planner & Optimizer），教数据库自动把一条 SQL `WHERE` 翻译成 `RowidSeek` 或 `IndexScan`，并复盘一个极其隐蔽的 **P1-1 亲和性丢失线上级 Bug**！
+现在底层已经同时拥有了高速的 `Table B+Tree`（按 `rowid` O(log N) 定位）和 `Index B-Tree`（按索引列 O(log N + K) 范围扫描）。下一章，我们就来打造查询规划器（Planner & Optimizer），教数据库自动把一条 SQL `WHERE` 翻译成 `RowidSeek` 或 `IndexScan`，并复盘一个极其隐蔽的 **P1-1 亲和性丢失线上级 Bug**！
 
 ---
 

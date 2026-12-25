@@ -47,7 +47,7 @@ pub struct Vm<'r, R: PageReader> {
 | `Close { cursor }` | 将 `cursors[cursor]` 置为 `VmCursor::Closed` | 顺序 | 释放游标槽位状态 |
 | `Rewind { cursor, jump_if_empty }` | 表游标定位至最小 `rowid`，按快照 schema 物化并加载 `current` | 若表空则 `pc = jump_if_empty` | 清除 `null_row` 标志；用于全表扫描入口 |
 | `Next { cursor, jump_to }` | 表游标前进至下一行并加载 `current` | 若有下一行则 `pc = jump_to` | 清除 `null_row` 标志；耗尽后落入下一条指令 |
-| `SeekRowid { cursor, rowid_reg, jump_if_missing }` | 读取 `r[rowid_reg]`（须为 `Value::Integer`），$O(\log N)$ 查找后按快照 schema 物化并加载 `current` | 非整数或未命中则 `pc = jump_if_missing` | 用于主键点查及二级索引回表（Index-to-Table Lookup） |
+| `SeekRowid { cursor, rowid_reg, jump_if_missing }` | 读取 `r[rowid_reg]`（须为 `Value::Integer`），O(log N) 查找后按快照 schema 物化并加载 `current` | 非整数或未命中则 `pc = jump_if_missing` | 用于主键点查及二级索引回表（Index-to-Table Lookup） |
 | `NullRow { cursor }` | 将表游标置为 `current = None, null_row = true` | 顺序 | `LEFT OUTER JOIN` 右表无匹配时生成全 `NULL` 补齐行 |
 
 ### 3. Index B-Tree 导航与键值提取（5 条）
@@ -414,3 +414,8 @@ pub enum Error {
 3. **验证 `Corrupt` vs `UnsupportedFeature` 边界**：编写一个 10 行测试，分别把一个合法 4096B 文件头的第 56..60 字节改为 `2`（UTF-16LE）与 `99`（非法编码），断言前者返回 `Error::UnsupportedFeature`，后者返回 `Error::Corrupt`。
 
 4. **写侧程序与真实执行轨迹核对**：执行 `cargo test --offline --locked --test dml_bytecode`。其中 `mutation_vm_steps_real_operations_and_matches_explain` 比较 EXPLAIN 文本与独立编译得到的指令序列，按 PC 跟踪源循环、暂存与表/索引变更次数；`dropping_an_unfinished_dml_vm_rolls_back_partial_table_and_index_writes` 在尚未 Halt 时放弃 VM，验证保存点恢复。
+
+
+### 第十一轮兼容性补充
+
+支持十六进制整数、合法数字分隔符和 COUNT()。表列与索引键上限分别为 2000。行号的三种拼写也适用于 INSERT 和 UPDATE，普通同名列仍优先。显式事务内的完整性检查复用当前视图。第 24 章给出了本机复测结果。

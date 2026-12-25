@@ -107,6 +107,18 @@ def inject_diagrams(text: str) -> str:
     return text
 
 
+def lift_nested_fences(source: str) -> str:
+    """Python-Markdown only recognizes fences at the document root."""
+    def lift(match):
+        prefix, lang, body = match.groups()
+        lines = [line.removeprefix(prefix) if line != ">" else ""
+                 for line in body.splitlines()]
+        fence = chr(96) * 3
+        return "\n\n" + fence + lang + "\n" + "\n".join(lines) + "\n" + fence + "\n\n"
+
+    return re.sub(r"^(> | +)\x60{3}(\w*)\n(.*?)^\1\x60{3} *$", lift, source, flags=re.M | re.S)
+
+
 def render_chapters():
     files = sorted(CHAPTERS_DIR.glob("*.md"))
     if not files:
@@ -117,7 +129,7 @@ def render_chapters():
 
     for idx, f in enumerate(files):
         raw = f.read_text(encoding="utf-8")
-        raw = inject_diagrams(raw)
+        raw = inject_diagrams(lift_nested_fences(raw))
         converted = markdown.markdown(
             raw,
             extensions=["fenced_code", "tables"],

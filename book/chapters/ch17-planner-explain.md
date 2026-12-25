@@ -29,7 +29,7 @@ CompiledProgram (线性 VDBE 字节码：SeekRowid / IdxSeek / IfKeyPastUpper / 
 2. **规则优化可组合、可验证**：从 `LogicalPlan` 下推到 `PhysicalPlan` 时，每条优化规则（如 `Filter(Scan) -> RowidSeek`、`Filter(Scan) -> IndexScan`）都是局部树变换，容易独立审查其语义等价性。
 3. **可观测性（`EXPLAIN`）**：用户执行 `EXPLAIN SELECT ...` 时，既能看到高层树状的 `PhysicalPlan`（一目了然是否命中索引），又能看到底层 `CompiledProgram` 的完整 VDBE 指令。
 
-关于性能预期，我们保持严谨中立的工程视角：全表扫描（`TableScan`）的时间复杂度和页读 I/O 随表大小呈 $O(N)$ 线性增长；主键定位（`RowidSeek`）沿 Table B+Tree 树高下降，只需 $O(\log N)$ 次页读；而二级索引范围扫描（`IndexScan` + 回表 `SeekRowid`）需要 $O(\log N + K \log N)$ 次定位（其中 $K$ 为命中区间内的记录数）。当表行数较大且谓词选择率较低（$K \ll N$）时，索引访问能大幅减少磁盘页扫描量；而当 $K$ 接近 $N$ 时，回表随机读反而可能不如顺序全表扫描划算。**优化器的第一铁律永远不是“盲目追求加速”，而是“优化后的计划与全表扫描的结果集在任何边界输入下都 100% 语义等价”！**
+关于性能预期，我们保持严谨中立的工程视角：全表扫描（`TableScan`）的时间复杂度和页读 I/O 随表大小呈 O(N) 线性增长；主键定位（`RowidSeek`）沿 Table B+Tree 树高下降，只需 O(log N) 次页读；而二级索引范围扫描（`IndexScan` + 回表 `SeekRowid`）需要 O(log N + K log N) 次定位（其中 K 为命中区间内的记录数）。当表行数较大且谓词选择率较低（K ≪ N）时，索引访问能大幅减少磁盘页扫描量；而当 K 接近 N 时，回表随机读反而可能不如顺序全表扫描划算。**优化器的第一铁律永远不是“盲目追求加速”，而是“优化后的计划与全表扫描的结果集在任何边界输入下都 100% 语义等价”！**
 
 ---
 
@@ -132,9 +132,9 @@ pub enum PhysicalPlan {
 
 | SQL 谓词示例 | 前提条件 | 下推后的物理访问路径 | 复杂度与说明 |
 | :--- | :--- | :--- | :--- |
-| `WHERE id = 42` | `id` 为 `INTEGER PRIMARY KEY` (`is_rowid_alias`) | `RowidSeek(target_rowid = 42)` | $O(\log N)$ 直接命中 Table B+Tree，无回表 |
+| `WHERE id = 42` | `id` 为 `INTEGER PRIMARY KEY` (`is_rowid_alias`) | `RowidSeek(target_rowid = 42)` | O(log N) 直接命中 Table B+Tree，无回表 |
 | `WHERE id = 42 AND name = 'a'` | `id` 为 `rowid` 别名 | `Filter(RowidSeek(42), name = 'a')` | 拆出合取项，保留剩余谓词过滤 |
-| `WHERE v = 10` | `v` 是某 `ASC` 索引前导列 | `Filter(IndexScan(Eq(10)), v = 10)` | $O(\log N + K \log N)$，保留残余过滤兜底 |
+| `WHERE v = 10` | `v` 是某 `ASC` 索引前导列 | `Filter(IndexScan(Eq(10)), v = 10)` | O(log N + K log N)，保留残余过滤兜底 |
 | `WHERE v >= 10` / `v > 10` | `v` 是某 `ASC` 索引前导列 | `Filter(IndexScan(Range { low: Some((10, inc)), high: None }), ...)` | `IdxSeek` 下界定位 + `IdxNext` 顺扫 |
 | `WHERE v <= 10` / `v < 10` | `v` 是某 `ASC` 索引前导列 | `Filter(IndexScan(Range { low: None, high: Some((10, inc)) }), ...)` | `IdxRewind` 起扫 + `IfKeyPastUpper` 截断 |
 | `WHERE v IS NULL` 或 `v + 1 = 10` | `NULL` 常量或非常量列比较 | `Filter(TableScan, ...)` | 保守回退全表扫描，确保绝对正确 |
@@ -417,7 +417,7 @@ SELECT v FROM t WHERE v = '0';
 
 - **建索引前**，查询走 `TableScan + Filter`。在表达式求值器 `eval_sql_comparison` 中，`v` 列携带 `Some(TypeAffinity::Integer)`，字面量 `'0'` 携带 `None`。按照 SQLite 比较亲和性规则，数值亲和性列与无亲和性操作数比较时，会对 `'0'` 应用 `INTEGER` 亲和性转为 `Value::Integer(0)`，然后 `Integer(0) == Integer(0)` 返回 `True`——查出 1 行 `0`！
 - **建索引后**，规划器把它下推成了 `IndexScan(Eq(Value::Text("0")))`。在 Index B-Tree 中，表里那行数据的索引键存的是 `Value::Integer(0)`。当 `IdxSeek` 拿着 `Value::Text("0")` 去索引树里按原始存储类全序 `NULL < Numeric < Text < Blob` 二分查找时：
-  $$\text{Value::Integer}(0) < \text{Value::Text}(\text{"0"})$$
+  Value::Integer(0) < Value::Text("0")
   `IdxSeek` 认为 `Integer(0)` 严格小于目标键 `Text("0")`，于是**直接跳过了这一行**，返回空结果集 `""`！
 
 **仅仅执行了一条 `CREATE INDEX`，同一条 `SELECT` 的查询结果竟然从 `"0"` 变成了空！** 在生产数据库里，这是最高等级的“索引静默破坏正确性”灾难。
@@ -622,7 +622,7 @@ let offset = bind_signed_integer_term(stmt.offset.as_ref(), "OFFSET")?.map(|n| n
 2. **精准的访问路径下推**：实现了合取项拆解、比较方向对称翻转、`RowidSeek` 主键直达以及 `IndexScan`（含 `IdxSeek` + `IfKeyPastUpper` + `SeekRowid` 闭环）。
 3. **语义等价性防线（P1-1 复盘）**：通过 `comparison_key(lit, col.affinity)` 消除索引搜索时的类型亲和性错配（防漏查），通过保留外层残余 `Filter` 消除任何边界假阳性（防误查）。
 
-单表查询的规划与索引下推已经就绪。接下来在第 18 章，我们将把战场扩展到**多表连接（`INNER JOIN` 与 `LEFT JOIN`）**——看作用域如何消除跨表列名歧义，以及如何利用 **`IndexNestedLoopJoin`** 减少候选访问。在右侧候选数很少、回表成本有限时，主要定位成本近似 $O(N \log M)$；重复键、输出和回表成本不能省略，第 18 章将给出更完整的模型。
+单表查询的规划与索引下推已经就绪。接下来在第 18 章，我们将把战场扩展到**多表连接（`INNER JOIN` 与 `LEFT JOIN`）**——看作用域如何消除跨表列名歧义，以及如何利用 **`IndexNestedLoopJoin`** 减少候选访问。在右侧候选数很少、回表成本有限时，主要定位成本近似 O(N log M)；重复键、输出和回表成本不能省略，第 18 章将给出更完整的模型。
 
 ---
 

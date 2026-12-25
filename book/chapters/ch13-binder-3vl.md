@@ -281,7 +281,7 @@ fn real_to_exact_int_if_whole(f: f64) -> Option<Value> {
 
 这两个入口有意保留差别：
 
-1. **直接 REAL 与文本数字的下界不同**：$2^{63}$ 精确可表示为 f64，却超出 i64 上界，不能仅用 Rust 饱和转换 `as i64`。已经是 REAL 的精确 $-2^{63}$ 在 INTEGER/NUMERIC 列可存为 INTEGER（v7 修复）；十进制或指数形式的文本 `'-9223372036854775808.0'` 则仍为 REAL，普通整数字符串 `'-9223372036854775808'` 仍由整数解析路径得到 INTEGER。
+1. **直接 REAL 与文本数字的下界不同**：2⁶³ 精确可表示为 f64，却超出 i64 上界，不能仅用 Rust 饱和转换 `as i64`。已经是 REAL 的精确 -2⁶³ 在 INTEGER/NUMERIC 列可存为 INTEGER（v7 修复）；十进制或指数形式的文本 `'-9223372036854775808.0'` 则仍为 REAL，普通整数字符串 `'-9223372036854775808'` 仍由整数解析路径得到 INTEGER。
 2. **负零属于 REAL**：v8 避免把 `-0.0` 及文本负下溢得到的负零转换成 INTEGER 0。打印可能显示 `0.0`，不能因此推断成 INTEGER；比较时正负零仍等价。
 3. **不能直接把全部文本交给 Rust 浮点解析器**：SQLite 不将文本 'inf'、'infinity'、'nan' 当作数字。第三轮整改后的 `parse_numeric_text` 先识别完整 ASCII 十进制语法；合法指数溢出得到的 Inf 才可成为 REAL。查询比较采用后面的 `comparison_key`，不应直接使用写入转换压缩或舍入原有数字。
 
@@ -517,15 +517,15 @@ fn bad_cmp_int_real(i: i64, f: f64) -> Ordering {
 ```
 
 为什么这段代码是灾难性的？因为 IEEE-754 双精度浮点数 `f64` 只有 **53 位有效尾数（mantissa）**：
-- `9_007_199_254_740_993_i64`（即 $2^{53} + 1$）在强转为 `f64` 时，最低位被舍入成了 `9_007_199_254_740_992.0`（即 $2^{53}$），于是 `bad_cmp_int_real` 会把两个明显不等的数判为 `Ordering::Equal`！
-- `i64::MAX`（$2^{63} - 1$）强转为 `f64` 时，会**向上舍入**成 $2^{63} = 9223372036854775808.0$，于是 `i64::MAX` 与 `i64::MAX as f64` 明明前者更小，却被错判为相等！
+- `9_007_199_254_740_993_i64`（即 2⁵³ + 1）在强转为 `f64` 时，最低位被舍入成了 `9_007_199_254_740_992.0`（即 2⁵³），于是 `bad_cmp_int_real` 会把两个明显不等的数判为 `Ordering::Equal`！
+- `i64::MAX`（2⁶³ - 1）强转为 `f64` 时，会**向上舍入**成 2⁶³ = 9223372036854775808.0，于是 `i64::MAX` 与 `i64::MAX as f64` 明明前者更小，却被错判为相等！
 
 怎么做到 **100% 数学精确、零精度损失、且代码不到 30 行**？利用 Rust 原生的 **`i128`**！
 
 观察以下事实：
 1. 若 `f < -2^63`（`-9_223_372_036_854_775_808.0`），任何 `i64` 都严格大于 `f` → `Ordering::Greater`；
 2. 若 `f >= 2^63`（`9_223_372_036_854_775_808.0`），任何 `i64` 都严格小于 `f` → `Ordering::Less`；
-3. 当 `-2^63 <= f < 2^63` 时，`f.trunc()` 一定是一个落在 `[-2^63, 2^63)` 内的精确数学整数——因为 `f64` 的每一个有限值都是二进制有理数 $m \cdot 2^e$，截断小数部分后的整数值可以**无损地精确转换为 `i128`**！
+3. 当 `-2^63 <= f < 2^63` 时，`f.trunc()` 一定是一个落在 `[-2^63, 2^63)` 内的精确数学整数——因为 `f64` 的每一个有限值都是二进制有理数 m · 2ᵉ，截断小数部分后的整数值可以**无损地精确转换为 `i128`**！
 4. 把 `i as i128` 与 `f.trunc() as i128` 做精确整数比较；只有两者相等时，再看余下的纯小数 `fract = f - f.trunc()` 的正负号（`> 0.0` 说明 `i < f`，`< 0.0` 说明 `i > f`，`== 0.0` 才真正相等）！
 
 来看 `src/sql/comparison.rs` 的真实实现：
@@ -722,19 +722,18 @@ pub fn bind_expr(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
     bind_expr_with_aliases(tables, expr, &[])
 }
 
-/// Only integer literals (and their signed forms) denote result column
-/// positions. Boolean, real and computed expressions remain ordinary keys.
-fn result_position(expr: &Expr) -> Option<i64> {
+/// Read a signed constant before deciding whether it denotes a position.
+fn signed_integer_literal(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Literal(Value::Integer(pos)) => Some(*pos),
         Expr::Unary {
             op: UnaryOp::Plus,
             expr,
-        } => result_position(expr),
+        } => signed_integer_literal(expr),
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
-        } => result_position(expr)?.checked_neg(),
+        } => signed_integer_literal(expr)?.checked_neg(),
         _ => None,
     }
 }
@@ -756,7 +755,17 @@ fn bind_result_term(
     aliases: &[(String, BoundExpr)],
     clause: &str,
 ) -> Result<BoundExpr> {
-    if let Some(pos) = result_position(expr) {
+    // SQLite recognizes positions only when the unsigned magnitude
+    // fits in a positive i32. Larger literals remain constant sort keys.
+    // A high-bit hexadecimal token already carries a negative value
+    // before any unary sign, so its original magnitude was too large.
+    let mut base = expr;
+    while let Expr::Unary { expr: inner, .. } = base {
+        base = inner;
+    }
+    if matches!(base, Expr::Literal(Value::Integer(n)) if (0..=i64::from(i32::MAX)).contains(n))
+        && let Some(pos) = signed_integer_literal(expr)
+    {
         let idx = usize::try_from(pos).ok().and_then(|p| p.checked_sub(1));
         return idx
             .and_then(|i| projection.get(i))
@@ -890,7 +899,7 @@ fn bind_expr_with_aliases(
             }
             let func = AggFuncKind::from_name(name)
                 .ok_or_else(|| Error::Execution(format!("unknown SQL function: {name}")))?;
-            if *wildcard {
+            if *wildcard || (func == AggFuncKind::Count && args.is_empty()) {
                 if func != AggFuncKind::Count {
                     return Err(Error::Execution(format!(
                         "wildcard '*' only allowed with COUNT(*), not {name}(*)"
@@ -1070,6 +1079,12 @@ mod tests {
 1. **支持 `NOCASE` 排序规则**：在 `src/sql/collation.rs` 中为 `Collation` 增加 `NoCase` 变体，按 SQLite 规范实现 ASCII 大小写不敏感比较（注意：SQLite 内置的 `NOCASE` 只折叠 ASCII 字母 `A-Z`，不折叠 Unicode 非 ASCII 字母！），并验证 `compare_storage_values` 和 `compare_index_key_slices` 自动透传该排序规则。
 2. **研究 `SELECT` 别名已有的 ORDER BY 绑定**：在当前实现中，给 t(a,b) 插入 (1,2)、(3,4) 后，`SELECT a + b AS total FROM t ORDER BY total DESC;` 结果依次是 7、3。结合 `bind_select` 的投影别名收集流程，再构造别名与原表列同名的情况，与官方 SQLite 对比优先规则。
 3. **思考题**：SQLite 中 `SELECT '10' < 2;` 与 `SELECT '10' < '2';` 各自返回什么？为什么当列 `c` 声明为 `TEXT` 且存有 `'10'` 时，`WHERE c < 2` 和 `WHERE '10' < 2` 的结果竟然相反？用本章的比较亲和性转换矩阵推演一遍，再用官方 `sqlite3` 验证你的推演！
+
+### 同名结果列如何参与排序
+
+对 `SELECT *, -x AS x FROM t ORDER BY x LIMIT 1`，先展开星号并按投影顺序登记名称。排序时最先匹配的是原来的 x。若忽略展开列，取出的会是最小的负数，恰好把原列的最大值挑了出来。普通未取别名的表达式与星号展开遵循不同规则。WHERE 和 GROUP BY 解析输入列时仍先检查真实列。
+
+序号判断还要看去掉一元符号后的整数。只有原始数值落在 0 到 2147483647 时才尝试按位置绑定，位置 0 再由范围检查拒绝。更大的数是常量。高位为 1 的十六进制字面量在词法阶段已经成为负整数，也不能用来索引投影。LIMIT 和 OFFSET 不受这个序号范围限制。
 
 ## 阶段源码实验
 

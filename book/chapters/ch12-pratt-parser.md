@@ -158,7 +158,7 @@ pub enum Expr {
 
 > **🦀 Rust 惯用法与避坑：为什么 `Box<Expr>` 必不可少（解决 `E0072`）？**
 > 如果你尝试把 `Binary` 写成 `Binary { left: Expr, op: BinaryOp, right: Expr }`，Rust 编译器会立刻抛出经典错误 `error[E0072]: recursive type 'Expr' has infinite size`。
-> 原因在于 Rust 的枚举默认**按值内联（inline by value）**布局在栈上，其大小等于最大变体大小加上 discriminant 标签。如果 `Expr` 直接包含两个 `Expr`，它的字节大小满足方程 $\text{size}(Expr) \ge 2 \times \text{size}(Expr)$，编译期无法收敛。
+> 原因在于 Rust 的枚举默认**按值内联（inline by value）**布局在栈上，其大小等于最大变体大小加上 discriminant 标签。如果 `Expr` 直接包含两个 `Expr`，它的字节大小满足方程 size(Expr) ≥ 2 × size(Expr)，编译期无法收敛。
 > 用 `Box<Expr>` 把子节点放到堆上后，`Box<Expr>` 在 64 位平台上是一个固定 8 字节的独占指针（非空、可优化 niche），枚举大小瞬间收敛为常数！同理，`Statement::Explain(Box<Statement>)` 也使用了 `Box` 打破自递归，而 `FuncCall { args: Vec<Expr> }` 之所以不需要 `Box`，是因为 `Vec<T>` 内部本身就是 `(ptr, cap, len)` 三元组指针，同样具有固定大小（24 字节）。
 
 ---
@@ -372,6 +372,9 @@ impl<'a> Parser<'a> {
                         self.eat(&Token::Asc);
                         SortOrder::Asc
                     };
+                    if columns.len() == MAX_COLUMN {
+                        return Err(Error::Schema("too many columns in index".into()));
+                    }
                     columns.push((col, order));
                     if !self.eat(&Token::Comma) {
                         break;
@@ -457,6 +460,9 @@ CREATE TABLE t(a INTEGER, PRIMARY KEY(a), PRIMARY KEY(a));
                     return Err(self.syntax_err("column definition after table constraint"));
                 }
                 let name = self.expect_ident()?;
+                if columns.len() == MAX_COLUMN {
+                    return Err(Error::Schema("too many columns in table".into()));
+                }
                 if columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
                     return Err(Error::Schema(format!("duplicate column name: {name}")));
                 }
@@ -873,6 +879,21 @@ x = y < z                  1 + 2 || 3
                 // the tokens consumed by the operand, not merely its f64 value.
                 let start = self.pos;
                 let rhs = self.parse_expr(70)?;
+                // A leading minus cannot negate the high-bit hex minimum.
+                // Check the spelling to leave -(-9223372036854775808) alone.
+                let operand = &self.tokens[start..self.pos];
+                if operand
+                    .iter()
+                    .any(|t| matches!(t.token, Token::Integer(i64::MIN)))
+                    && operand.iter().all(|t| {
+                        matches!(
+                            t.token,
+                            Token::Integer(i64::MIN) | Token::Plus | Token::LParen | Token::RParen
+                        )
+                    })
+                {
+                    return Err(self.syntax_err("hex literal too big"));
+                }
                 let mut magnitude_seen = false;
                 let exact_magnitude = self.tokens[start..self.pos].iter().all(|token| match token
                     .token
@@ -881,6 +902,7 @@ x = y < z                  1 + 2 || 3
                     Token::Float(_)
                         if !magnitude_seen
                             && self.src[token.span.start..token.span.end]
+                                .replace('_', "")
                                 .trim_start_matches('0')
                                 == "9223372036854775808" =>
                     {
@@ -1140,6 +1162,10 @@ fn parser_precedence_and_raw_sql_capture() {
 ### PRAGMA 参数的上下文
 
 `DELETE` 在普通语句中是关键字。在 `PRAGMA journal_mode=DELETE` 中，它是模式名称。只在这个参数位置接受该关键字，既能切回回滚日志，也保留了对未引用保留名的限制。括号形式同样适用。用 `PRAGMA wal_checkpoint(PASSIVE)` 进行被动回写，再用 `PRAGMA wal_checkpoint(TRUNCATE)` 请求清空日志。拼错检查点模式会返回错误。
+
+### 建表和重开数据库共用同一条边界
+
+本机 SQLite 的编译选项包含 `MAX_COLUMN=2000`。我们在解析器中定义 `const MAX_COLUMN: usize = 2000;`。普通列与索引键分别计数，表级主键声明不额外占一列。建表和读取 sqlite_schema 复用同一解析器，才能在写入目录之前拒绝官方无法重开的定义。第 24 章的交接实验也检查失败后原有行是否完好。
 
 ## 阶段源码实验
 

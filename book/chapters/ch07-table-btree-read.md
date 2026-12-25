@@ -4,7 +4,7 @@
 
 前面六章我们一直在打磨“单页”与“单条记录”的积木：文件头、分页缓存、Varint、Record、Slotted Page 以及 Overflow 溢出链。从本章开始，所有积木正式装配成一棵真正的多级磁盘数据结构——**SQLite Table B+Tree**！
 
-学完本章后，你将迎来一个激动人心的里程碑：我们的 `mini-sqlite` 将能够直接打开官方 `sqlite3` 生成的多级数据库文件（哪怕包含负数 `rowid`、300 多行跨多级内部页、以及 6000 字节的溢出大文本），用 $O(\log N)$ 二分查找精准定位任意一行，并用显式栈游标 `TableBtreeCursor` 按 `rowid` 严格升序扫描全表！
+学完本章后，你将迎来一个激动人心的里程碑：我们的 `mini-sqlite` 将能够直接打开官方 `sqlite3` 生成的多级数据库文件（哪怕包含负数 `rowid`、300 多行跨多级内部页、以及 6000 字节的溢出大文本），用 O(log N) 二分查找精准定位任意一行，并用显式栈游标 `TableBtreeCursor` 按 `rowid` 严格升序扫描全表！
 
 ---
 
@@ -26,14 +26,14 @@ SQLite 的 **Table B+Tree** 中，内部 Cell 只有 4 字节左子页指针和 
 
 ### Table B+Tree 路由不变量（极其重要！）
 
-设一个 `TableInterior` 页面包含 $n$ 个有序 Cell：$(c_0, k_0), (c_1, k_1), \dots, (c_{n-1}, k_{n-1})$，以及页头末尾的 `right_most_child` 记为 $c_n$。SQLite 严格保证以下路由不变量：
+设一个 `TableInterior` 页面包含 n 个有序 Cell：(c₀, k₀), (c₁, k₁), …, (cₙ₋₁, kₙ₋₁)，以及页头末尾的 `right_most_child` 记为 cₙ。SQLite 严格保证以下路由不变量：
 
-- 子树 $c_0$ 中的所有 `rowid` 满足：$\text{rowid} \le k_0$；
-- 子树 $c_i$（$1 \le i < n$）中的所有 `rowid` 满足：$k_{i-1} < \text{rowid} \le k_i$；
-- 最右侧子树 $c_n$（`right_most_child`）中的所有 `rowid` 满足：$\text{rowid} > k_{n-1}$。
+- 子树 c₀ 中的所有 `rowid` 满足：rowid ≤ k₀；
+- 子树 cᵢ（1 ≤ i < n）中的所有 `rowid` 满足：kᵢ₋₁ < rowid ≤ kᵢ；
+- 最右侧子树 cₙ（`right_most_child`）中的所有 `rowid` 满足：rowid > kₙ₋₁。
 
 > **💡 SQLite 内核揭秘：`<=` 还是 `<`？一字之差决定查找成败！**
-> 很多教科书的 B+Tree 约定“右子树 $\ge k_i$”，但 **SQLite Table B+Tree 恰好相反：左子树 `left_child` 包含 `rowid <= k_i`（闭区间），右子树包含 `rowid > k_i`（开区间）！** 换句话说，分隔键 $k_i$ 通常是左侧子树中的**最大 `rowid`**。
+> 很多教科书的 B+Tree 约定“右子树 ≥ kᵢ”，但 **SQLite Table B+Tree 恰好相反：左子树 `left_child` 包含 `rowid <= k_i`（闭区间），右子树包含 `rowid > k_i`（开区间）！** 换句话说，分隔键 kᵢ 通常是左侧子树中的**最大 `rowid`**。
 > 因此在内部页二分查找目标 `target` 时，我们要找的是**第一个满足 `cell.key >= target` 的位置 `lo`**（即 `if cell.key < target { lo = mid + 1 } else { hi = mid }`），然后立刻进入 `cell[lo].left_child`；如果所有键都严格小于 `target`（`lo == count`），才进入 `right_most_child`！如果把 `<` 错写成 `<=`，每次查找恰好等于分隔键的 `rowid` 时都会走错分支返回 `None`！
 
 ---
@@ -46,7 +46,7 @@ SQLite 的 **Table B+Tree** 中，内部 Cell 只有 4 字节左子页指针和 
 
 | 顺序 | 字段 | 编码方式 | 说明 |
 | :---: | :--- | :--- | :--- |
-| 1 | `payload_len` | 无符号 Varint（1~9 字节） | 完整 Record 字节总长度 $P$ |
+| 1 | `payload_len` | 无符号 Varint（1~9 字节） | 完整 Record 字节总长度 P |
 | 2 | `rowid` | 有符号 `i64` Varint（1~9 字节） | 行的 64 位有符号主键（负数占满 9 字节补码） |
 | 3 | `local_payload` | 原始字节流（`local_len` 字节） | 由 `compute_local_payload_len(P, TableLeaf)` 决定 |
 | 4 | `first_overflow` | 4 字节大端 `u32`（**可选**） | 仅当 `P > 4061` 时存在，严禁为 0 |
@@ -417,7 +417,7 @@ pub struct TableBtreeCursor {
 
 ### 4. 范围起点二分定位：`seek_ge()`
 
-当执行 `SELECT * FROM items WHERE id >= 100` 时，我们不需要从头全表扫描，直接调用 `seek_ge(reader, RowId(100))` 就能以 $O(\log N)$ 复杂度直达目标位置：
+当执行 `SELECT * FROM items WHERE id >= 100` 时，我们不需要从头全表扫描，直接调用 `seek_ge(reader, RowId(100))` 就能以 O(log N) 复杂度直达目标位置：
 
 ```rust
 // src/storage/btree/cursor.rs
@@ -531,7 +531,7 @@ pub struct TableBtreeCursor {
 
 除了支持流式扫描的 `TableBtreeCursor`，在 `src/storage/btree/table.rs` 中，我们还提供了三个高频工具函数，分别服务于主键点查、全表物化以及自增 `rowid` 分配。
 
-### 1. $O(\log N)$ 无栈帧点查：`seek_table_rowid()`
+### 1. O(log N) 无栈帧点查：`seek_table_rowid()`
 
 点查（如 `SELECT * FROM items WHERE id = 5000` 或二级索引回表）不需要之后继续向后迭代，因此根本不必分配 `Vec<StackFrame>` 和 `HashSet`，只需一个循环变量 `cur_id` 和 `0..MAX_BTREE_DEPTH` 深度守卫即可直捣叶页：
 
@@ -594,7 +594,7 @@ pub fn seek_table_rowid(
 }
 ```
 
-### 2. $O(\log N)$ 最右极值探测：`max_table_rowid()`
+### 2. O(log N) 最右极值探测：`max_table_rowid()`
 
 在执行 `INSERT INTO t(name) VALUES ('bob')`（未指定 `rowid`）时，SQLite 需要自动分配 `max_rowid + 1`。由于 Table B+Tree 严格按 `rowid` 升序排列，整棵树最大的 `rowid` 必然位于**一路沿着 `right_most_child` 走到底的最右叶页的最后一条 Cell**！
 
@@ -655,7 +655,7 @@ pub fn max_table_rowid(reader: &impl PageReader, root_page: PageId) -> Result<Op
 | `advance()` #4 | `P4` 耗尽 → 弹 `P4` → `P2.slot` 升至 `2 == cell_count` → 取 `right_most_child = P5` → `[Frame(P2, slot=2, int), Frame(P5, slot=0, leaf)]` | `25` | `Ok(true)` |
 | `advance()` #5 | `P5` 耗尽 → 弹 `P5` → `P2.next_slot = 3 > 2` → 弹 `P2` → 栈空，置 `exhausted = true` | — | `Ok(false)` |
 
-对于上面这种合法非空叶的遍历，祖先路径由显式栈管理，路径帧空间为 $O(\text{tree\_height})$，能在任意一行暂停。为检测重复页引用，`visited_pages` 集合额外占用与访问过的 B-Tree 页数成比例的空间。还要注意：处理损坏文件中的空叶页时，`descend_leftmost` 与 `advance_from_exhausted_leaf` 会相互调用，不能宣称任意输入都完全无递归或只占固定内存。
+对于上面这种合法非空叶的遍历，祖先路径由显式栈管理，路径帧空间为 O(tree_height)，能在任意一行暂停。为检测重复页引用，`visited_pages` 集合额外占用与访问过的 B-Tree 页数成比例的空间。还要注意：处理损坏文件中的空叶页时，`descend_leftmost` 与 `advance_from_exhausted_leaf` 会相互调用，不能宣称任意输入都完全无递归或只占固定内存。
 
 ---
 
@@ -664,7 +664,7 @@ pub fn max_table_rowid(reader: &impl PageReader, root_page: PageId) -> Result<Op
 是时候验收成果了！`src/storage/btree/table.rs` 中的集成测试直接拉起系统里的官方 `sqlite3` 命令行，构造一张包含以下极端数据的真实数据库：
 - 负 64 位整数主键 `-9999999999`（9 字节补码 Varint）；
 - 主键 `0` 与空 BLOB `X''`；
-- 递归 CTE 插入 300 条每条 ~1.4KB 的行（迫使官方 `sqlite3` 分裂出树高 $\ge 2$ 的多级 B+Tree）；
+- 递归 CTE 插入 300 条每条 ~1.4KB 的行（迫使官方 `sqlite3` 分裂出树高 ≥ 2 的多级 B+Tree）；
 - 1 条包含 **6000 字节长文本**（本样本使用 1 个溢出页）的 `rowid = 5000` 大行。
 
 然后由我们的 `Pager` + `scan_table_all` + `seek_table_rowid` + `max_table_rowid` + `table_tree_height` 原样读出并逐字节校验：
@@ -762,7 +762,7 @@ mod tests {
 - 剖析了 Table B+Tree 内部页 `0x05` 仅存路由键带来 窄路由项带来的高扇出，并明确了 SQLite 左子树 `rowid <= key` 的关键路由不变量。
 - 实现了零拷贝解析器 `TableLeafCellRef<'a>` 与 `TableInteriorCellRef<'a>`。
 - 论证了递归扫描与借用式游标在 Rust 中的死局，并用显式栈 `Vec<StackFrame>`（持有 `Arc<PageBuf>`）构建了可暂停、无生命周期负担、带 `MAX_BTREE_DEPTH` 与 `visited_pages` 双重防环守卫的 `TableBtreeCursor`。
-- 实现了 $O(\log N)$ 点查 `seek_table_rowid()`、最右极值探测 `max_table_rowid()`，并一次性通过了官方 `sqlite3` 多级溢出数据库的互测。
+- 实现了 O(log N) 点查 `seek_table_rowid()`、最右极值探测 `max_table_rowid()`，并一次性通过了官方 `sqlite3` 多级溢出数据库的互测。
 
 **本章对应教学标签：`ch7`**。
 

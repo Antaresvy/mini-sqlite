@@ -41,7 +41,7 @@ WAL 的核心哲学极其优雅，一句话就能概括：**“永远不要在�
 
 第 `frame_no` 帧（1-based）在 `-mini-wal` 文件中的精确字节偏移由下式唯一确定：
 
-$$\text{offset}(\text{frame\_no}) = 32 + (\text{frame\_no} - 1) \times (24 + 4096) = 32 + (\text{frame\_no} - 1) \times 4120$$
+offset(frame_no) = 32 + (frame_no - 1) × (24 + 4096) = 32 + (frame_no - 1) × 4120
 
 每帧前 24 字节的 `WalFrameHeader` 布局如下：
 

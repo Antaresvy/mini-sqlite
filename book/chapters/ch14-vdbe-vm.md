@@ -79,7 +79,7 @@ SQL 文本
 | 指令家族 | 代表指令 | 核心职责 |
 | :--- | :--- | :--- |
 | 生命周期与事务 | `Init`, `Transaction`, `Halt` | 程序入口跳转、事务边界声明、停机返回 `StepResult::Done` |
-| 表游标操作 | `OpenReadTable`, `Rewind`, `Next`, `SeekRowid`, `NullRow`, `Close` | 打开 Table B+Tree、顺序扫描、$O(\log N)$ 主键定位、`LEFT JOIN` 空行填充 |
+| 表游标操作 | `OpenReadTable`, `Rewind`, `Next`, `SeekRowid`, `NullRow`, `Close` | 打开 Table B+Tree、顺序扫描、O(log N) 主键定位、`LEFT JOIN` 空行填充 |
 | 索引游标操作 | `OpenReadIndex`, `IdxRewind`, `IdxSeek`, `IdxNext`, `IdxKeyCol`, `IdxRowid` | 打开 Index B-Tree、前缀定位、中序遍历、提取索引列与回表 `rowid` |
 | 寄存器与表达式 | `LoadConst`, `Copy`, `ApplyAffinity`, `EvalExpr` | 常量加载、寄存器拷贝、SQLite 类型亲和性转换、绑定表达式求值 |
 | 控制流与边界 | `Goto`, `IfZero`, `IfNotZero`, `IfKeyPastUpper`, `IfKeyNotEq`, `LimitCheck` | 布尔分支跳转、索引范围扫描上界截断、等值连接键失配跳出、`LIMIT/OFFSET` 控制 |

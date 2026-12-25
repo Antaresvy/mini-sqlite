@@ -429,6 +429,27 @@ pub enum DmlOpcode {
 阅读 `compile_dml` 的 INSERT 分支。它首先在 `Catalog` 中查找目标表，并冻结 `TableMeta` 与 `Vec<IndexMeta>`。定义列号解析函数后，依次处理每个 VALUES 元组：
 
 
+为什么给隐藏行号单独留一个槽？`rowid`、`oid` 和 `_rowid_` 可以写入同一个键。若存在同名声明列，它只遮蔽自己的拼写。有 INTEGER PRIMARY KEY 时复用主键槽，否则额外的槽只用于识别目标，不能写进 Record 或增加位置参数个数。下列代码在 INSERT 和 UPDATE 之前执行。
+
+```rust
+let rowid_slot = table.rowid_alias_col.unwrap_or(table.columns.len());
+let target_count = table.columns.len() + usize::from(table.rowid_alias_col.is_none());
+let col_index = |name: &str| -> Result<usize> {
+    let target = Expr::Column {
+        table: Some(table.name.clone()),
+        name: name.to_owned(),
+    };
+    let BoundExpr::Column(col) = bind_expr(&scope, &target)? else {
+        unreachable!("a bound target must be a column")
+    };
+    Ok(if col.is_rowid_alias {
+        rowid_slot
+    } else {
+        col.col_idx
+    })
+};
+```
+
 ```rust
 Statement::Insert(ins) => {
     let target_cols = if let Some(ref names) = ins.columns {
@@ -442,9 +463,9 @@ Statement::Insert(ins) => {
     // SQLite uses the first occurrence of an ordinary target column,
     // but the last supplied value for a rowid alias. Compare resolved
     // column numbers, not spelling (column names are case insensitive).
-    let mut selected = vec![None; table.columns.len()];
+    let mut selected = vec![None; target_count];
     for (pos, &column) in target_cols.iter().enumerate() {
-        if selected[column].is_none() || table.columns[column].is_rowid_alias {
+        if selected[column].is_none() || column == rowid_slot {
             selected[column] = Some(pos);
         }
     }
@@ -488,16 +509,16 @@ fn append_insert(ops: &mut Vec<DmlOpcode>, indexes: usize) {
 ```
 
 
-如果目标表有 $c$ 列、给出 $k$ 个目标值、有 $m$ 个二级索引，一组 VALUES 的静态指令数为
+如果目标表有 c 列、给出 k 个目标值、有 m 个二级索引，一组 VALUES 的静态指令数为
 
 - 初始化行：1 条；
-- 计算表达式或丢弃重复表达式：$k$ 条；
-- 施加类型亲和性与非空检查：$c$ 条；
+- 计算表达式或丢弃重复表达式：k 条；
+- 施加类型亲和性与非空检查：c 条；
 - 决定 rowid：1 条；
 - 生成 Record 并写表：2 条；
-- 写每个索引：$m$ 条。
+- 写每个索引：m 条。
 
-合计 $4+k+c+m$ 条；若有 $n$ 组 VALUES，整个程序最后再加 1 条 `Halt`。例如 `n=1,c=2,k=2,m=1` 时就是 10 条。VALUES 的静态展开是为了便于教学和观察，并不是说大批量导入一定要复制 $n$ 份指令；真实产品可以把 VALUES 变成输入缓冲区，让一组指令反复读取下一行。当前代价是程序长度随 VALUES 数量线性增长。
+合计 4+k+c+m 条；若有 n 组 VALUES，整个程序最后再加 1 条 `Halt`。例如 `n=1,c=2,k=2,m=1` 时就是 10 条。VALUES 的静态展开是为了便于教学和观察，并不是说大批量导入一定要复制 n 份指令；真实产品可以把 VALUES 变成输入缓冲区，让一组指令反复读取下一行。当前代价是程序长度随 VALUES 数量线性增长。
 
 注意两个顺序：一是填充目标列的顺序由 SQL 列清单决定，应用亲和性的顺序由表的列定义决定；二是先写表再写索引。后者不是一个任意的性能选择，而是在生成新的 rowid、计算索引键和检查唯一性之间建立可追踪的先后关系。它并不意味着可以向外部会话暴露“表已经有了，但索引还未有”的中间状态，因为 VM 所有操作均位于事务写集合内部，且在语句结束前存在可回滚的保存点。
 
@@ -875,6 +896,10 @@ DmlOpcode::Filter {
         self.pc = jump_if_false;
     }
 }
+DmlOpcode::EvalAssignment { column, expr } if column == table.columns.len() => {
+    let value = eval_expr(&expr, &old_scope(current))?;
+    current.new_rowid = Some(integer_rowid(&value, TypeAffinity::Integer)?);
+}
 DmlOpcode::EvalAssignment { column, expr } => {
     // Every RHS observes the original row, not earlier SET assignments.
     let val = eval_expr(&expr, &old_scope(current))?;
@@ -1019,7 +1044,7 @@ Statement::Update(_) | Statement::Delete(_) => {
         // overwritten, but applies only the last assignment to each
         // column. In particular an earlier NULL must not trigger a
         // NOT NULL check if a later value replaces it.
-        let mut last = vec![None; table.columns.len()];
+        let mut last = vec![None; target_count];
         let assignments = assigns
             .iter()
             .enumerate()
@@ -1190,7 +1215,7 @@ cargo run --offline --locked --quiet -- "$lab/write.db" \
 
 相比 UPDATE，完全不涉及 `EvalAssignment`、`MakeRecord`、`TableInsert` 或 `IndexInsert`，这是通过编译时判断语句种类直接省去的。运行时没有在每次循环内部重新匹配整个 `Statement`。
 
-这两个操作仍然有一个明显的内存限制：假设表有 $N$ 行、平均解码宽度 $W$，`MaterializeSource` 会先读取全部 $NW$ 成本的数据。若全部匹配，队列中的每个变更候选还同时持有 old/new 两份列向量，最高可能达到约 $2NW$ 加容器、字符串、Blob 的分配开销。即使 WHERE 只匹配一行，也先扫描并物化全部来源数据；不能把该方案描述为生产级流式扫描。更合理的长期优化是让读阶段游标顺序计算目标集并向一个可溢出的临时存储写入 rowid 与赋值结果，而写阶段再扫描临时存储。只有在保证阶段隔离的前提下，这些优化才划算。
+这两个操作仍然有一个明显的内存限制：假设表有 N 行、平均解码宽度 W，`MaterializeSource` 会先读取全部 NW 成本的数据。若全部匹配，队列中的每个变更候选还同时持有 old/new 两份列向量，最高可能达到约 2NW 加容器、字符串、Blob 的分配开销。即使 WHERE 只匹配一行，也先扫描并物化全部来源数据；不能把该方案描述为生产级流式扫描。更合理的长期优化是让读阶段游标顺序计算目标集并向一个可溢出的临时存储写入 rowid 与赋值结果，而写阶段再扫描临时存储。只有在保证阶段隔离的前提下，这些优化才划算。
 
 ---
 

@@ -162,7 +162,7 @@ impl EphemeralSorter {
    因为 `compare_storage_values` 遵循 SQLite 的存储类全序 `NULL < INTEGER/REAL < TEXT < BLOB`，所以 `ASC` 时 `NULL` 自动排在最前，`DESC` 时经由 `ord.reverse()` 自动排在最后——无需为 `NULL` 写任何额外分支，与官方 `sqlite3` 100% 一致！
 
 > **🦀 Rust 惯用法与避坑：`slice::sort_by` 的稳定性与全序契约**
-> Rust 标准库的 `Vec::sort_by` 采用 **TimSort / DriftSort 稳定排序算法**（时间复杂度 $O(N \log N)$，对已近乎有序的输入可达 $O(N)$）。稳定排序意味着当两行的排序键完全相等时，它们保留原始扫描顺序。但切记：传入 `sort_by` 的比较函数必须满足**严格弱序（Strict Weak Ordering）**——绝不能像某些语言中那样直接写 `a.partial_cmp(b).unwrap()`，否则遇到 `f64::NaN` 会立刻 panic！在 `mini-sqlite` 中，我们已经在类型层保证 `Value::from_f64` 把 `NaN` 规范化为 `Value::Null`，从而使 `compare_storage_values` 成为严格的全序函数。
+> Rust 标准库的 `Vec::sort_by` 采用 **TimSort / DriftSort 稳定排序算法**（时间复杂度 O(N log N)，对已近乎有序的输入可达 O(N)）。稳定排序意味着当两行的排序键完全相等时，它们保留原始扫描顺序。但切记：传入 `sort_by` 的比较函数必须满足**严格弱序（Strict Weak Ordering）**——绝不能像某些语言中那样直接写 `a.partial_cmp(b).unwrap()`，否则遇到 `f64::NaN` 会立刻 panic！在 `mini-sqlite` 中，我们已经在类型层保证 `Value::from_f64` 把 `NaN` 规范化为 `Value::Null`，从而使 `compare_storage_values` 成为严格的全序函数。
 
 ---
 
@@ -1017,9 +1017,9 @@ v|COUNT(*)
 ## 19.10 思考题与动手练习
 
 1. **外部归并排序（External Merge Sort）扩展**：目前的 `EphemeralSorter` 把所有 `(keys, payload)` 缓存在内存 `Vec` 中。如果要对 10GB 的表执行 `ORDER BY`，如何给 `EphemeralSorter` 加上内存阈值（例如 `max_mem_bytes = 16MB`），超限时排序写出多个有序临时 Run 文件，并在 `next_row()` 时用 `BinaryHeap` 做 K 路归并（K-Way Merge）？
-2. **索引消除排序优化**：如果表 `orders(dept TEXT, amount INT)` 上存在索引 `CREATE INDEX idx_dept ON orders(dept)`，执行 `SELECT dept, SUM(amount) FROM orders GROUP BY dept;` 时，扫描索引本身就已经按 `dept` 有序。思考：如何在 `Planner` 中识别这种“输入已按分组键有序”的属性，从而跳过全量缓冲，真正实现 $O(1)$ 内存的流式分组？
+2. **索引消除排序优化**：如果表 `orders(dept TEXT, amount INT)` 上存在索引 `CREATE INDEX idx_dept ON orders(dept)`，执行 `SELECT dept, SUM(amount) FROM orders GROUP BY dept;` 时，扫描索引本身就已经按 `dept` 有序。思考：如何在 `Planner` 中识别这种“输入已按分组键有序”的属性，从而跳过全量缓冲，真正实现 O(1) 内存的流式分组？
 3. **`COUNT(DISTINCT col)` 支持**：目前 `Accumulator` 支持 `COUNT(*)` 和 `COUNT(col)`。请尝试在 AST、Binder 和 `Accumulator::Count` 中增加 `distinct: bool` 标志，使其正确支持 `SELECT dept, COUNT(DISTINCT user_id) FROM orders GROUP BY dept;`（提示：去重集合同样不能用 `HashSet<Value>`，思考为什么？）。
-4. **Top-N 堆排序优化**：当查询为 `SELECT * FROM logs ORDER BY ts DESC LIMIT 10` 时，目前 `EphemeralSorter` 会把全部 $N$ 行排序（$O(N \log N)$），再由 `LimitCheck` 截断前 10 行。如果把 `limit + offset` 传入 `EphemeralSorter`，改用大小为 $K = \text{limit} + \text{offset}$ 的有界二叉堆，空间复杂度和时间复杂度各能降到多少？
+4. **Top-N 堆排序优化**：当查询为 `SELECT * FROM logs ORDER BY ts DESC LIMIT 10` 时，目前 `EphemeralSorter` 会把全部 N 行排序（O(N log N)），再由 `LimitCheck` 截断前 10 行。如果把 `limit + offset` 传入 `EphemeralSorter`，改用大小为 K = limit + offset 的有界二叉堆，空间复杂度和时间复杂度各能降到多少？
 
 <!-- measured:19 -->
 
@@ -1037,6 +1037,10 @@ b|5
 ```
 
 <!-- end:19 -->
+
+### COUNT 的空参数
+
+在有 NULL 的列上同时试试 `COUNT()`、`COUNT(*)` 和 `COUNT(x)`。前两者都统计行数，所以绑定器把它们归一到相同的累加器。第三个只统计 x 非 NULL 的行。不要把这种空参数规则推广到 SUM。
 
 ## 阶段源码实验
 

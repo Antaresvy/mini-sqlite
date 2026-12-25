@@ -16,7 +16,7 @@
 
 最直观的想法是“顺序紧凑排列”：把第 0 条记录放在字节 `0..len0`，第 1 条放在 `len0..len0+len1`，以此类推。只要稍微推演一下数据库最常见的三个操作，这个方案就会立刻崩塌：
 
-1. **无法在页内做二分查找（Binary Search）**：记录是变长的，你根本不知道第 `mid` 条记录的起始字节偏移在哪，只能从字节 0 开始逐条解析长度前缀，把原本 $O(\log N)$ 的页内查找退化成 $O(N)$ 的线性扫描。
+1. **无法在页内做二分查找（Binary Search）**：记录是变长的，你根本不知道第 `mid` 条记录的起始字节偏移在哪，只能从字节 0 开始逐条解析长度前缀，把原本 O(log N) 的页内查找退化成 O(N) 的线性扫描。
 2. **中间插入触发大面积 `memmove`**：假设页内已有 80 条记录，现在要按主键顺序在第 3 条和第 4 条之间插入一条 60 字节的新记录。顺序紧凑布局必须把后面 77 条记录（超过 3KB 数据）整体向后搬移 60 字节。
 3. **外部指针与槽位编号全部失效**：如果在并发事务或页内索引中需要引用页内某条记录的位置，一旦发生搬移，所有基于物理字节偏移的引用都会瞬间悬空。
 
@@ -38,7 +38,7 @@
 
 | 操作 | 顺序紧凑布局 | Slotted Page 双向布局 |
 | :--- | :--- | :--- |
-| 页内二分查找第 `mid` 条记录 | 不可行，只能 $O(N)$ 线性扫 | $O(1)$ 读取 `ptr_array[mid]`，直接跳转物理偏移，整体 $O(\log N)$ |
+| 页内二分查找第 `mid` 条记录 | 不可行，只能 O(N) 线性扫 | O(1) 读取 `ptr_array[mid]`，直接跳转物理偏移，整体 O(log N) |
 | 中间插入一条 100B 记录 | 搬移后续最多 4KB 记录体 | 仅把 100B 写入内容区顶端，在指针数组中搬移几十个 2B 指针 |
 | 删除一条记录 | 搬移后续记录或留空洞难以定位 | 移除 2B 指针；原内容区原地标记为 Freeblock 或计入碎片 |
 | 空间耗尽判定 | 单端指针越界 | `ptr_array_end > cell_content_area`（两军相遇即满页） |
@@ -255,7 +255,7 @@ impl<'a> SlottedPageRef<'a> {
         }
 
         // Validate freeblock linked list against cycles or out-of-bounds offsets.
-        view.validate_freeblock_chain()?;
+        view.validate_freeblock_chain(|_, _| {})?;
         Ok(view)
     }
 ```
@@ -308,7 +308,7 @@ impl<'a> SlottedPageRef<'a> {
 
 ### 为什么删除记录会产生 Freeblock？
 
-当官方 `sqlite3` 在一个已满的叶页中删除一条记录时，出于性能考虑，它不会每次 `DELETE` 都重新拷贝整个 4096 字节页面来消除空洞。相反，SQLite 把刚释放出来的连续空闲字节（只要长度 $\ge 4$ 字节）原地改造成一个 **Freeblock**：
+当官方 `sqlite3` 在一个已满的叶页中删除一条记录时，出于性能考虑，它不会每次 `DELETE` 都重新拷贝整个 4096 字节页面来消除空洞。相反，SQLite 把刚释放出来的连续空闲字节（只要长度 ≥ 4 字节）原地改造成一个 **Freeblock**：
 
 - 偏移 `cur..cur+2`（2 字节大端 `u16`）：`next`，指向页内下一个更高偏移的 Freeblock；若为 `0`，表示链表结束。
 - 偏移 `cur+2..cur+4`（2 字节大端 `u16`）：`size`，该空闲块的总字节数（包含这 4 字节头部本身，因此必定 `size >= 4`）。
@@ -352,7 +352,7 @@ SQLite 规范保证了合法页面的 Freeblock 链表必须按物理偏移**严
 
 ```rust
 // src/storage/slotted.rs
-    fn validate_freeblock_chain(&self) -> Result<()> {
+    fn validate_freeblock_chain(&self, mut visit: impl FnMut(usize, usize)) -> Result<()> {
         let mut cur = self.first_freeblock as usize;
         let mut prev_end = self.cell_content_area;
         let mut steps = 0usize;
@@ -385,6 +385,7 @@ SQLite 规范保证了合法页面的 Freeblock 链表必须按物理偏移**严
                     self.page_id
                 )));
             }
+            visit(cur, size);
             prev_end = cur + size;
             cur = next;
         }
@@ -677,7 +678,7 @@ cargo test storage::slotted::tests
 ## 5.10 本章小结与动手练习
 
 本章我们完成了从“孤立 Record 字节流”到“页内有序变长容器”的跨越：
-- 理解了 Slotted Page 相向生长（指针数组向下、Cell 内容区向上）如何兼顾 $O(\log N)$ 页内二分查找与变长记录存储。
+- 理解了 Slotted Page 相向生长（指针数组向下、Cell 内容区向上）如何兼顾 O(log N) 页内二分查找与变长记录存储。
 - 掌握了 8 字节叶页头、12 字节内部页头以及 Page 1 偏移 100 字节的精确二进制布局。
 - 实现了零拷贝安全视图 `SlottedPageRef<'a>`，通过四道不变量校验与单调递增 Freeblock 链表守卫抵御损坏文件攻击。
 - 权衡并实现了零碎片压紧构造器 `build_compacted_page()`，并严格落实了 SQLite 的 4 字节最小槽位规范。
@@ -697,6 +698,10 @@ cargo test storage::slotted::tests
    为 `SlottedPageRef<'a>` 添加一个只读诊断方法 `pub fn free_bytes_summary(&self) -> (usize, usize, usize)`，分别返回 `(未分配连续空闲区字节数, Freeblock 链表总字节数, fragmented_free_bytes)`。在上面的 `sqlite3` 删除实验文件上运行它，核对三者之和加上页头、指针数组与有效 Cell 长度是否正好等于 `4096`。
 4. **思考题：如果单条 Cell 超出页内实际容量怎么办？**
    仔细观察 `cells_fit_in_page()`：哪怕一个页里只放 1 条记录，扣除 8 字节叶页头和 2 字节 Cell 指针，普通叶页对单个 Cell 的空间上限为 `4086` 字节（Page 1 为 `3986` 字节）；实际 Record 本地载荷还受 Cell 自身头部和第 6 章阈值约束。当用户执行 `INSERT INTO articles VALUES (1, '<10KB 长文章>')` 时，Slotted Page 本身已经无能为力。这正是我们下一章要解决的问题——**Overflow Page（溢出页链）**！
+
+### 为什么还要核对页内空间
+
+一条空闲块链即使按偏移递增，也可能穿过仍在使用的记录。第 5 章先验证指针和链表边界。完整引擎在 `integrity_check` 遍历四种树页时取得每个 Cell 的编码长度，按至少 4 字节计算实际占用，再和空闲块一起按物理偏移排序。这样，两个区间只要重叠，就会在扫描时被发现。槽位数组与内容区之间的未分配空间不计入碎片，内容区内未占用的字节总数必须与页头一致且不超过 60。
 
 ## 阶段源码实验
 

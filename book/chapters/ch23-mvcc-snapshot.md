@@ -129,7 +129,7 @@ pub fn latest_frames_in_range(
 }
 ```
 
-请注意 `WalIndex::lookup` 里用到的标准库方法 `slice::partition_point`：因为每个页的 `Vec<FrameEntry>` 严格按 `frame_no` 升序追加，`partition_point(|e| e.frame_no <= read_mark)` 会以 $O(\log K)$ 的二分查找找到第一个大于 `read_mark` 的位置 `pos`：
+请注意 `WalIndex::lookup` 里用到的标准库方法 `slice::partition_point`：因为每个页的 `Vec<FrameEntry>` 严格按 `frame_no` 升序追加，`partition_point(|e| e.frame_no <= read_mark)` 会以 O(log K) 的二分查找找到第一个大于 `read_mark` 的位置 `pos`：
 - 若 `pos == 0`，说明该页在 `read_mark` 及之前从未在 WAL 中修改过，安全回退主库；
 - 若 `pos > 0`，`entries[pos - 1]` 就是 `read_mark` 时刻所能看到的**最新历史版本**！
 
@@ -140,7 +140,7 @@ pub fn latest_frames_in_range(
 pub struct WalReadSnapshot {
     _lease: Arc<StorageLease>,
     snapshot_id: SnapshotId,
-    pub read_mark: FrameNo,
+    read_mark: FrameNo,
     db_pages: u32,
     committed_version: u64,
     header: DatabaseHeader,
@@ -788,7 +788,7 @@ cargo test --offline --locked --test wal_live_integrity old_snapshot_cache_canno
 // src/transaction/wal/engine.rs
 pub fn validate_write_upgrade(&self, snapshot_read_mark: FrameNo) -> Result<()> {
     let cur = self.state.read().committed_frame;
-    if snapshot_read_mark < cur {
+    if snapshot_read_mark != cur {
         return Err(Error::BusySnapshot);
     }
     Ok(())
@@ -888,7 +888,7 @@ fn deterministic_mvcc_readers_writer_and_checkpoint_protection() {
 ```
 
 > **🔬 动手与 sqlite3 互测：验证 MVCC、Checkpoint 保护与 P0-4 回归**
-> 在终端运行以下 4 条测试，亲眼见证 3 线程确定性交错与官方 `sqlite3` 双向校验全绿通过：
+> 在终端运行以下 8 条测试命令，亲眼见证 3 线程确定性交错与官方 `sqlite3` 双向校验全绿通过：
 > ```bash
 > cargo test --test concurrency
 > cargo test --test review_reference_cases review_case_4
@@ -1014,6 +1014,23 @@ v
 ```
 
 <!-- end:23 -->
+
+### 帧号相同，快照也相同吗？
+
+两个独立数据库都可能停在第 0 帧。回滚日志模式下，两次提交之间帧号也可能一直是 0。因此完整引擎的 `Database::check_snapshot_upgrade` 在同一读锁下检查状态对象归属、提交版本和帧号。登记后的水位只能通过 `read_mark()` 读取，否则读取边界可能与 Checkpoint 保护的边界分离。
+
+```rust
+pub(crate) fn validate_snapshot_upgrade(&self, snapshot: &WalReadSnapshot) -> Result<()> {
+    let state = self.state.read();
+    if !Arc::ptr_eq(&self.state, &snapshot.state)
+        || snapshot.committed_version != state.committed_version
+        || snapshot.read_mark != state.committed_frame
+    {
+        return Err(Error::BusySnapshot);
+    }
+    Ok(())
+}
+```
 
 ## 阶段源码实验
 

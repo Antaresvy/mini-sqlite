@@ -42,6 +42,14 @@ class MdBookTests(unittest.TestCase):
         cls.pages = {p.name: p.read_text() for p in cls.out.glob("*.html")}
         cls.docs = {name: Document(page) for name, page in cls.pages.items()}
 
+    def test_web_math_and_shell_listing(self):
+        chapter = self.pages["ch06-overflow-page.html"]
+        self.assertIn("130688 / 255", chapter)
+        for marker in (r"\frac", r"\lfloor", r"\text{", "$$"):
+            self.assertNotIn(marker, chapter)
+        blocks = re.findall(r"<pre[^>]*>.*?</pre>", self.pages["ch05-slotted-page.html"], re.S)
+        self.assertTrue(any("slot_demo.db" in block and "od -An" in block for block in blocks))
+
     def test_official_mdbook_interface(self):
         for name in ("index.html", "ch01-hex-repl.html", "ch24-testing-beyond.html"):
             page = self.pages[name]

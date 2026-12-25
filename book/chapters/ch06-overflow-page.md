@@ -49,36 +49,40 @@ SQLite 的解法兼顾了“高扇出”与“前缀局部性”：
 
 这是无数自制 SQLite 引擎翻车的重灾区：**只要本地载荷长度算差了哪怕 1 个字节，你的 Cell 解析器就会把 Record 数据错当成 4 字节 `first_overflow` 页号，或者把下一条记录当成溢出指针，导致整个数据库读出来全是乱码！**
 
-我们直接对照 SQLite 官方文件格式规范（File Format §1.6 "B-tree Pages"），在可用页大小 $U = \text{PAGE\_SIZE} = 4096$（保留字节为 0）下，逐个推导四个核心常数。
+我们直接对照 SQLite 官方文件格式规范（File Format §1.6 "B-tree Pages"），在可用页大小 U = PAGE_SIZE = 4096（保留字节为 0）下，逐个推导四个核心常数。
 
-### 四个核心常数（$U = 4096$）
+### 四个核心常数（U = 4096）
 
 1. **单溢出页有效容量**：
-   $$C = U - 4 = 4096 - 4 = 4092\text{ 字节}$$
-2. **最小本地载荷阈值 $M$**（对 Table Leaf、Index Leaf、Index Interior 通用）：
-   $$M = \left\lfloor \frac{(U - 12) \times 32}{255} \right\rfloor - 23 = \left\lfloor \frac{4084 \times 32}{255} \right\rfloor - 23 = \left\lfloor \frac{130688}{255} \right\rfloor - 23 = 512 - 23 = 489\text{ 字节}$$
-   *直觉解释*：$\frac{32}{255} \approx \frac{1}{8}$，扣除 12 字节页头和约 23 字节的 Cell 头部与指针开销后，即使每条记录都溢出，一个 4096 字节的 B-Tree 页至少也能放下约 8 条记录的本地前缀。
-3. **Table B-Tree Leaf (`0x0D`) 最大本地载荷阈值 $X_{\text{table}}$**：
-   $$X_{\text{table}} = U - 35 = 4096 - 35 = 4061\text{ 字节}$$
+   C = U - 4 = 4096 - 4 = 4092 字节
+2. **最小本地载荷阈值 M**（对 Table Leaf、Index Leaf、Index Interior 通用）：
+   M = ⌊(U - 12) × 32 / 255⌋ - 23 = ⌊4084 × 32 / 255⌋ - 23 = ⌊130688 / 255⌋ - 23 = 512 - 23 = 489 字节
+   *直觉解释*：32 / 255 ≈ 1 / 8，扣除 12 字节页头和约 23 字节的 Cell 头部与指针开销后，即使每条记录都溢出，一个 4096 字节的 B-Tree 页至少也能放下约 8 条记录的本地前缀。
+3. **Table B-Tree Leaf (`0x0D`) 最大本地载荷阈值 X_table**：
+   X_table = U - 35 = 4096 - 35 = 4061 字节
    *直觉解释*：表叶页允许一条大记录尽量独享整页而不必溢出。规范直接规定 `U - 35`，为页头、指针、长度和行号等元数据留出余量；这里不能用单独一条 Cell 的实际开销反推或改写这个固定阈值。
-4. **Index B-Tree Leaf (`0x0A`) 与 Interior (`0x02`) 最大本地载荷阈值 $X_{\text{index}}$**：
-   $$X_{\text{index}} = \left\lfloor \frac{(U - 12) \times 64}{255} \right\rfloor - 23 = \left\lfloor \frac{4084 \times 64}{255} \right\rfloor - 23 = \left\lfloor \frac{261376}{255} \right\rfloor - 23 = 1025 - 23 = 1002\text{ 字节}$$
-   *直觉解释*：$\frac{64}{255} \approx \frac{1}{4}$！该公式使普通索引页具备容纳多个最大本地载荷 Cell（约 4 条）的容量，避免一条长键独占内部页；它不表示每个索引页实际始终含有至少 4 条记录。平衡算法另行维护结构。
+4. **Index B-Tree Leaf (`0x0A`) 与 Interior (`0x02`) 最大本地载荷阈值 X_index**：
+   X_index = ⌊(U - 12) × 64 / 255⌋ - 23 = ⌊4084 × 64 / 255⌋ - 23 = ⌊261376 / 255⌋ - 23 = 1025 - 23 = 1002 字节
+   *直觉解释*：64 / 255 ≈ 1 / 4！该公式使普通索引页具备容纳多个最大本地载荷 Cell（约 4 条）的容量，避免一条长键独占内部页；它不表示每个索引页实际始终含有至少 4 条记录。平衡算法另行维护结构。
 
 > **💡 SQLite 内核揭秘：为什么 `TableInterior` (`0x05`) 的最大本地载荷是 0？**
 > 因为 Table B+Tree 是严格的 B+Tree：数据只存储在叶页 `0x0D` 中，内部页 `0x05` 的 Cell 只包含 `[left_child: 4B][key: varint_i64]`，根本没有 Payload，也就不可能产生溢出页！而 Index B-Tree 是经典的 B-Tree，内部页 `0x02` 自身也承载完整的索引记录，因此 `IndexInterior` 与 `IndexLeaf` 共享完全相同的 `X = 1002` 与 `M = 489` 溢出规则！
 
-### 当 $P > X$ 时，如何计算精确的 `local_len`？
+### 当 P > X 时，如何计算精确的 `local_len`？
 
-最容易踩坑的地方来了！很多人以为“只要 $P > X$，本地就放 $X$ 字节（或者放 $M$ 字节）”。**错！这两种想法都与官方 SQLite 不兼容！**
+最容易踩坑的地方来了！很多人以为“只要 P > X，本地就放 X 字节（或者放 M 字节）”。**错！这两种想法都与官方 SQLite 不兼容！**
 
-SQLite 的真实设计目标是：**在尽量不浪费最后一个溢出页的前提下，让尽可能多的字节留在本地**。令溢出余数 $K$ 为：
+SQLite 的真实设计目标是：**在尽量不浪费最后一个溢出页的前提下，让尽可能多的字节留在本地**。令溢出余数 K 为：
 
-$$K = M + ((P - M) \bmod (U - 4))$$
+K = M + ((P - M) mod (U - 4))
 
 然后按以下分段规则决定最终的本地载荷长度 `local_len`：
 
-$$\text{local\_len} = \begin{cases} P, & \text{if } P \le X \text{（无溢出页）} \\ K, & \text{if } P > X \text{ 且 } K \le X \\ M, & \text{if } P > X \text{ 且 } K > X \end{cases}$$
+| 判定顺序 | local_len | 原因 |
+|---|---|---|
+| P ≤ X | P | 整条记录可以留在本页 |
+| P > X 且 K ≤ X | K | 余下的载荷恰好填满溢出页 |
+| P > X 且 K > X | M | 候选长度超过上限，退回保底长度 |
 
 仔细品味这个公式的精妙之处：
 - `(P - M) % 4092` 算的是“把最基本的 `M = 489` 字节留在本地后，剩下的部分按每页 4092 字节整页装填，最后还多出多少零头”。
@@ -89,30 +93,30 @@ $$\text{local\_len} = \begin{cases} P, & \text{if } P \le X \text{（无溢出�
 
 假设我们有一张表 `CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT); CREATE INDEX idx_body ON docs(body);`，插入一条 `body` 为 **1200 字节** 的字符串。
 
-1. **先算索引 Record 的总长度 $P$**：
+1. **先算索引 Record 的总长度 P**：
    - 索引 Record 包含两列：`(body, rowid)`。
-   - `body` 长度 1200 字节，其 Serial Type 为 $1200 \times 2 + 13 = 2413$，编码成 Varint 占 **2 字节**（`0x92 0x6D`）。
+   - `body` 长度 1200 字节，其 Serial Type 为 1200 × 2 + 13 = 2413，编码成 Varint 占 **2 字节**（`0x92 0x6D`）。
    - 假设 `rowid = 1`，SQLite 使用 Serial Type `9`（常量整数 `1`，数据区占 0 字节），Serial Type 本身占 **1 字节**。
    - Record Header 长度字节本身占 **1 字节**（值 `4`）。
    - 因此整个索引 Record 总长度：
-     $$P = 1\text{ (hdr\_len)} + 2\text{ (st\_body)} + 1\text{ (st\_rowid)} + 1200\text{ (body)} + 0\text{ (rowid=1)} = 1204\text{ 字节}$$
+     P = 1 (hdr_len) + 2 (st_body) + 1 (st_rowid) + 1200 (body) + 0 (rowid=1) = 1204 字节
 2. **在 Table Leaf (`0x0D`) 中存放这条记录**：
    - 表 Record 长度恰为 `1204` 字节：`INTEGER PRIMARY KEY` 在表 Record 中用 `NULL` 占位，Serial Type `0` 占 1B；文本 Serial Type 占 2B，加上 1B 头长 Varint，Header 共 4B，正文 1200B。
-   - 因为 $P \le X_{\text{table}} = 4061$，**不触发溢出**，`local_len = P`，`has_overflow = false`！
+   - 因为 P ≤ X_table = 4061，**不触发溢出**，`local_len = P`，`has_overflow = false`！
 3. **在 Index Leaf (`0x0A`) 中存放这条 `P = 1204` 字节的索引记录**：
-   - 因为 $1204 > X_{\text{index}} = 1002$，**触发溢出**！
-   - 代入 $K$ 公式：
-     $$K = 489 + ((1204 - 489) \bmod 4092) = 489 + (715 \bmod 4092) = 489 + 715 = 1204$$
-   - 检查 $K \le X_{\text{index}}$：$1204 \le 1002$ 为**假**！
-   - 因此退回到 $M$：**`local_len = 489` 字节留在索引叶页本地，剩余 `1204 - 489 = 715` 字节写入第 1 个溢出页**，并在索引 Cell 末尾附带 4 字节 `first_overflow` 页号！
+   - 因为 1204 > X_index = 1002，**触发溢出**！
+   - 代入 K 公式：
+     K = 489 + ((1204 - 489) mod 4092) = 489 + (715 mod 4092) = 489 + 715 = 1204
+   - 检查 K ≤ X_index：1204 ≤ 1002 为**假**！
+   - 因此退回到 M：**`local_len = 489` 字节留在索引叶页本地，剩余 `1204 - 489 = 715` 字节写入第 1 个溢出页**，并在索引 Cell 末尾附带 4 字节 `first_overflow` 页号！
 
-再来算一个更有趣的边界案例：**如果一条表记录长度正好是 $P = 4600$ 字节呢？**
-- $4600 > X_{\text{table}} = 4061$，触发溢出。
-- $K = 489 + ((4600 - 489) \bmod 4092) = 489 + (4111 \bmod 4092) = 489 + 19 = 508$。
-- 检查 $508 \le 4061$ 为**真**！
+再来算一个更有趣的边界案例：**如果一条表记录长度正好是 P = 4600 字节呢？**
+- 4600 > X_table = 4061，触发溢出。
+- K = 489 + ((4600 - 489) mod 4092) = 489 + (4111 mod 4092) = 489 + 19 = 508。
+- 检查 508 ≤ 4061 为**真**！
 - 所以 SQLite 在表叶页本地保留 **508 字节**，溢出页刚好塞满整整 **1 页（`4600 - 508 = 4092` 字节）**，一字节不剩，成功省掉了第 2 个溢出页！
 
-| 场景示例 | 页类型 | 总载荷 $P$ | 阈值 $X$ | 余数 $K$ | 本地字节 `local_len` | 溢出字节 | 溢出页数 |
+| 场景示例 | 页类型 | 总载荷 P | 阈值 X | 余数 K | 本地字节 `local_len` | 溢出字节 | 溢出页数 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | 1200B 文本表行 | `TableLeaf` | 1204 | 4061 | — | 1204 | 0 | 0 |
 | 1200B 文本索引行 | `IndexLeaf` | 1204 | 1002 | 1204 (> X) | **489** | **715** | 1 |
@@ -396,9 +400,9 @@ if total_len <= local_bytes.len() {
 
 让我们跟着 `src/storage/overflow.rs` 单元测试里的 `10_000` 字节数据，手算一遍整个存储与拼接过程：
 
-1. **输入**：`big: Vec<u8>`，长度 $P = 10000$，页类型 `BtreePageType::TableLeaf`。
+1. **输入**：`big: Vec<u8>`，长度 P = 10000，页类型 `BtreePageType::TableLeaf`。
 2. **计算阈值**：
-   - `max_local = 4061`，$10000 > 4061$，需要溢出。
+   - `max_local = 4061`，10000 > 4061，需要溢出。
    - `surplus = 489 + ((10000 - 489) % 4092) = 489 + (9511 % 4092) = 489 + 1327 = 1816`。
    - `1816 <= 4061` 成立！因此 `local_len = 1816`。
 3. **计算溢出尾部**：
@@ -560,7 +564,7 @@ idx_body|overflow|4|715
 | 把 `TableLeaf` 的 `X = 4061` 错用到 `IndexLeaf` | 索引记录超过 1002B 时未拆分，官方 `sqlite3` 报 `database disk image is malformed` | 严格按 `BtreePageType` 查 `max_local_payload()` |
 | 当 `surplus > max_local` 时仍返回 `max_local` 而非 `MIN_LOCAL_PAYLOAD` | 本地多放了 `1002 - 489 = 513` 字节，与官方 SQLite 字节不兼容 | 严格执行 `if surplus <= max_local { surplus } else { MIN_LOCAL_PAYLOAD }` |
 | 忘记在 `read_payload()` 前做物理容量检查 | 恶意 4KB 文件声明 `total_len = 4GB` 直接触发 OOM Crash | 用 `max_db_pages * 4092 + local_bytes.len()` 提前拦截 |
-| 只检测 `visited.len() > max_db_pages` 不检测 `HashSet` 去重 | 遇到 2 节点小环在 100 万页的大库上要空转 100 万次才报错 | `HashSet::insert(pid)` 在第 1 次回访成环节点时 $O(1)$ 立即中断 |
+| 只检测 `visited.len() > max_db_pages` 不检测 `HashSet` 去重 | 遇到 2 节点小环在 100 万页的大库上要空转 100 万次才报错 | `HashSet::insert(pid)` 在第 1 次回访成环节点时 O(1) 立即中断 |
 
 > **🦀 Rust 惯用法与避坑：`Bytes` vs `Vec<u8>` 作为 Payload 返回值**
 > `read_payload()` 返回的是 `bytes::Bytes` 而非 `Vec<u8>`。在 `bytes` crate 中，`BytesMut::freeze()` 是一次**零拷贝**的原子所有权转换；之后哪怕上层需要把这段载荷切分成多个字段切片（如 `Bytes::slice()`），也只是增加一次轻量级引用计数，完全避免了大 BLOB 在存储层与执行引擎之间被反复 `memcpy`。
@@ -577,7 +581,7 @@ idx_body|overflow|4|715
 4. **第 5 章**：`SlottedPageRef` 双向槽页解析与 Freeblock 校验；
 5. **第 6 章**：`compute_local_payload_len()` 精确阈值 + `read_payload()` 溢出页链安全拼接。
 
-在下一章（第 7 章）中，我们将把第 4、5、6 章的积木彻底组装起来——解析 `TableLeafCellRef`（`0x0D`）与 `TableInteriorCellRef`（`0x05`），并用显式栈游标 `TableBtreeCursor` 首次在真正的多级 SQLite B+Tree 上跑通全表扫描与 $O(\log N)$ 点查！
+在下一章（第 7 章）中，我们将把第 4、5、6 章的积木彻底组装起来——解析 `TableLeafCellRef`（`0x0D`）与 `TableInteriorCellRef`（`0x05`），并用显式栈游标 `TableBtreeCursor` 首次在真正的多级 SQLite B+Tree 上跑通全表扫描与 O(log N) 点查！
 
 ---
 
@@ -599,12 +603,12 @@ idx_body|overflow|4|715
    - 构造一条声明长度 4600 字节、读满 1 页后 `next` 却仍指向 `Page(3)` 的多余链，验证报错 `"overflow chain has extra pages"`。
 2. **手算并验证边界点**：
    在 `U = 4096` 下，分别手算以下 4 个载荷长度在 `TableLeaf` 和 `IndexLeaf` 下的 `(local_len, has_overflow, 溢出页数)`，再写一个小型单元测试用 `compute_local_payload_len()` 核对答案：
-   - $P = 1002$
-   - $P = 1003$
-   - $P = 4061$
-   - $P = 4062$
+   - P = 1002
+   - P = 1003
+   - P = 4061
+   - P = 4062
 3. **验证页大小推广公式**：
-   假设未来你想支持 `PRAGMA page_size = 8192`（即 $U = 8192$），请代入本章公式手工算出新的 `OVERFLOW_CHUNK_CAPACITY`、`MIN_LOCAL_PAYLOAD`、`X_table` 和 `X_index`，并思考：如果 `page_size` 变成运行时动态配置，哪些 `const` 需要改成 `PageLayout` 结构体的方法？
+   假设未来你想支持 `PRAGMA page_size = 8192`（即 U = 8192），请代入本章公式手工算出新的 `OVERFLOW_CHUNK_CAPACITY`、`MIN_LOCAL_PAYLOAD`、`X_table` 和 `X_index`，并思考：如果 `page_size` 变成运行时动态配置，哪些 `const` 需要改成 `PageLayout` 结构体的方法？
 4. **用官方 `sqlite3` 探测多跳溢出链**：
    用 `sqlite3` 插入一条 `zeroblob(20000)` 的记录，计算它需要多少个溢出页，然后用 `od` 顺着每页前 4 字节的 `next_overflow` 页号手动“跳”完整条链表，确认最后一页的前 4 字节恰好是 `00 00 00 00`。
 

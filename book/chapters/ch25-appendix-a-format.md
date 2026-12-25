@@ -127,7 +127,7 @@ pub fn validate_supported(&self) -> Result<()> {
 | :--- | :--- | :--- | :--- | :--- |
 | `+0` | 1 B | `u8` | `page_type` | 必须为 `0x02 / 0x05 / 0x0A / 0x0D`，否则报 `Corrupt` |
 | `+1..+3` | 2 B | `u16 BE` | `first_freeblock` | 页内首个空闲块偏移；`0` 表示无空闲块（紧凑页） |
-| `+3..+5` | 2 B | `u16 BE` | `cell_count` | 本页包含的 Cell 数量 $N$ |
+| `+3..+5` | 2 B | `u16 BE` | `cell_count` | 本页包含的 Cell 数量 N |
 | `+5..+7` | 2 B | `u16 BE` | `cell_content_area` | Cell 内容区起始偏移；原始值 `0` 代表 `65536`（在 4096B 空页上写入 `4096 = 0x1000`） |
 | `+7` | 1 B | `u8` | `fragmented_free_bytes` | 页内小于 4 字节的碎片空闲字节总数（紧凑重组后归 `0`） |
 | `+8..+12` | 4 B | `u32 BE` | `right_most_child` | **仅内部页（`0x02`/`0x05`）存在**；非零 `PageId`，指向大于本页最大键的最右子树 |
@@ -160,7 +160,7 @@ Offset 4096 (PAGE_SIZE)
 下面是 `src/storage/slotted.rs` 中防止恶意构造环形空闲块链表的 `validate_freeblock_chain` 实现：
 
 ```rust
-fn validate_freeblock_chain(&self) -> Result<()> {
+fn validate_freeblock_chain(&self, mut visit: impl FnMut(usize, usize)) -> Result<()> {
     let mut cur = self.first_freeblock as usize;
     let mut prev_end = self.cell_content_area;
     let mut steps = 0usize;
@@ -168,19 +168,32 @@ fn validate_freeblock_chain(&self) -> Result<()> {
     while cur != 0 {
         steps += 1;
         if steps > PAGE_SIZE / 4 {
-            return Err(Error::Corrupt(format!("freeblock cycle detected on {}", self.page_id)));
+            return Err(Error::Corrupt(format!(
+                "freeblock cycle detected on {}",
+                self.page_id
+            )));
         }
         if cur < prev_end || cur + 4 > PAGE_SIZE {
-            return Err(Error::Corrupt(format!("invalid freeblock offset {cur} on {}", self.page_id)));
+            return Err(Error::Corrupt(format!(
+                "invalid freeblock offset {cur} on {}",
+                self.page_id
+            )));
         }
         let next = u16::from_be_bytes([self.buf[cur], self.buf[cur + 1]]) as usize;
         let size = u16::from_be_bytes([self.buf[cur + 2], self.buf[cur + 3]]) as usize;
         if size < 4 || cur + size > PAGE_SIZE {
-            return Err(Error::Corrupt(format!("invalid freeblock size {size} at offset {cur} on {}", self.page_id)));
+            return Err(Error::Corrupt(format!(
+                "invalid freeblock size {size} at offset {cur} on {}",
+                self.page_id
+            )));
         }
         if next != 0 && next < cur + size {
-            return Err(Error::Corrupt(format!("non-monotonic or overlapping freeblock list on {}", self.page_id)));
+            return Err(Error::Corrupt(format!(
+                "non-monotonic or overlapping freeblock list ({cur}+{size} -> {next}) on {}",
+                self.page_id
+            )));
         }
+        visit(cur, size);
         prev_end = cur + size;
         cur = next;
     }
@@ -214,7 +227,7 @@ Offset 0x0FEF: [Cell[1]: 9 bytes, rowid=2]  Offset 0x0FF8: [Cell[0]: 8 bytes, ro
 
 | 顺序 | 字段 | 编码类型 | 大小 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | `payload_len` ($P$) | Varint (`u64`) | 1~9 B | Record 载荷总字节数（含溢出部分） |
+| 1 | `payload_len` (P) | Varint (`u64`) | 1~9 B | Record 载荷总字节数（含溢出部分） |
 | 2 | `rowid` | Varint (`i64`) | 1~9 B | 64 位有符号行键（负数占满 9 字节） |
 | 3 | `local_payload` | Raw Bytes | `local_len` B | 存于本页的 Record 前缀（见 A.4 公式） |
 | 4 | `first_overflow` | `u32 BE` | 0 或 4 B | 仅当 `P > 4061` 时存在，指向首溢出页 |
@@ -230,7 +243,7 @@ Offset 0x0FEF: [Cell[1]: 9 bytes, rowid=2]  Offset 0x0FF8: [Cell[0]: 8 bytes, ro
 
 | 顺序 | 字段 | 编码类型 | 大小 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | `payload_len` ($P$) | Varint (`u64`) | 1~9 B | 索引 Record 总字节数（`[indexed_cols..., rowid]`） |
+| 1 | `payload_len` (P) | Varint (`u64`) | 1~9 B | 索引 Record 总字节数（`[indexed_cols..., rowid]`） |
 | 2 | `local_payload` | Raw Bytes | `local_len` B | 存于本页的索引 Record 前缀（阈值 `1002B`） |
 | 3 | `first_overflow` | `u32 BE` | 0 或 4 B | 仅当 `P > 1002` 时存在，指向首溢出页 |
 
@@ -239,7 +252,7 @@ Offset 0x0FEF: [Cell[1]: 9 bytes, rowid=2]  Offset 0x0FF8: [Cell[0]: 8 bytes, ro
 | 顺序 | 字段 | 编码类型 | 大小 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | `left_child` | `u32 BE` | 4 B | 左子树物理页号（所有键严格小于本 Cell 索引键） |
-| 2 | `payload_len` ($P$) | Varint (`u64`) | 1~9 B | 与 `IndexLeafCell` 完全同构的索引 Record 总长度 |
+| 2 | `payload_len` (P) | Varint (`u64`) | 1~9 B | 与 `IndexLeafCell` 完全同构的索引 Record 总长度 |
 | 3 | `local_payload` | Raw Bytes | `local_len` B | 本页内嵌的索引 Record 前缀（阈值同样为 `1002B`） |
 | 4 | `first_overflow` | `u32 BE` | 0 或 4 B | 仅当 `P > 1002` 时存在；提升至内部页时直接复用，无需重写溢出链 |
 
@@ -249,7 +262,7 @@ Offset 0x0FEF: [Cell[1]: 9 bytes, rowid=2]  Offset 0x0FF8: [Cell[0]: 8 bytes, ro
 ### 实战示例：逐字节解码 `TableLeafCell` 与 `IndexInteriorCell`
 
 假设表 `users(id INTEGER PRIMARY KEY, name TEXT)` 插入行 `(1, 'Alice')`：
-1. Record 编码：`id` 作为 `rowid` 别名在 Record 中存 `NULL`（Serial Type `0`），`'Alice'` 长 5 字节（Serial Type `5 * 2 + 13 = 23 = 0x17`）。Record Header 为 `[0x03, 0x00, 0x17]`（3 字节），Body 为 `b"Alice"`（5 字节），总载荷 $P = 8$ 字节。
+1. Record 编码：`id` 作为 `rowid` 别名在 Record 中存 `NULL`（Serial Type `0`），`'Alice'` 长 5 字节（Serial Type `5 * 2 + 13 = 23 = 0x17`）。Record Header 为 `[0x03, 0x00, 0x17]`（3 字节），Body 为 `b"Alice"`（5 字节），总载荷 P = 8 字节。
 2. 拼装为 `TableLeafCell`（10 字节）：
    ```text
    08          01          03 00 17 41 6c 69 63 65
@@ -268,7 +281,7 @@ Offset 0x0FEF: [Cell[1]: 9 bytes, rowid=2]  Offset 0x0FF8: [Cell[0]: 8 bytes, ro
 
 ## A.4 Overflow 溢出页链表与 `X / M / K` 公式全解（含算例）
 
-当单条 Record 载荷长度 $P$ 超过单页本地上限 $X$ 时，SQLite 将超出部分切分并串接进 **Overflow Page（溢出页）单向链表**。每页可用空间 $U = \text{page\_size} - \text{reserved\_space} = 4096$ 字节。
+当单条 Record 载荷长度 P 超过单页本地上限 X 时，SQLite 将超出部分切分并串接进 **Overflow Page（溢出页）单向链表**。每页可用空间 U = page_size - reserved_space = 4096 字节。
 
 ### 1. 溢出页物理布局（4096 B）
 
@@ -281,11 +294,11 @@ Offset 0x0FEF: [Cell[1]: 9 bytes, rowid=2]  Offset 0x0FF8: [Cell[0]: 8 bytes, ro
 
 | 参数 | 通用 SQLite 整数公式 | `U = 4096` 精确值 | 含义 |
 | :--- | :--- | :--- | :--- |
-| $X_{\text{table}}$ | $U - 35$ | `4061` B | Table Leaf (`0x0D`) 触发溢出的最大本地载荷 |
-| $X_{\text{index}}$ | $\lfloor(U - 12) \times 64 / 255\rfloor - 23$ | `1002` B | Index Leaf (`0x0A`) & Interior (`0x02`) 触发溢出的最大本地载荷 |
-| $M$ | $\lfloor(U - 12) \times 32 / 255\rfloor - 23$ | `489` B | 发生溢出时保底留在 B-Tree 页内的最小本地字节数 |
-| $K$ | $M + ((P - M) \bmod (U - 4))$ | $489 + ((P - 489) \bmod 4092)$ | 候选本地字节数（旨在让最后一个溢出页尽量填满、减少浪费） |
-| `local_len` | $\text{if } P \le X \text{ then } P \text{ else if } K \le X \text{ then } K \text{ else } M$ | — | 最终写入 B-Tree Cell 的本地载荷字节数 |
+| X_table | U - 35 | `4061` B | Table Leaf (`0x0D`) 触发溢出的最大本地载荷 |
+| X_index | ⌊(U - 12) × 64 / 255⌋ - 23 | `1002` B | Index Leaf (`0x0A`) & Interior (`0x02`) 触发溢出的最大本地载荷 |
+| M | ⌊(U - 12) × 32 / 255⌋ - 23 | `489` B | 发生溢出时保底留在 B-Tree 页内的最小本地字节数 |
+| K | M + ((P - M) mod (U - 4)) | 489 + ((P - 489) mod 4092) | 候选本地字节数（旨在让最后一个溢出页尽量填满、减少浪费） |
+| `local_len` | if  P ≤ X  then  P  else if  K ≤ X  then  K  else  M | — | 最终写入 B-Tree Cell 的本地载荷字节数 |
 
 `src/storage/overflow.rs` 中对应的编译期常量函数实现如下：
 
@@ -319,14 +332,14 @@ pub const fn compute_local_payload_len(
 
 ### 3. 四组实战手算验证案例
 
-| 场景 | 页面类型 | 总载荷 $P$ | 阈值 $X$ | 计算过程 | 本地字节 `local_len` | 溢出字节与页数 |
+| 场景 | 页面类型 | 总载荷 P | 阈值 X | 计算过程 | 本地字节 `local_len` | 溢出字节与页数 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 案例 1：第 6 章的 1200B 文本入表 | `TableLeaf` | `1204` B | `4061` B | $1204 \le 4061$，不溢出 | `1204` B | `0` B（0 页） |
-| 案例 2：1200B 文本建索引（审核案例 1） | `IndexLeaf` | `1204` B | `1002` B | $K = 489 + ((1204 - 489) \bmod 4092) = 1204 > 1002 \Rightarrow M$ | **`489` B** | `715` B（1 页） |
-| 案例 3：属性测试大文本入表 | `TableLeaf` | `4800` B | `4061` B | $K = 489 + ((4800 - 489) \bmod 4092) = 489 + 219 = 708 \le 4061$ | **`708` B** | `4092` B（恰好 1 满页！） |
-| 案例 4：10KB 大 BLOB 入表 | `TableLeaf` | `10000` B | `4061` B | $K = 489 + ((10000 - 489) \bmod 4092) = 489 + 1327 = 1816 \le 4061$ | **`1816` B** | `8184` B（恰好 2 满页！） |
+| 案例 1：第 6 章的 1200B 文本入表 | `TableLeaf` | `1204` B | `4061` B | 1204 ≤ 4061，不溢出 | `1204` B | `0` B（0 页） |
+| 案例 2：1200B 文本建索引（审核案例 1） | `IndexLeaf` | `1204` B | `1002` B | K = 489 + ((1204 - 489) mod 4092) = 1204 > 1002 ⇒ M | **`489` B** | `715` B（1 页） |
+| 案例 3：属性测试大文本入表 | `TableLeaf` | `4800` B | `4061` B | K = 489 + ((4800 - 489) mod 4092) = 489 + 219 = 708 ≤ 4061 | **`708` B** | `4092` B（恰好 1 满页！） |
+| 案例 4：10KB 大 BLOB 入表 | `TableLeaf` | `10000` B | `4061` B | K = 489 + ((10000 - 489) mod 4092) = 489 + 1327 = 1816 ≤ 4061 | **`1816` B** | `8184` B（恰好 2 满页！） |
 
-观察案例 3 与案例 4 就能立刻领悟 $K$ 公式的精妙之处：通过把余数留在本页，溢出链的每一页都被 100% 塞满 `4092B`，没有浪费哪怕一个字节的尾部碎片！
+观察案例 3 与案例 4 就能立刻领悟 K 公式的精妙之处：通过把余数留在本页，溢出链的每一页都被 100% 塞满 `4092B`，没有浪费哪怕一个字节的尾部碎片！
 
 ### 4. 溢出链表读取的 OOM 与防环守卫（`src/storage/overflow.rs`）
 
@@ -368,8 +381,8 @@ if cur.is_some() {
 | 字节偏移 | 长度 | 类型 | 字段名 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | `0..4` | 4 B | `u32 BE` | `next_trunk` | 下一个 Trunk 页号；`0` 表示链表尾 |
-| `4..8` | 4 B | `u32 BE` | `leaf_count` ($L$) | 本 Trunk 页当前记录的 Leaf 页号个数（物理上限 `(4096 - 8) / 4 = 1022`；`mini-sqlite` 写入上限 `MAX_FREELIST_LEAVES_PER_TRUNK = 1016`） |
-| `8..8+4L` | $4L$ B | `[u32 BE; L]` | `leaf_page_ids` | 空闲 Leaf 页号数组；Leaf 页自身内容无意义，分配前会被清零 |
+| `4..8` | 4 B | `u32 BE` | `leaf_count` (L) | 本 Trunk 页当前记录的 Leaf 页号个数（物理上限 `(4096 - 8) / 4 = 1022`；`mini-sqlite` 写入上限 `MAX_FREELIST_LEAVES_PER_TRUNK = 1016`） |
+| `8..8+4L` | 4L B | `[u32 BE; L]` | `leaf_page_ids` | 空闲 Leaf 页号数组；Leaf 页自身内容无意义，分配前会被清零 |
 
 ### 分配与回收规则（LIFO 栈语义）
 
@@ -432,7 +445,7 @@ SQLite 的 Varint 与 Protobuf 的小端序 LEB128 **完全不同**——它采�
 
 注意：`header_size` **包含自身 Varint 占用的字节数**。当列数达到约 127 列时，`st_bytes_len = 127`，若 `header_size` 为 `128` 则自身 Varint 从 1 字节突变为 2 字节，导致总头长变为 `129`。`encode_record` 使用不动点循环 `while varint_len(header_size) + st_bytes_len != header_size` 精确求解。
 
-| Serial Type 编码 $N$ | `SerialType` 枚举 | Body 字节数 | 存储类型与取值范围 |
+| Serial Type 编码 N | `SerialType` 枚举 | Body 字节数 | 存储类型与取值范围 |
 | :--- | :--- | :--- | :--- |
 | `0` | `Null` | `0 B` | SQL `NULL`（同时也是 `INTEGER PRIMARY KEY` 在磁盘 Record 中的占位符） |
 | `1` | `Int8` | `1 B` | 8 位有符号大端补码整数（`-128..=127`） |
@@ -445,8 +458,8 @@ SQLite 的 Varint 与 Protobuf 的小端序 LEB128 **完全不同**——它采�
 | `8` | `ConstZero` | `0 B` | 整数常量 `0`（Schema Format 4 零字节优化） |
 | `9` | `ConstOne` | `0 B` | 整数常量 `1`（Schema Format 4 零字节优化） |
 | `10`、`11` | *保留* | — | SQLite 内部保留类型，解析时一律返回 `Error::Corrupt` |
-| $N \ge 12$ 且为**偶数** | `Blob((N - 12) / 2)` | $(N - 12) / 2$ B | 二进制大对象 `BLOB`（空 BLOB 编码为 `12`） |
-| $N \ge 13$ 且为**奇数** | `Text((N - 13) / 2)` | $(N - 13) / 2$ B | UTF-8 字符串 `TEXT`，无 `\0` 终止符（空串编码为 `13`） |
+| N ≥ 12 且为**偶数** | `Blob((N - 12) / 2)` | (N - 12) / 2 B | 二进制大对象 `BLOB`（空 BLOB 编码为 `12`） |
+| N ≥ 13 且为**奇数** | `Text((N - 13) / 2)` | (N - 13) / 2 B | UTF-8 字符串 `TEXT`，无 `\0` 终止符（空串编码为 `13`） |
 
 其中 24 位与 48 位非标准宽度整数在 `src/format/record.rs` 中通过**算术右移**实现零分支符号扩展：
 
@@ -501,7 +514,7 @@ pub fn for_value(value: &Value) -> Self {
 
 ### 2. 4104 字节单条备份记录（`JOURNAL_RECORD_SIZE = 8 + 4096 = 4104`）
 
-第 $i$ 条记录（$i \ge 0$）位于文件偏移 `24 + i * 4104`：
+第 i 条记录（i ≥ 0）位于文件偏移 `24 + i * 4104`：
 
 | 相对偏移 | 长度 | 类型 | 字段名 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -602,3 +615,8 @@ pub fn compute_cumulative_crc(
 1. **手算 Record 编码**：写出 SQL 行 `(NULL, 0, 1, -1, 'Hi')` 的完整十六进制 Record 字节流，并用 `encode_record` 的单元测试验证你的手算结果（提示：5 个 Serial Type 分别为 `0, 8, 9, 1, 17`，头部共 6 字节，Body 共 3 字节）。
 2. **手算 Index 溢出临界值**：某二级索引项编码后的 Record 长度为 `P = 5000` 字节，在 `U = 4096` 下计算 `K`、`local_len` 以及需要分配的溢出页数量。
 3. **十六进制实战读页（`ch24`）**。沿用第 1 章的 `$db`，用 `cargo run --offline --locked -q -- "$db"` 打开文件，依次运行 `.dbinfo` 与 `.hex 1 128`，圈出 `page_size`、`schema_cookie`、Page 1 的 B-Tree 类型字节（偏移 `100`）与 `cell_count`（偏移 `103..105`）。
+
+
+### 为什么还要核对页内空间
+
+一条空闲块链即使按偏移递增，也可能穿过仍在使用的记录。第 5 章先验证指针和链表边界。完整引擎在 `integrity_check` 遍历四种树页时取得每个 Cell 的编码长度，按至少 4 字节计算实际占用，再和空闲块一起按物理偏移排序。这样，两个区间只要重叠，就会在扫描时被发现。槽位数组与内容区之间的未分配空间不计入碎片，内容区内未占用的字节总数必须与页头一致且不超过 60。

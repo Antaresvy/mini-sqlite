@@ -137,7 +137,7 @@ impl WriteTransaction {
 }
 ```
 
-如果 `dirty_pages` 的值类型是裸 `[u8; 4096]`（4KB 字节数组），那么在一个已经改脏了 500 个页的长事务里，每执行一条小 `INSERT` 语句，`dirty_pages.clone()` 都要疯狂 `memcpy` $500 \times 4\text{KB} = 2\text{MB}$ 的内存！
+如果 `dirty_pages` 的值类型是裸 `[u8; 4096]`（4KB 字节数组），那么在一个已经改脏了 500 个页的长事务里，每执行一条小 `INSERT` 语句，`dirty_pages.clone()` 都要疯狂 `memcpy` 500 × 4KB = 2MB 的内存！
 
 而当我们把值类型换成 **`Arc<PageBuf>`** 之后：
 - `dirty_pages.clone()` 只复制 `BTreeMap` 的树节点并把每个 `Arc` 的原子引用计数 `+1`——**零 4KB 页拷贝（Copy-on-Write 结构共享）**！
@@ -336,6 +336,11 @@ pub(crate) fn execute_in_session_tx(
     handle: &mut ActiveTxHandle,
     stmt: &Statement,
 ) -> Result<QueryResult> {
+    if *self.inner.db_state.lock() == DatabaseState::RecoveryRequired {
+        return Err(Error::Transaction(
+            "database is in RecoveryRequired state; session SQL blocked".into(),
+        ));
+    }
     match stmt {
         Statement::Select(sel) => {
             let bound = bind_select(&handle.tx.catalog, sel)?;
@@ -355,6 +360,10 @@ pub(crate) fn execute_in_session_tx(
             Ok(QueryResult::empty())
         }
         Statement::Explain(inner) => explain_with_catalog(&handle.tx.catalog, inner),
+        Statement::Pragma { name, .. } if name.eq_ignore_ascii_case("integrity_check") => {
+            // Include private writes while staying pinned to BEGIN's base snapshot.
+            Self::integrity_result(&handle.tx)
+        }
         _ => self.execute_autocommit_statement(stmt),
     }
 }
@@ -735,6 +744,10 @@ x
 ```
 
 <!-- end:20 -->
+
+### 完整性检查应该读哪一版数据
+
+显式事务里的 `PRAGMA integrity_check` 直接使用 `handle.tx`。它和 SELECT 因而共享 BEGIN 时登记的快照，还能看到本事务尚未提交的写集。如果为检查另开快照，就可能误读别的连接稍后提交的 WAL 帧。
 
 ## 阶段源码实验
 

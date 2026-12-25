@@ -57,7 +57,7 @@ SQL
 
 在 Rust 生态里，确实可以用 `regex` 或 `logos` 生成词法器。但在数据库内核（包括官方 SQLite 的 `tokenize.c`、PostgreSQL 的手写快速路径、rustc 自己的 `rustc_lexer`）中，**手写字节状态机**几乎是压倒性的工程选择，原因有三：
 
-1. **零额外依赖与编译速度**：`regex` 引入数十个子 crate 和 NFA/DFA 编译状态机，显著拖慢冷编译时间；手写 Lexer 只依赖 `std`，单次线性扫描 $O(n)$ 无任何回溯。
+1. **零额外依赖与编译速度**：`regex` 引入数十个子 crate 和 NFA/DFA 编译状态机，显著拖慢冷编译时间；手写 Lexer 只依赖 `std`，单次线性扫描 O(n) 无任何回溯。
 2. **UTF-8 安全与字节位置诊断**：SQL 语法关键字、运算符和标点**全部落在 ASCII 范围（`< 0x80`）**，这意味着大多数扫描可以直接在 `&[u8]` 切片上以单字节下标完成，在字符串和被引用标识符内部按 UTF-8 字符推进，避免把多字节中文字符劈成非法切片导致 panic。
 3. **细粒度错误定位**：正则匹配失败通常只能告诉你“某处不匹配”，而手写 Lexer 在遇到未闭合的 `/* ...` 块注释、奇数长度的 `X'ABC'`、或未闭合的 `'hello` 字符串时，能够精准记录**起始行号与列号（`start_line`, `start_col`）**。
 
@@ -552,46 +552,49 @@ SQL 字符串中的单引号转义规则是 `''` 表示一个字面量 `'`。更
 数字扫描支持以 ASCII 数字开头的 `42`、`3.14`、`1e10`、`2.5E-3` 等形式，并且专门还原了 SQLite 的溢出退化规则——当一串纯数字超出 `i64` 范围（例如 `9223372036854775808`）时，自动回退解析为 `Token::Float(f64)`：
 
 ```rust
-        // Numeric literal
-        if ch.is_ascii_digit() {
-            let mut is_float = false;
-            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                advance(&mut pos, &mut line, &mut col);
-            }
-            if pos < bytes.len() && bytes[pos] == b'.' {
-                is_float = true;
-                advance(&mut pos, &mut line, &mut col);
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                    advance(&mut pos, &mut line, &mut col);
+        // Numeric literal. Keep the original byte offsets even when
+        // separators are removed for conversion.
+        if ch.is_ascii_digit() || (ch == b'.' && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit))
+        {
+            let hex = ch == b'0' && matches!(bytes.get(pos + 1), Some(b'x' | b'X'));
+            let mut real = false;
+            if hex {
+                pos = digit_run(bytes, pos + 2, u8::is_ascii_hexdigit);
+            } else {
+                pos = digit_run(bytes, pos, u8::is_ascii_digit);
+                if bytes.get(pos) == Some(&b'.') {
+                    real = true;
+                    pos = digit_run(bytes, pos + 1, u8::is_ascii_digit);
+                }
+                if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+                    real = true;
+                    pos += 1;
+                    if matches!(bytes.get(pos), Some(b'+' | b'-')) {
+                        pos += 1;
+                    }
+                    pos = digit_run(bytes, pos, u8::is_ascii_digit);
                 }
             }
-            if pos < bytes.len() && matches!(bytes[pos], b'e' | b'E') {
-                is_float = true;
-                advance(&mut pos, &mut line, &mut col);
-                if pos < bytes.len() && matches!(bytes[pos], b'+' | b'-') {
-                    advance(&mut pos, &mut line, &mut col);
-                }
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                    advance(&mut pos, &mut line, &mut col);
-                }
+            let invalid = || Error::Syntax {
+                line: start_line,
+                column: start_col,
+                message: "invalid numeric literal".into(),
+            };
+            if bytes
+                .get(pos)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                return Err(invalid());
             }
-            let lit = &input[start..pos];
-            let token = if is_float {
-                let f = lit.parse::<f64>().map_err(|e| Error::Syntax {
-                    line: start_line,
-                    column: start_col,
-                    message: format!("invalid float literal '{lit}': {e}"),
-                })?;
-                Token::Float(f)
-            } else if let Ok(i) = lit.parse::<i64>() {
+            col += pos - start;
+            let lit = input[start..pos].replace('_', "");
+            let token = if hex {
+                // Hex integers use SQLite's signed two's-complement interpretation.
+                Token::Integer(u64::from_str_radix(&lit[2..], 16).map_err(|_| invalid())? as i64)
+            } else if !real && let Ok(i) = lit.parse::<i64>() {
                 Token::Integer(i)
             } else {
-                let f = lit.parse::<f64>().map_err(|e| Error::Syntax {
-                    line: start_line,
-                    column: start_col,
-                    message: format!("invalid integer literal '{lit}': {e}"),
-                })?;
-                Token::Float(f)
+                Token::Float(lit.parse::<f64>().map_err(|_| invalid())?)
             };
             out.push(SpannedToken {
                 token,
@@ -604,6 +607,20 @@ SQL 字符串中的单引号转义规则是 `''` 表示一个字面量 `'`。更
             });
             continue;
         }
+```
+
+数字分隔符只能出现在同一段的两位数字之间。保留原始跨度，让错误信息仍指向用户输入。若把 `0x10` 拆成数值 0 和别名 x10，查询会成功却算错。
+
+```rust
+fn digit_run(bytes: &[u8], mut pos: usize, digit: fn(&u8) -> bool) -> usize {
+    while bytes.get(pos).is_some_and(digit) {
+        pos += 1;
+        if bytes.get(pos) == Some(&b'_') && bytes.get(pos + 1).is_some_and(digit) {
+            pos += 1;
+        }
+    }
+    pos
+}
 ```
 
 ---
@@ -734,7 +751,7 @@ SQL 字符串中的单引号转义规则是 `''` 表示一个字面量 `'`。更
 
 在 `mini-sqlite` 中我们果断选择了**一次性切分为 `Vec<SpannedToken>`**：
 - SQL 语句通常只有几十字节到几 KB，分配一个 `Vec<SpannedToken>` 的开销微乎其微（微秒级）；
-- 下游的 `Parser` 可以用 `self.peek_ahead(2)` 在 $O(1)$ 时间内任意向前看 2~3 个 Token（例如第 12 章区分 `t.*` 表通配符和普通 `t.col` 列引用），无需在 Lexer 上维护复杂的环形前瞻缓冲区（Ring Buffer）；
+- 下游的 `Parser` 可以用 `self.peek_ahead(2)` 在 O(1) 时间内任意向前看 2~3 个 Token（例如第 12 章区分 `t.*` 表通配符和普通 `t.col` 列引用），无需在 Lexer 上维护复杂的环形前瞻缓冲区（Ring Buffer）；
 - 任何词法错误（如未闭合字符串）在进入语法分析之前就被彻底拦截，职责边界一清二楚。
 
 > **💡 SQLite 内核揭秘：官方 SQLite 的 `sqlite3GetToken()` 是怎么做的？**
@@ -820,7 +837,7 @@ cargo test --offline --locked --test identifier_regression quoted_keywords_and_e
 
 1. **用 `Cow<'a, str>` 减少堆分配**：尝试将 `Token::Ident(String)` 和 `Token::String(String)` 改写为 `Cow<'a, str>`。只有在字符串内真正出现 `''` 转义时才调用 `.to_mut()` 分配新内存，普通无转义字符串与标识符实现零拷贝切片。
 2. **双引号标识符内部的 `""` 转义**：本版已实现，请研究如何保留原始 Span 的完整边界，并在无转义时尝试零拷贝、需要转义时构造独立字符串。
-3. **支持十六进制整数字面量 `0x1A`**：SQLite 3.8.6+ 支持 `0x` / `0X` 前缀的十六进制整数（如 `SELECT 0xFF;` 返回 `255`）。如何在不破坏普通数字扫描的前提下，将其加入到数值字面量分支中？
+3. **验证十六进制整数的边界**。比较 `0xFF`、`0xF_F` 和 `0x_1`，解释为什么第三种输入应报错。
 
 ## 阶段源码实验
 

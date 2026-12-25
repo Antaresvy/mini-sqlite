@@ -126,6 +126,10 @@ def verify_pdf():
                if (m := re.search(r"\s+(\d{2,3})\s*$", line))]
     if printed != ordered:
         raise RuntimeError("Printed TOC page numbers disagree with named destinations")
+    text = subprocess.check_output(["pdftotext", "-layout", str(OUT_PDF), "-"], text=True)
+    for marker in ("```", r"\frac", r"\text{", r"\lfloor", "$$"):
+        if marker in text:
+            raise RuntimeError(f"Unrendered markup in final PDF: {marker}")
     print(f"Printed TOC: {len(printed)} page numbers match")
     print(f"PDF: {count} pages, {len(actual)}/{len(entries)} named destinations")
 
@@ -135,6 +139,8 @@ if __name__ == "__main__":
     args.add_argument("--run", action="store_true", help="execute each matched test selection as well")
     args.add_argument("--skip-pdf", action="store_true")
     opts = args.parse_args()
+    subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "book",
+                    "-p", "test_layout.py"], cwd=ROOT, check=True)
     verify_stage_snippets()
     verify_tests(opts.run)
     if opts.run:

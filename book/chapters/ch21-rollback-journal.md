@@ -659,13 +659,8 @@ fn commit_write_tx(
                         self.inner.journal_storage.as_ref(),
                     )
                     .and_then(|_| {
-                        let len = self.inner.main_db.len()?;
-                        if len == 0 || len % PAGE_SIZE as u64 != 0 {
-                            return Err(Error::Corrupt("invalid recovered main length".into()));
-                        }
-                        let pages = u32::try_from(len / PAGE_SIZE as u64).map_err(|_| {
-                            Error::Corrupt("recovered page count exceeds u32".into())
-                        })?;
+                        // A valid header can exclude physical trailing pages.
+                        let pages = Pager::recovered_page_count(self.inner.main_db.as_ref())?;
                         self.inner.wal.sync_main_db_pages(pages);
                         Ok(())
                     }),
@@ -927,6 +922,10 @@ v
 ```
 
 <!-- end:21 -->
+
+### 失败之后如何恢复逻辑页数
+
+回放完成后，`Pager::recovered_page_count` 与打开旧库共用读取页头的规则。页头有效时即使物理文件尾部还有一整页，也不能把它计入逻辑页数。只有页数缺失或版本计数不匹配，才回退到物理长度。本机故障注入用例中，文件有 3 页，头部声明 2 页，日志首次写入失败后快照仍报告 2 页。
 
 ## 阶段源码实验
 

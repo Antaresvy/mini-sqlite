@@ -2,7 +2,7 @@
 
 `mini-sqlite` 是《用 Rust 实现 SQLite：从字节到并发事务》配套的教学型关系数据库内核实现，行文与工程组织致敬 Tokio 官方教程 `mini-redis`。
 
-> **版本：第十轮整改版（引擎提交 `0d47298`），配套教材同步修订。** 主线 275 项测试通过；第十轮六类问题的针对性回归均通过。依然是教学工程，不是完整 SQLite 实现或生产安全保证。
+> **版本：第十一轮整改版（引擎提交 `0d681cc`），配套教材同步修订。** 主线 296 项、ch24 共 376 项测试通过，包含文档测试。依然是教学工程，不是完整 SQLite 实现或生产安全保证。
 
 **在线阅读：[用 Rust 实现 SQLite](https://krvyft.github.io/mini-sqlite/)** · 24 章、序言与两篇附录，使用 Rust 官方 mdBook 原生主题，支持全书搜索、代码复制及 PDF 下载。
 
@@ -53,7 +53,7 @@ cargo test --locked --test chapter_09
 git switch main
 ```
 
-详细架构与兼容性边界请参阅 [`docs/`](./docs/)；逐章提交和真实测试统计见 [当前章节验收清单](docs/chapter-versions-v9.md)；历史 [v6 记录](docs/chapter-versions-v6.md)、 [v5 记录](docs/chapter-versions-v5.md)、[v4 记录](docs/chapter-versions-v4.md)；[v3 记录](docs/chapter-versions-v3.md) 与 [v2 记录](docs/chapter-versions.md) 保留供历史对照。
+详细架构与兼容性边界请参阅 [`docs/`](./docs/)；逐章提交和真实测试统计见 [当前章节验收清单](docs/chapter-versions-v10.md)；历史 [v6 记录](docs/chapter-versions-v6.md)、 [v5 记录](docs/chapter-versions-v5.md)、[v4 记录](docs/chapter-versions-v4.md)；[v3 记录](docs/chapter-versions-v3.md) 与 [v2 记录](docs/chapter-versions.md) 保留供历史对照。
 
 ## 交接前检查
 
@@ -67,4 +67,4 @@ git switch main
 - PDF 使用 Chrome 生成，目录页码读取 PDF 的实际命名跳转目标；`python3 book/verify_book.py --run` 会验证 PDF 页数和目录目标，检查书中的 Cargo 测试命令与章节标签，重放十六进制、SQL 和实验输出（本机 SQLite 3.55.0）。
 - 生成 PDF 依赖 Python Markdown、Chrome/Chromium（可通过 `CHROME_BIN` 指定）、Poppler 的 `pdfinfo`、`pdftotext` 与中文字体。完整实现不依赖 Python 或 Chrome。
 
-本次整改记录与交付验收见 [第十轮整改及验收](docs/v9-review-remediation.md)。历史版本见 [第九轮整改记录](docs/v8-review-remediation.md)、 [v6 审核整改记录](docs/v6-review-remediation.md)、 [v5 审核整改记录](docs/v5-review-remediation.md)、 [v4 审核整改记录](docs/v4-review-remediation.md)；[v3 审核整改记录](docs/v3-review-remediation.md) 保留。上一轮记录 [v2 验收报告](docs/takeover-verification.md) 仅用于历史对比。
+本次整改记录与交付验收见 [第十一轮整改及验收](docs/v10-review-remediation.md)。上版见 [第十轮记录](docs/v9-review-remediation.md)。历史版本见 [第九轮整改记录](docs/v8-review-remediation.md)、 [v6 审核整改记录](docs/v6-review-remediation.md)、 [v5 审核整改记录](docs/v5-review-remediation.md)、 [v4 审核整改记录](docs/v4-review-remediation.md)；[v3 审核整改记录](docs/v3-review-remediation.md) 保留。上一轮记录 [v2 验收报告](docs/takeover-verification.md) 仅用于历史对比。
