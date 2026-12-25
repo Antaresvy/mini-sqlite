@@ -11,7 +11,6 @@ use crate::types::{PageId, Value};
 /// `EXPLAIN SELECT` prints the EXACT same compiled program that `Vm::run()` executes!
 #[derive(Debug, Clone)]
 pub enum Opcode {
-    ChapterUnavailable,
     Init {
         jump_to: usize,
     },

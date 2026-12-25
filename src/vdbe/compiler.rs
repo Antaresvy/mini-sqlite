@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::catalog::{SortOrder, TableMeta};
 use crate::planner::physical::{IndexRangeBound, PhysicalPlan};
 use crate::sql::ast::JoinKind;
-
+use crate::sql::binder::BoundExpr;
 use crate::types::{PageId, Value};
 use crate::vdbe::opcode::Opcode;
 
@@ -25,6 +25,9 @@ pub fn compile_plan_to_bytecode(plan: &PhysicalPlan, scope_count: usize) -> Comp
         table_schemas: BTreeMap::new(),
         next_reg: 1,
         next_cursor: 0,
+        next_sorter: 0,
+        next_distinct: 0,
+        next_agg_buf: 0,
         columns: Vec::new(),
         scope_cursors: vec![None; scope_count],
         limit_halt_patches: Vec::new(),
@@ -48,6 +51,9 @@ struct Compiler {
     table_schemas: BTreeMap<PageId, TableMeta>,
     next_reg: usize,
     next_cursor: usize,
+    next_sorter: usize,
+    next_distinct: usize,
+    next_agg_buf: usize,
     columns: Vec<String>,
     scope_cursors: Vec<Option<usize>>,
     limit_halt_patches: Vec<(usize, usize, i64, Option<i64>, usize)>,
@@ -87,81 +93,363 @@ impl Compiler {
     }
 
     fn compile_root(&mut self, plan: &PhysicalPlan) {
+        // Unwrap outer Limit / Offset, Sort, Distinct modifiers so we emit clean linear bytecode.
         let mut cur = plan;
-        let mut limit_cfg = None;
-        if let PhysicalPlan::Limit {
+        let mut limit_cfg: Option<(Option<i64>, Option<i64>)> = None;
+        let mut sort_cfg: Option<Vec<(BoundExpr, SortOrder)>> = None;
+        let mut distinct = false;
+
+        loop {
+            match cur {
+                PhysicalPlan::Limit {
+                    input,
+                    limit,
+                    offset,
+                } => {
+                    limit_cfg = Some((*limit, *offset));
+                    cur = input;
+                }
+                PhysicalPlan::Sort { input, order_by } => {
+                    sort_cfg = Some(order_by.clone());
+                    cur = input;
+                }
+                PhysicalPlan::Distinct { input } => {
+                    distinct = true;
+                    cur = input;
+                }
+                _ => break,
+            }
+        }
+
+        // Binding has already validated all expressions and resolved the output
+        // columns. A zero LIMIT is an empty query, even when the planned input
+        // would read pages or evaluate an overflowing aggregate. Emit metadata
+        // only; the enclosing compiler emits Halt without opening any cursors.
+        if matches!(limit_cfg, Some((Some(0), _))) {
+            if let PhysicalPlan::SortGroupAggregate { projection, .. }
+            | PhysicalPlan::Project { projection, .. } = cur
+            {
+                self.columns = projection.iter().map(|(n, _)| n.clone()).collect();
+            }
+            return;
+        }
+
+        // Case A: Aggregate query (`SortGroupAggregate` optionally wrapped by Sort / Distinct / Limit)
+        if let PhysicalPlan::SortGroupAggregate {
             input,
-            limit,
-            offset,
+            group_by,
+            having,
+            projection,
         } = cur
         {
-            limit_cfg = Some((*limit, *offset));
-            cur = input;
+            self.columns = projection.iter().map(|(n, _)| n.clone()).collect();
+            let buf_id = self.next_agg_buf;
+            self.next_agg_buf += 1;
+            self.emit(Opcode::AggBufOpen { buf_id });
+
+            self.compile_row_producer(input, &|this| {
+                let snap_cursors = this.scope_cursors.clone();
+                this.emit(Opcode::AggBufPush {
+                    buf_id,
+                    scope_cursors: snap_cursors,
+                });
+            });
+
+            let proj_exprs: Vec<BoundExpr> = projection.iter().map(|(_, e)| e.clone()).collect();
+            let (order_exprs, orders): (Vec<BoundExpr>, Vec<SortOrder>) = match sort_cfg {
+                Some(ref ob) => (
+                    ob.iter().map(|(e, _)| e.clone()).collect(),
+                    ob.iter().map(|(_, o)| *o).collect(),
+                ),
+                None => (Vec::new(), Vec::new()),
+            };
+            self.emit(Opcode::AggBufEval {
+                buf_id,
+                group_by: group_by.clone(),
+                having: having.clone(),
+                projection: proj_exprs,
+                order_by: order_exprs,
+                orders,
+            });
+
+            let out_count = projection.len();
+            let out_start = self.alloc_regs(out_count.max(1));
+            let distinct_id = if distinct {
+                let id = self.next_distinct;
+                self.next_distinct += 1;
+                self.emit(Opcode::DistinctOpen { set_id: id });
+                Some(id)
+            } else {
+                None
+            };
+            let limit_counter = limit_cfg.map(|_| {
+                let r = self.alloc_reg();
+                self.emit(Opcode::LoadConst {
+                    dest_reg: r,
+                    value: Value::Integer(0),
+                });
+                r
+            });
+
+            let loop_start = self.ops.len();
+            let next_addr = self.emit(Opcode::AggBufNext {
+                buf_id,
+                out_start,
+                count: out_count,
+                jump_if_done: 0,
+            });
+            if let Some(did) = distinct_id {
+                self.emit(Opcode::DistinctSkipIfSeen {
+                    set_id: did,
+                    start_reg: out_start,
+                    count: out_count,
+                    jump_if_dup: loop_start,
+                });
+            }
+            let mut limit_patch = None;
+            if let (Some((lim, off)), Some(creg)) = (limit_cfg, limit_counter) {
+                let laddr = self.emit(Opcode::LimitCheck {
+                    counter_reg: creg,
+                    offset: off.unwrap_or(0),
+                    limit: lim,
+                    jump_skip: loop_start,
+                    jump_halt: 0,
+                });
+                limit_patch = Some((laddr, creg, off.unwrap_or(0), lim));
+            }
+            self.emit(Opcode::ResultRow {
+                start_reg: out_start,
+                count: out_count,
+            });
+            self.emit(Opcode::Goto { target: loop_start });
+            let done_addr = self.ops.len();
+            self.ops[next_addr] = Opcode::AggBufNext {
+                buf_id,
+                out_start,
+                count: out_count,
+                jump_if_done: done_addr,
+            };
+            if let Some((laddr, creg, off, lim)) = limit_patch {
+                self.ops[laddr] = Opcode::LimitCheck {
+                    counter_reg: creg,
+                    offset: off,
+                    limit: lim,
+                    jump_skip: loop_start,
+                    jump_halt: done_addr,
+                };
+            }
+            return;
         }
+
+        // Case B: Regular Project (with optional Sort, Distinct, Limit)
         let (src_plan, projection) = match cur {
             PhysicalPlan::Project { input, projection } => (input.as_ref(), projection.as_slice()),
-            PhysicalPlan::Sort { .. }
-            | PhysicalPlan::Distinct { .. }
-            | PhysicalPlan::SortGroupAggregate { .. } => {
-                self.emit(Opcode::ChapterUnavailable);
-                return;
-            }
             other => (other, &[][..]),
         };
         self.columns = projection.iter().map(|(n, _)| n.clone()).collect();
-        // LIMIT 0 keeps projection metadata without evaluating rows.
-        if matches!(limit_cfg, Some((Some(0), _))) {
-            return;
-        }
         let out_count = projection.len();
         let out_start = self.alloc_regs(out_count.max(1));
-        let limit_counter = limit_cfg.map(|_| {
-            let r = self.alloc_reg();
-            self.emit(Opcode::LoadConst {
-                dest_reg: r,
-                value: Value::Integer(0),
+
+        let distinct_id = if distinct {
+            let id = self.next_distinct;
+            self.next_distinct += 1;
+            self.emit(Opcode::DistinctOpen { set_id: id });
+            Some(id)
+        } else {
+            None
+        };
+
+        if let Some(ref ob) = sort_cfg {
+            // Materialize `(sort_keys, projected_row)` into `EphemeralSorter`, then sort & emit!
+            let sorter = self.next_sorter;
+            self.next_sorter += 1;
+            let orders: Vec<SortOrder> = ob.iter().map(|(_, o)| *o).collect();
+            let key_count = ob.len();
+            let key_start = self.alloc_regs(key_count.max(1));
+            self.emit(Opcode::SorterOpen { sorter, orders });
+
+            self.compile_row_producer(src_plan, &|this| {
+                let snap_cursors = this.scope_cursors.clone();
+                for (i, (_, expr)) in projection.iter().enumerate() {
+                    this.emit(Opcode::EvalExpr {
+                        expr: expr.clone(),
+                        scope_cursors: snap_cursors.clone(),
+                        dest_reg: out_start + i,
+                    });
+                }
+                let mut skip_patch = None;
+                if let Some(did) = distinct_id {
+                    let addr = this.emit(Opcode::DistinctSkipIfSeen {
+                        set_id: did,
+                        start_reg: out_start,
+                        count: out_count,
+                        jump_if_dup: 0,
+                    });
+                    skip_patch = Some((addr, did));
+                }
+                for (i, (expr, _)) in ob.iter().enumerate() {
+                    this.emit(Opcode::EvalExpr {
+                        expr: expr.clone(),
+                        scope_cursors: snap_cursors.clone(),
+                        dest_reg: key_start + i,
+                    });
+                }
+                this.emit(Opcode::SorterInsert {
+                    sorter,
+                    key_start,
+                    key_count,
+                    val_start: out_start,
+                    val_count: out_count,
+                });
+                if let Some((addr, did)) = skip_patch {
+                    let after = this.ops.len();
+                    this.ops[addr] = Opcode::DistinctSkipIfSeen {
+                        set_id: did,
+                        start_reg: out_start,
+                        count: out_count,
+                        jump_if_dup: after,
+                    };
+                }
             });
-            r
-        });
-        self.limit_halt_patches.clear();
-        self.compile_row_producer(src_plan, &|this| {
-            let mut pending = None;
-            if let (Some((lim, off)), Some(reg)) = (limit_cfg, limit_counter) {
-                let addr = this.emit(Opcode::LimitCheck {
-                    counter_reg: reg,
+
+            let limit_counter = limit_cfg.map(|_| {
+                let r = self.alloc_reg();
+                self.emit(Opcode::LoadConst {
+                    dest_reg: r,
+                    value: Value::Integer(0),
+                });
+                r
+            });
+
+            let sort_addr = self.emit(Opcode::SorterSort {
+                sorter,
+                jump_if_empty: 0,
+            });
+            let emit_loop = self.ops.len();
+            self.emit(Opcode::SorterData {
+                sorter,
+                val_start: out_start,
+                val_count: out_count,
+            });
+            let mut limit_patch = None;
+            if let (Some((lim, off)), Some(creg)) = (limit_cfg, limit_counter) {
+                let laddr = self.emit(Opcode::LimitCheck {
+                    counter_reg: creg,
                     offset: off.unwrap_or(0),
                     limit: lim,
                     jump_skip: 0,
                     jump_halt: 0,
                 });
-                pending = Some((addr, reg, off.unwrap_or(0), lim));
+                limit_patch = Some((laddr, creg, off.unwrap_or(0), lim));
             }
-            let snapshot = this.scope_cursors.clone();
-            for (i, (_, expr)) in projection.iter().enumerate() {
-                this.emit(Opcode::EvalExpr {
-                    expr: expr.clone(),
-                    scope_cursors: snapshot.clone(),
-                    dest_reg: out_start + i,
-                });
-            }
-            this.emit(Opcode::ResultRow {
+            self.emit(Opcode::ResultRow {
                 start_reg: out_start,
                 count: out_count,
             });
-            let after = this.ops.len();
-            if let Some((addr, reg, off, lim)) = pending {
-                this.limit_halt_patches.push((addr, reg, off, lim, after));
-            }
-        });
-        let done = self.ops.len();
-        for (addr, reg, off, lim, skip) in std::mem::take(&mut self.limit_halt_patches) {
-            self.ops[addr] = Opcode::LimitCheck {
-                counter_reg: reg,
-                offset: off,
-                limit: lim,
-                jump_skip: skip,
-                jump_halt: done,
+            let next_addr = self.emit(Opcode::SorterNext {
+                sorter,
+                jump_to: emit_loop,
+            });
+            let done_addr = self.ops.len();
+            self.ops[sort_addr] = Opcode::SorterSort {
+                sorter,
+                jump_if_empty: done_addr,
             };
+            if let Some((laddr, creg, off, lim)) = limit_patch {
+                self.ops[laddr] = Opcode::LimitCheck {
+                    counter_reg: creg,
+                    offset: off,
+                    limit: lim,
+                    jump_skip: next_addr,
+                    jump_halt: done_addr,
+                };
+            }
+        } else {
+            // Streaming execution directly from cursors -> ResultRow (zero intermediate buffering!).
+            let limit_counter = limit_cfg.map(|_| {
+                let r = self.alloc_reg();
+                self.emit(Opcode::LoadConst {
+                    dest_reg: r,
+                    value: Value::Integer(0),
+                });
+                r
+            });
+            self.limit_halt_patches.clear();
+            self.compile_row_producer(src_plan, &|this| {
+                // For a plain stream, OFFSET skips candidate rows without
+                // evaluating their result expressions. DISTINCT, however,
+                // must see the projection before counting unique rows.
+                let mut lim_idx = None;
+                if distinct_id.is_none()
+                    && let (Some((lim, off)), Some(creg)) = (limit_cfg, limit_counter)
+                {
+                    let laddr = this.emit(Opcode::LimitCheck {
+                        counter_reg: creg,
+                        offset: off.unwrap_or(0),
+                        limit: lim,
+                        jump_skip: 0,
+                        jump_halt: 0,
+                    });
+                    lim_idx = Some((laddr, creg, off.unwrap_or(0), lim));
+                }
+                let snap_cursors = this.scope_cursors.clone();
+                for (i, (_, expr)) in projection.iter().enumerate() {
+                    this.emit(Opcode::EvalExpr {
+                        expr: expr.clone(),
+                        scope_cursors: snap_cursors.clone(),
+                        dest_reg: out_start + i,
+                    });
+                }
+                let mut skip_patch = None;
+                if let Some(did) = distinct_id {
+                    let addr = this.emit(Opcode::DistinctSkipIfSeen {
+                        set_id: did,
+                        start_reg: out_start,
+                        count: out_count,
+                        jump_if_dup: 0,
+                    });
+                    skip_patch = Some((addr, did));
+                }
+                if distinct_id.is_some()
+                    && let (Some((lim, off)), Some(creg)) = (limit_cfg, limit_counter)
+                {
+                    let laddr = this.emit(Opcode::LimitCheck {
+                        counter_reg: creg,
+                        offset: off.unwrap_or(0),
+                        limit: lim,
+                        jump_skip: 0,
+                        jump_halt: 0,
+                    });
+                    lim_idx = Some((laddr, creg, off.unwrap_or(0), lim));
+                }
+                this.emit(Opcode::ResultRow {
+                    start_reg: out_start,
+                    count: out_count,
+                });
+                let after = this.ops.len();
+                if let Some((addr, did)) = skip_patch {
+                    this.ops[addr] = Opcode::DistinctSkipIfSeen {
+                        set_id: did,
+                        start_reg: out_start,
+                        count: out_count,
+                        jump_if_dup: after,
+                    };
+                }
+                if let Some((laddr, creg, off, lim)) = lim_idx {
+                    this.limit_halt_patches.push((laddr, creg, off, lim, after));
+                }
+            });
+            let done_addr = self.ops.len();
+            let patches = std::mem::take(&mut self.limit_halt_patches);
+            for (laddr, creg, off, lim, skip_to) in patches {
+                self.ops[laddr] = Opcode::LimitCheck {
+                    counter_reg: creg,
+                    offset: off,
+                    limit: lim,
+                    jump_skip: skip_to,
+                    jump_halt: done_addr,
+                };
+            }
         }
     }
 

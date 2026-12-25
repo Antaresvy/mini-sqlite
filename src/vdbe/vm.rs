@@ -3,6 +3,8 @@ use std::cmp::Ordering;
 use crate::error::{Error, Result};
 use crate::planner::physical::PhysicalPlan;
 use crate::sql::affinity::comparison_key;
+use crate::sql::ast::{BinaryOp, UnaryOp};
+use crate::sql::binder::{AggFuncKind, BoundExpr};
 use crate::sql::collation::Collation;
 use crate::sql::comparison::compare_storage_values;
 use crate::storage::btree::cursor::TableBtreeCursor;
@@ -10,10 +12,12 @@ use crate::storage::btree::index::IndexBtreeCursor;
 use crate::storage::btree::table::seek_table_rowid;
 use crate::storage::pager::PageReader;
 use crate::types::{PageId, RowId, Value};
+use crate::vdbe::aggregate::Accumulator;
 use crate::vdbe::compiler::{CompiledProgram, compile_plan_to_bytecode};
-use crate::vdbe::expr_eval::{ScopeRows, eval_expr, to_truth};
+use crate::vdbe::expr_eval::{ScopeRows, eval_binary_values, eval_expr, to_truth};
 use crate::vdbe::opcode::Opcode;
 use crate::vdbe::registers::RegisterFile;
+use crate::vdbe::sorter::EphemeralSorter;
 
 /// Result table returned by executing a SQL `SELECT` (or `EXPLAIN` / `PRAGMA`).
 #[derive(Debug, Clone)]
@@ -65,6 +69,13 @@ enum VmCursor {
     },
 }
 
+#[derive(Default)]
+struct AggBuffer {
+    captured: Vec<ScopeRows>,
+    results: Vec<Vec<Value>>,
+    cursor: usize,
+}
+
 /// Real register-based VDBE Virtual Machine executing compiled `Vec<Opcode>` programs.
 pub struct Vm<'r, R: PageReader> {
     program: CompiledProgram,
@@ -72,6 +83,9 @@ pub struct Vm<'r, R: PageReader> {
     pc: usize,
     registers: RegisterFile,
     cursors: Vec<VmCursor>,
+    sorters: Vec<Option<EphemeralSorter>>,
+    distinct_sets: Vec<Vec<Vec<Value>>>,
+    agg_buffers: Vec<AggBuffer>,
     /// LimitCheck can identify the final result before it is emitted.
     halt_after_result: Option<usize>,
     /// Execution trace of visited PCs (for bytecode trajectory verification & debugging).
@@ -87,6 +101,9 @@ impl<'r, R: PageReader> Vm<'r, R> {
             pc: 0,
             registers: RegisterFile::new(num_regs),
             cursors: Vec::new(),
+            sorters: Vec::new(),
+            distinct_sets: Vec::new(),
+            agg_buffers: Vec::new(),
             halt_after_result: None,
             trace_pcs: Vec::new(),
         }
@@ -107,11 +124,6 @@ impl<'r, R: PageReader> Vm<'r, R> {
             self.pc += 1;
 
             match op {
-                Opcode::ChapterUnavailable => {
-                    return Err(Error::UnsupportedFeature(
-                        "implemented in a later chapter".into(),
-                    ));
-                }
                 Opcode::Init { jump_to } => {
                     self.pc = jump_to;
                 }
@@ -381,16 +393,85 @@ impl<'r, R: PageReader> Vm<'r, R> {
                 Opcode::Goto { target } => {
                     self.pc = target;
                 }
-                Opcode::SorterOpen { .. }
-                | Opcode::SorterInsert { .. }
-                | Opcode::SorterSort { .. }
-                | Opcode::SorterData { .. }
-                | Opcode::SorterNext { .. }
-                | Opcode::DistinctOpen { .. }
-                | Opcode::DistinctSkipIfSeen { .. } => {
-                    return Err(Error::UnsupportedFeature(
-                        "sort/distinct are implemented in Chapter 19".into(),
-                    ));
+                Opcode::SorterOpen { sorter, orders } => {
+                    if sorter >= self.sorters.len() {
+                        self.sorters.resize_with(sorter + 1, || None);
+                    }
+                    self.sorters[sorter] = Some(EphemeralSorter::new(orders));
+                }
+                Opcode::SorterInsert {
+                    sorter,
+                    key_start,
+                    key_count,
+                    val_start,
+                    val_count,
+                } => {
+                    let keys = self.registers.slice(key_start, key_count);
+                    let vals = self.registers.slice(val_start, val_count);
+                    if let Some(s) = &mut self.sorters[sorter] {
+                        s.insert(keys, vals);
+                    }
+                }
+                Opcode::SorterSort {
+                    sorter,
+                    jump_if_empty,
+                } => {
+                    let Some(s) = &mut self.sorters[sorter] else {
+                        self.pc = jump_if_empty;
+                        continue;
+                    };
+                    s.sort();
+                    if s.next_row().is_none() {
+                        self.pc = jump_if_empty;
+                    } else {
+                        // Reset cursor back to 0 by re-sorting? Better: keep peekable via index.
+                        s.sort();
+                    }
+                }
+                Opcode::SorterData {
+                    sorter,
+                    val_start,
+                    val_count,
+                } => {
+                    if let Some(s) = &mut self.sorters[sorter]
+                        && let Some((_, vals)) = s.next_row()
+                    {
+                        for i in 0..val_count {
+                            self.registers
+                                .set(val_start + i, vals.get(i).cloned().unwrap_or(Value::Null));
+                        }
+                    }
+                }
+                Opcode::SorterNext { sorter, jump_to } => {
+                    // Check if more rows remain by peeking via `has_next`!
+                    if let Some(s) = &self.sorters[sorter]
+                        && s.has_more()
+                    {
+                        self.pc = jump_to;
+                    }
+                }
+                Opcode::DistinctOpen { set_id } => {
+                    if set_id >= self.distinct_sets.len() {
+                        self.distinct_sets.resize_with(set_id + 1, Vec::new);
+                    }
+                    self.distinct_sets[set_id].clear();
+                }
+                Opcode::DistinctSkipIfSeen {
+                    set_id,
+                    start_reg,
+                    count,
+                    jump_if_dup,
+                } => {
+                    let row = self.registers.slice(start_reg, count);
+                    let seen = &mut self.distinct_sets[set_id];
+                    if seen
+                        .iter()
+                        .any(|r| cmp_row_slices(r, &row) == Ordering::Equal)
+                    {
+                        self.pc = jump_if_dup;
+                    } else {
+                        seen.push(row);
+                    }
                 }
                 Opcode::LimitCheck {
                     counter_reg,
@@ -418,13 +499,68 @@ impl<'r, R: PageReader> Vm<'r, R> {
                         }
                     }
                 }
-                Opcode::AggBufOpen { .. }
-                | Opcode::AggBufPush { .. }
-                | Opcode::AggBufEval { .. }
-                | Opcode::AggBufNext { .. } => {
-                    return Err(Error::UnsupportedFeature(
-                        "aggregation is implemented in Chapter 19".into(),
-                    ));
+                Opcode::AggBufOpen { buf_id } => {
+                    if buf_id >= self.agg_buffers.len() {
+                        self.agg_buffers.resize_with(buf_id + 1, AggBuffer::default);
+                    }
+                    self.agg_buffers[buf_id] = AggBuffer::default();
+                }
+                Opcode::AggBufPush {
+                    buf_id,
+                    scope_cursors,
+                } => {
+                    let sr = self.snapshot_scope_rows(&scope_cursors);
+                    self.agg_buffers[buf_id].captured.push(sr);
+                }
+                Opcode::AggBufEval {
+                    buf_id,
+                    group_by,
+                    having,
+                    projection,
+                    order_by,
+                    orders,
+                } => {
+                    let buf = &mut self.agg_buffers[buf_id];
+                    let grouped = eval_sort_group_aggregate_with_order(
+                        &buf.captured,
+                        &group_by,
+                        having.as_ref(),
+                        &projection,
+                        &order_by,
+                    )?;
+                    if !order_by.is_empty() {
+                        let mut sorter = EphemeralSorter::new(orders);
+                        for (keys, row) in grouped {
+                            sorter.insert(keys, row);
+                        }
+                        sorter.sort();
+                        let mut sorted_rows = Vec::new();
+                        while let Some((_, r)) = sorter.next_row() {
+                            sorted_rows.push(r.to_vec());
+                        }
+                        buf.results = sorted_rows;
+                    } else {
+                        buf.results = grouped.into_iter().map(|(_, r)| r).collect();
+                    }
+                    buf.cursor = 0;
+                }
+                Opcode::AggBufNext {
+                    buf_id,
+                    out_start,
+                    count,
+                    jump_if_done,
+                } => {
+                    let buf = &mut self.agg_buffers[buf_id];
+                    if buf.cursor >= buf.results.len() {
+                        self.pc = jump_if_done;
+                    } else {
+                        let row = &buf.results[buf.cursor];
+                        buf.cursor += 1;
+                        for i in 0..count {
+                            self.registers
+                                .set(out_start + i, row.get(i).cloned().unwrap_or(Value::Null));
+                        }
+                    }
                 }
                 Opcode::ResultRow { start_reg, count } => {
                     if let Some(target) = self.halt_after_result.take() {
@@ -493,4 +629,289 @@ pub fn execute_physical_plan(
     let program = compile_plan_to_bytecode(plan, scope_count);
     let mut vm = Vm::new(program, reader);
     vm.run()
+}
+
+fn eval_sort_group_aggregate_with_order(
+    scope_rows: &[ScopeRows],
+    group_by: &[BoundExpr],
+    having: Option<&BoundExpr>,
+    projection: &[BoundExpr],
+    order_exprs: &[BoundExpr],
+) -> Result<Vec<(Vec<Value>, Vec<Value>)>> {
+    let mut extremum = None;
+    // Aliases and result positions can clone the same aggregate into other
+    // clauses. Multiple distinct extrema leave the bare row unspecified.
+    if !projection
+        .iter()
+        .chain(having)
+        .chain(order_exprs)
+        .all(|e| record_single_extremum(e, &mut extremum))
+    {
+        extremum = None;
+    }
+    let mut calls = Vec::new();
+    for expr in projection.iter().chain(having).chain(order_exprs) {
+        collect_aggregate_calls(expr, &mut calls);
+    }
+    let mut key_filters = Vec::new();
+    if !group_by.is_empty()
+        && let Some(h) = having
+    {
+        collect_group_key_filters(h, group_by, &mut key_filters);
+    }
+    let mut out = Vec::new();
+    let mut emit_group = |rows: &[ScopeRows]| -> Result<()> {
+        // Simple predicates on the actual GROUP BY keys can reject a group
+        // before its aggregates are evaluated, as a WHERE pushdown would.
+        // Never skip a global aggregate or other row-dependent HAVING terms.
+        if let Some(row) = rows.first() {
+            for filter in &key_filters {
+                if !to_truth(&eval_expr(filter, row)?).is_true() {
+                    return Ok(());
+                }
+            }
+        }
+        // Finalize all bound aggregate calls even if HAVING rejects the group.
+        // An overflow in a projection or ORDER BY aggregate is not hidden by
+        // lazy evaluation. Do not evaluate outer scalar projection here.
+        let group = Group::new(rows, extremum, &calls)?;
+        if let Some(h) = having
+            && !to_truth(&group.eval(h)?).is_true()
+        {
+            return Ok(());
+        }
+        let proj = group.eval_all(projection)?;
+        out.push((group.eval_all(order_exprs)?, proj));
+        Ok(())
+    };
+    if group_by.is_empty() {
+        emit_group(scope_rows)?;
+        return Ok(out);
+    }
+    if scope_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(scope_rows.len());
+    for (idx, sr) in scope_rows.iter().enumerate() {
+        let mut gkey = Vec::with_capacity(group_by.len());
+        for ge in group_by {
+            gkey.push(eval_expr(ge, sr)?);
+        }
+        keyed.push((gkey, idx));
+    }
+    keyed.sort_by(|(ka, _), (kb, _)| cmp_row_slices(ka, kb));
+
+    let mut start = 0usize;
+    while start < keyed.len() {
+        let mut end = start + 1;
+        while end < keyed.len() && cmp_row_slices(&keyed[start].0, &keyed[end].0) == Ordering::Equal
+        {
+            end += 1;
+        }
+        let group_slice: Vec<ScopeRows> = keyed[start..end]
+            .iter()
+            .map(|(_, idx)| scope_rows[*idx].clone())
+            .collect();
+
+        emit_group(&group_slice)?;
+        start = end;
+    }
+
+    Ok(out)
+}
+
+fn record_single_extremum<'a>(expr: &'a BoundExpr, found: &mut Option<&'a BoundExpr>) -> bool {
+    match expr {
+        BoundExpr::AggCall {
+            func: AggFuncKind::Min | AggFuncKind::Max,
+            ..
+        } => *found.get_or_insert(expr) == expr,
+        BoundExpr::Unary { expr, .. } | BoundExpr::IsNull { expr, .. } => {
+            record_single_extremum(expr, found)
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            record_single_extremum(left, found) && record_single_extremum(right, found)
+        }
+        _ => true,
+    }
+}
+
+/// Collect the distinct aggregate calls shared by projection, HAVING and
+/// ORDER BY. Nested aggregates have already been rejected by the binder.
+fn collect_aggregate_calls<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
+    match expr {
+        BoundExpr::AggCall { .. } => {
+            if !out.contains(&expr) {
+                out.push(expr);
+            }
+        }
+        BoundExpr::Unary { expr, .. } | BoundExpr::IsNull { expr, .. } => {
+            collect_aggregate_calls(expr, out);
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            collect_aggregate_calls(left, out);
+            collect_aggregate_calls(right, out);
+        }
+        _ => {}
+    }
+}
+
+/// Recognize conservative HAVING terms made from the exact group key(s)
+/// and scalar constants. Group-key comparisons and NULL/truth tests are
+/// invariant within those groups. Avoid inferring equivalence of arbitrary
+/// scalar expressions (e.g. grouping by g+0 does not make bare g a key).
+/// Some(false) denotes a constant; it does not by itself authorize pushdown.
+fn group_key_term(expr: &BoundExpr, keys: &[BoundExpr]) -> Option<bool> {
+    if keys.contains(expr) {
+        return Some(true);
+    }
+    match expr {
+        BoundExpr::Literal(_) => Some(false),
+        BoundExpr::IsNull { expr, .. } => group_key_term(expr, keys),
+        BoundExpr::Unary { op, expr } => {
+            let key = group_key_term(expr, keys)?;
+            if *op == UnaryOp::Not || !key {
+                Some(key)
+            } else {
+                None
+            }
+        }
+        BoundExpr::Binary { left, op, right } => {
+            let key = group_key_term(left, keys)? | group_key_term(right, keys)?;
+            if !key
+                || matches!(
+                    op,
+                    BinaryOp::And
+                        | BinaryOp::Or
+                        | BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                )
+            {
+                Some(key)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_group_key_filters<'a>(
+    expr: &'a BoundExpr,
+    keys: &[BoundExpr],
+    out: &mut Vec<&'a BoundExpr>,
+) {
+    if let BoundExpr::Binary {
+        left,
+        op: BinaryOp::And,
+        right,
+    } = expr
+    {
+        collect_group_key_filters(left, keys, out);
+        collect_group_key_filters(right, keys, out);
+    } else if group_key_term(expr, keys) == Some(true) {
+        out.push(expr);
+    }
+}
+
+struct Group<'a> {
+    representative: Option<&'a ScopeRows>,
+    aggregates: Vec<(&'a BoundExpr, Value)>,
+}
+
+impl<'a> Group<'a> {
+    fn new(
+        rows: &'a [ScopeRows],
+        extremum: Option<&'a BoundExpr>,
+        calls: &[&'a BoundExpr],
+    ) -> Result<Self> {
+        let mut group = Self {
+            representative: rows.first(),
+            aggregates: Vec::with_capacity(calls.len()),
+        };
+        for &call in calls {
+            let BoundExpr::AggCall {
+                func,
+                wildcard,
+                arg,
+            } = call
+            else {
+                unreachable!("collected expression is an aggregate call");
+            };
+            let mut acc = Accumulator::new(*func, *wildcard);
+            let selects_representative = extremum == Some(call);
+            for row in rows {
+                let value = match arg {
+                    Some(a) => eval_expr(a, row)?,
+                    None => Value::Integer(1),
+                };
+                if selects_representative {
+                    if acc.step_extremum(&value) {
+                        group.representative = Some(row);
+                    }
+                } else {
+                    acc.step(&value);
+                }
+            }
+            group.aggregates.push((call, acc.finalize()?));
+        }
+        Ok(group)
+    }
+
+    fn eval_all(&self, exprs: &[BoundExpr]) -> Result<Vec<Value>> {
+        exprs.iter().map(|e| self.eval(e)).collect()
+    }
+
+    fn eval(&self, expr: &BoundExpr) -> Result<Value> {
+        match expr {
+            BoundExpr::AggCall { .. } => self
+                .aggregates
+                .iter()
+                .find(|(call, _)| *call == expr)
+                .map(|(_, value)| value.clone())
+                .ok_or_else(|| Error::Execution("aggregate result was not finalized".into())),
+            BoundExpr::Unary { op, expr } => {
+                let v = self.eval(expr)?;
+                let wrapped = BoundExpr::Unary {
+                    op: *op,
+                    expr: Box::new(BoundExpr::Literal(v)),
+                };
+                eval_expr(&wrapped, &Vec::new())
+            }
+            BoundExpr::Binary { left, op, right } => {
+                let l = self.eval(left)?;
+                let r = self.eval(right)?;
+                eval_binary_values(*op, l, left.affinity(), r, right.affinity())
+            }
+            BoundExpr::IsNull { expr, negated } => {
+                let v = self.eval(expr)?;
+                Ok(Value::Integer(
+                    if (*negated && !v.is_null()) || (!*negated && v.is_null()) {
+                        1
+                    } else {
+                        0
+                    },
+                ))
+            }
+            other => match self.representative {
+                Some(sr) => eval_expr(other, sr),
+                None => eval_expr(other, &Vec::new()),
+            },
+        }
+    }
+}
+
+fn cmp_row_slices(a: &[Value], b: &[Value]) -> Ordering {
+    for (va, vb) in a.iter().zip(b.iter()) {
+        let ord = compare_storage_values(va, vb, Collation::Binary);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
