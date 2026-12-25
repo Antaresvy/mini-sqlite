@@ -1,9 +1,9 @@
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::error::{Error, Result};
-use crate::format::varint::{decode_varint, decode_varint_i64};
+use crate::format::varint::{decode_varint, decode_varint_i64, put_varint, put_varint_i64};
 use crate::storage::overflow::compute_local_payload_len;
-use crate::storage::pager::PageReader;
+use crate::storage::pager::{PageReader, PageWriter};
 use crate::storage::slotted::BtreePageType;
 use crate::types::{PageId, RowId};
 
@@ -188,4 +188,52 @@ impl<'a> IndexInteriorCellRef<'a> {
             self.first_overflow,
         )
     }
+}
+
+/// Encode a `TableLeaf` (`0x0D`) cell, allocating overflow pages via `tx` if `payload.len() > 4061`.
+pub fn encode_table_leaf_cell(
+    tx: &mut impl PageWriter,
+    rowid: RowId,
+    payload: &[u8],
+) -> Result<Bytes> {
+    let (local_len, first_ovf) =
+        crate::storage::overflow::store_overflow_payload(tx, payload, BtreePageType::TableLeaf)?;
+    let mut out = BytesMut::with_capacity(18 + local_len + 4);
+    put_varint(payload.len() as u64, &mut out);
+    put_varint_i64(rowid.get(), &mut out);
+    out.put_slice(&payload[..local_len]);
+    if let Some(ovf) = first_ovf {
+        out.put_u32(ovf.get());
+    }
+    Ok(out.freeze())
+}
+
+/// Encode a `TableInterior` (`0x05`) routing cell (`[left_child: u32 BE][key: varint_i64]`).
+pub fn encode_table_interior_cell(left_child: PageId, key: RowId) -> Bytes {
+    let mut out = BytesMut::with_capacity(13);
+    out.put_u32(left_child.get());
+    put_varint_i64(key.get(), &mut out);
+    out.freeze()
+}
+
+/// Encode an `IndexLeaf` (`0x0A`) cell, allocating overflow pages via `tx` if `payload.len() > 1002`.
+pub fn encode_index_leaf_cell(tx: &mut impl PageWriter, payload: &[u8]) -> Result<Bytes> {
+    let (local_len, first_ovf) =
+        crate::storage::overflow::store_overflow_payload(tx, payload, BtreePageType::IndexLeaf)?;
+    let mut out = BytesMut::with_capacity(9 + local_len + 4);
+    put_varint(payload.len() as u64, &mut out);
+    out.put_slice(&payload[..local_len]);
+    if let Some(ovf) = first_ovf {
+        out.put_u32(ovf.get());
+    }
+    Ok(out.freeze())
+}
+
+/// Prepend `left_child` onto an already-encoded `IndexLeaf` cell body to form an `IndexInterior` (`0x02`) cell
+/// without touching or reallocating its overflow page chain.
+pub fn encode_index_interior_cell(left_child: PageId, leaf_cell_body: &[u8]) -> Bytes {
+    let mut out = BytesMut::with_capacity(4 + leaf_cell_body.len());
+    out.put_u32(left_child.get());
+    out.put_slice(leaf_cell_body);
+    out.freeze()
 }

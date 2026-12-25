@@ -10,3 +10,9 @@ pub enum BtreeKind {
 pub use cell::{IndexInteriorCellRef, IndexLeafCellRef, TableInteriorCellRef, TableLeafCellRef};
 pub use cursor::TableBtreeCursor;
 pub use table::{max_table_rowid, scan_table_all, seek_table_rowid, table_tree_height};
+pub mod balance;
+pub use balance::{TableSplitResult, init_empty_table_root, table_btree_insert};
+pub use cell::{
+    encode_index_interior_cell, encode_index_leaf_cell, encode_table_interior_cell,
+    encode_table_leaf_cell,
+};

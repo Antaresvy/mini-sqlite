@@ -17,3 +17,6 @@ pub use overflow::{
     read_payload,
 };
 pub mod btree;
+pub mod freelist;
+pub use freelist::{allocate_page, collect_freelist_pages, free_page};
+pub use overflow::{free_overflow_chain, store_overflow_payload};
