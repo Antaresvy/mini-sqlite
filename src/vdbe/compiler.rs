@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::catalog::{SortOrder, TableMeta};
 use crate::planner::physical::{IndexRangeBound, PhysicalPlan};
+use crate::sql::ast::JoinKind;
 
 use crate::types::{PageId, Value};
 use crate::vdbe::opcode::Opcode;
@@ -355,10 +356,200 @@ impl Compiler {
                     };
                 });
             }
-            PhysicalPlan::NestedLoopJoin { .. } | PhysicalPlan::IndexNestedLoopJoin { .. } => {
-                self.emit(Opcode::ChapterUnavailable);
+            PhysicalPlan::NestedLoopJoin {
+                kind,
+                left,
+                right,
+                on,
+            } => {
+                let matched_reg = self.alloc_reg();
+                let on_reg = self.alloc_reg();
+                self.compile_row_producer(left, &|this| {
+                    this.emit(Opcode::LoadConst {
+                        dest_reg: matched_reg,
+                        value: Value::Integer(0),
+                    });
+                    this.compile_row_producer(right, &|inner| {
+                        let snap = inner.scope_cursors.clone();
+                        inner.emit(Opcode::EvalExpr {
+                            expr: on.clone(),
+                            scope_cursors: snap,
+                            dest_reg: on_reg,
+                        });
+                        let skip_addr = inner.emit(Opcode::IfZero {
+                            reg: on_reg,
+                            target: 0,
+                        });
+                        inner.emit(Opcode::LoadConst {
+                            dest_reg: matched_reg,
+                            value: Value::Integer(1),
+                        });
+                        on_row(inner);
+                        let after = inner.ops.len();
+                        inner.ops[skip_addr] = Opcode::IfZero {
+                            reg: on_reg,
+                            target: after,
+                        };
+                    });
+                    if *kind == JoinKind::Left {
+                        let skip_null = this.emit(Opcode::IfNotZero {
+                            reg: matched_reg,
+                            target: 0,
+                        });
+                        // Mark right-side cursor as NULL row and emit!
+                        if let Some(rcur) = right_cursor_of(right, &this.scope_cursors) {
+                            this.emit(Opcode::NullRow { cursor: rcur });
+                        }
+                        on_row(this);
+                        let after = this.ops.len();
+                        this.ops[skip_null] = Opcode::IfNotZero {
+                            reg: matched_reg,
+                            target: after,
+                        };
+                    }
+                });
+            }
+            PhysicalPlan::IndexNestedLoopJoin {
+                kind,
+                left,
+                right_scope,
+                right_table,
+                right_index,
+                left_key_expr,
+                on,
+            } => {
+                let idx_cur = self.alloc_cursor();
+                let tbl_cur = self.alloc_cursor();
+                self.scope_cursors[*right_scope] = Some(tbl_cur);
+                let orders: Vec<SortOrder> = right_index.columns.iter().map(|c| c.order).collect();
+                let lead_aff = right_table.columns[right_index.columns[0].table_col_idx].affinity;
+
+                self.emit(Opcode::OpenReadIndex {
+                    cursor: idx_cur,
+                    root_page: right_index.root_page,
+                    orders,
+                });
+                self.emit_open_read_table(tbl_cur, right_table);
+
+                let matched_reg = self.alloc_reg();
+                let key_reg = self.alloc_reg();
+                let cur_col_reg = self.alloc_reg();
+                let rid_reg = self.alloc_reg();
+                let on_reg = self.alloc_reg();
+
+                self.compile_row_producer(left, &|this| {
+                    this.emit(Opcode::LoadConst {
+                        dest_reg: matched_reg,
+                        value: Value::Integer(0),
+                    });
+                    let snap_left = this.scope_cursors.clone();
+                    this.emit(Opcode::EvalExpr {
+                        expr: left_key_expr.clone(),
+                        scope_cursors: snap_left,
+                        dest_reg: key_reg,
+                    });
+                    this.emit(Opcode::ApplyAffinity {
+                        reg: key_reg,
+                        affinity: lead_aff,
+                    });
+                    let seek_addr = this.emit(Opcode::IdxSeek {
+                        cursor: idx_cur,
+                        key_reg,
+                        inclusive: true,
+                        jump_if_missing: 0,
+                    });
+                    let inner_loop = this.ops.len();
+                    this.emit(Opcode::IdxKeyCol {
+                        cursor: idx_cur,
+                        col_idx: 0,
+                        dest_reg: cur_col_reg,
+                    });
+                    let not_eq_addr = this.emit(Opcode::IfKeyNotEq {
+                        reg: cur_col_reg,
+                        key_reg,
+                        target: 0,
+                    });
+                    this.emit(Opcode::IdxRowid {
+                        cursor: idx_cur,
+                        dest_reg: rid_reg,
+                    });
+                    let tbl_seek = this.emit(Opcode::SeekRowid {
+                        cursor: tbl_cur,
+                        rowid_reg: rid_reg,
+                        jump_if_missing: 0,
+                    });
+                    let snap_both = this.scope_cursors.clone();
+                    this.emit(Opcode::EvalExpr {
+                        expr: on.clone(),
+                        scope_cursors: snap_both,
+                        dest_reg: on_reg,
+                    });
+                    let skip_on = this.emit(Opcode::IfZero {
+                        reg: on_reg,
+                        target: 0,
+                    });
+                    this.emit(Opcode::LoadConst {
+                        dest_reg: matched_reg,
+                        value: Value::Integer(1),
+                    });
+                    on_row(this);
+                    let next_addr = this.emit(Opcode::IdxNext {
+                        cursor: idx_cur,
+                        jump_to: inner_loop,
+                    });
+                    let after_inner = this.ops.len();
+                    this.ops[seek_addr] = Opcode::IdxSeek {
+                        cursor: idx_cur,
+                        key_reg,
+                        inclusive: true,
+                        jump_if_missing: after_inner,
+                    };
+                    this.ops[not_eq_addr] = Opcode::IfKeyNotEq {
+                        reg: cur_col_reg,
+                        key_reg,
+                        target: after_inner,
+                    };
+                    this.ops[tbl_seek] = Opcode::SeekRowid {
+                        cursor: tbl_cur,
+                        rowid_reg: rid_reg,
+                        jump_if_missing: next_addr,
+                    };
+                    this.ops[skip_on] = Opcode::IfZero {
+                        reg: on_reg,
+                        target: next_addr,
+                    };
+
+                    if *kind == JoinKind::Left {
+                        let skip_null = this.emit(Opcode::IfNotZero {
+                            reg: matched_reg,
+                            target: 0,
+                        });
+                        this.emit(Opcode::NullRow { cursor: tbl_cur });
+                        on_row(this);
+                        let after_null = this.ops.len();
+                        this.ops[skip_null] = Opcode::IfNotZero {
+                            reg: matched_reg,
+                            target: after_null,
+                        };
+                    }
+                });
+
+                self.emit(Opcode::Close { cursor: idx_cur });
+                self.emit(Opcode::Close { cursor: tbl_cur });
             }
             _ => {}
         }
+    }
+}
+
+fn right_cursor_of(plan: &PhysicalPlan, scope_cursors: &[Option<usize>]) -> Option<usize> {
+    match plan {
+        PhysicalPlan::TableScan { scope_idx, .. }
+        | PhysicalPlan::RowidSeek { scope_idx, .. }
+        | PhysicalPlan::IndexScan { scope_idx, .. } => {
+            scope_cursors.get(*scope_idx).copied().flatten()
+        }
+        PhysicalPlan::Filter { input, .. } => right_cursor_of(input, scope_cursors),
+        _ => None,
     }
 }
