@@ -751,6 +751,21 @@ impl<'a> Parser<'a> {
                 // the tokens consumed by the operand, not merely its f64 value.
                 let start = self.pos;
                 let rhs = self.parse_expr(70)?;
+                // A leading minus cannot negate the high-bit hex minimum.
+                // Check the spelling to leave -(-9223372036854775808) alone.
+                let operand = &self.tokens[start..self.pos];
+                if operand
+                    .iter()
+                    .any(|t| matches!(t.token, Token::Integer(i64::MIN)))
+                    && operand.iter().all(|t| {
+                        matches!(
+                            t.token,
+                            Token::Integer(i64::MIN) | Token::Plus | Token::LParen | Token::RParen
+                        )
+                    })
+                {
+                    return Err(self.syntax_err("hex literal too big"));
+                }
                 let mut magnitude_seen = false;
                 let exact_magnitude = self.tokens[start..self.pos].iter().all(|token| match token
                     .token

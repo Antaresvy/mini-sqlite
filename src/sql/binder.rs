@@ -338,7 +338,14 @@ fn bind_result_term(
 ) -> Result<BoundExpr> {
     // SQLite recognizes positions only when the unsigned magnitude
     // fits in a positive i32. Larger literals remain constant sort keys.
-    if let Some(pos) = signed_integer_literal(expr).filter(|n| n.unsigned_abs() <= i32::MAX as u64)
+    // A high-bit hexadecimal token already carries a negative value
+    // before any unary sign, so its original magnitude was too large.
+    let mut base = expr;
+    while let Expr::Unary { expr: inner, .. } = base {
+        base = inner;
+    }
+    if matches!(base, Expr::Literal(Value::Integer(n)) if (0..=i64::from(i32::MAX)).contains(n))
+        && let Some(pos) = signed_integer_literal(expr)
     {
         let idx = usize::try_from(pos).ok().and_then(|p| p.checked_sub(1));
         return idx

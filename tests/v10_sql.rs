@@ -147,3 +147,18 @@ fn count_without_arguments_includes_null_rows() {
     compare(&format!("{SETUP} SELECT count() FROM t WHERE x=0"), true);
     compare("SELECT sum()", false);
 }
+
+#[test]
+fn high_bit_hex_is_not_an_ordinal() {
+    for term in ["0xffffffffffffffff", "-0xffffffffffffffff", "0x1"] {
+        compare(
+            &format!("{SETUP} SELECT x FROM t ORDER BY {term},x DESC"),
+            true,
+        );
+    }
+    compare("SELECT 0x8000000000000000", true);
+}
+#[test]
+fn negating_min_hex_is_rejected() {
+    compare("SELECT -(+0x8000000000000000)", false);
+}
