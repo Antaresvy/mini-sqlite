@@ -430,6 +430,10 @@ impl Database {
                 Ok(QueryResult::empty())
             }
             Statement::Explain(inner) => explain_with_catalog(&handle.tx.catalog, inner),
+            Statement::Pragma { name, .. } if name.eq_ignore_ascii_case("integrity_check") => {
+                // Include private writes while staying pinned to BEGIN's base snapshot.
+                Self::integrity_result(&handle.tx)
+            }
             _ => self.execute_autocommit_statement(stmt),
         }
     }
@@ -490,7 +494,7 @@ impl Database {
 
     /// Check whether a read snapshot may legally upgrade to a write transaction (`BusySnapshot` on conflict).
     pub fn check_snapshot_upgrade(&self, snap: &WalReadSnapshot) -> Result<()> {
-        self.inner.wal.validate_write_upgrade(snap.read_mark())
+        self.inner.wal.validate_snapshot_upgrade(snap)
     }
 
     /// Perform a WAL checkpoint respecting all active readers in the Snapshot Registry.
@@ -654,19 +658,23 @@ impl Database {
             }
             "integrity_check" => {
                 let snap = self.begin_read_snapshot()?;
-                let problems = crate::integrity::run_integrity_check(&snap)?;
-                let rows = if problems.is_empty() {
-                    vec![vec![Value::Text("ok".into())]]
-                } else {
-                    problems.into_iter().map(|p| vec![Value::Text(p)]).collect()
-                };
-                Ok(QueryResult {
-                    columns: vec!["integrity_check".into()],
-                    rows,
-                })
+                Self::integrity_result(&snap)
             }
             _ => Ok(QueryResult::empty()),
         }
+    }
+
+    fn integrity_result(reader: &impl PageReader) -> Result<QueryResult> {
+        let problems = crate::integrity::run_integrity_check(reader)?;
+        let rows = if problems.is_empty() {
+            vec![vec![Value::Text("ok".into())]]
+        } else {
+            problems.into_iter().map(|p| vec![Value::Text(p)]).collect()
+        };
+        Ok(QueryResult {
+            columns: vec!["integrity_check".into()],
+            rows,
+        })
     }
 
     fn execute_explain(&self, inner: &Statement) -> Result<QueryResult> {
@@ -715,13 +723,8 @@ impl Database {
                             self.inner.journal_storage.as_ref(),
                         )
                         .and_then(|_| {
-                            let len = self.inner.main_db.len()?;
-                            if len == 0 || len % PAGE_SIZE as u64 != 0 {
-                                return Err(Error::Corrupt("invalid recovered main length".into()));
-                            }
-                            let pages = u32::try_from(len / PAGE_SIZE as u64).map_err(|_| {
-                                Error::Corrupt("recovered page count exceeds u32".into())
-                            })?;
+                            // A valid header can exclude physical trailing pages.
+                            let pages = Pager::recovered_page_count(self.inner.main_db.as_ref())?;
                             self.inner.wal.sync_main_db_pages(pages);
                             Ok(())
                         }),

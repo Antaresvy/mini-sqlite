@@ -6,6 +6,9 @@ use crate::sql::ast::*;
 use crate::sql::lexer::{SpannedToken, Token, tokenize};
 use crate::types::Value;
 
+// Shared by live DDL and stored sqlite_schema statements.
+const MAX_COLUMN: usize = 2000;
+
 /// Parse a single SQL statement (ignoring trailing optional semicolons).
 pub fn parse_one_statement(input: &str) -> Result<Statement> {
     let stmts = parse_statements(input)?;
@@ -321,6 +324,9 @@ impl<'a> Parser<'a> {
                     return Err(self.syntax_err("column definition after table constraint"));
                 }
                 let name = self.expect_ident()?;
+                if columns.len() == MAX_COLUMN {
+                    return Err(Error::Schema("too many columns in table".into()));
+                }
                 if columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
                     return Err(Error::Schema(format!("duplicate column name: {name}")));
                 }
@@ -443,6 +449,9 @@ impl<'a> Parser<'a> {
                         self.eat(&Token::Asc);
                         SortOrder::Asc
                     };
+                    if columns.len() == MAX_COLUMN {
+                        return Err(Error::Schema("too many columns in index".into()));
+                    }
                     columns.push((col, order));
                     if !self.eat(&Token::Comma) {
                         break;
@@ -750,6 +759,7 @@ impl<'a> Parser<'a> {
                     Token::Float(_)
                         if !magnitude_seen
                             && self.src[token.span.start..token.span.end]
+                                .replace('_', "")
                                 .trim_start_matches('0')
                                 == "9223372036854775808" =>
                     {

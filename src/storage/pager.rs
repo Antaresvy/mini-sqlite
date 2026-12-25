@@ -67,33 +67,7 @@ impl Pager {
             });
         }
 
-        if file_len < HEADER_SIZE as u64 {
-            return Err(Error::Corrupt(format!(
-                "file size {file_len} is smaller than 100-byte SQLite header"
-            )));
-        }
-        if file_len % (PAGE_SIZE as u64) != 0 {
-            return Err(Error::Corrupt(format!(
-                "file size {file_len} is not a multiple of {PAGE_SIZE}-byte page size"
-            )));
-        }
-
-        let mut page1 = [0u8; PAGE_SIZE];
-        storage.read_at(0, &mut page1)?;
-        let mut header = DatabaseHeader::parse(&page1[..HEADER_SIZE])?;
-        let physical_pages = u32::try_from(file_len / PAGE_SIZE as u64)
-            .map_err(|_| Error::Corrupt("main page count exceeds u32".into()))?;
-        // An absent or stale in-header size is not authoritative. SQLite
-        // derives the size from physical length in either case.
-        if !header.has_valid_db_size() {
-            header.db_size_pages = physical_pages;
-        } else if header.db_size_pages > physical_pages {
-            return Err(Error::Corrupt(format!(
-                "header declares {} pages, but file only holds {} pages",
-                header.db_size_pages, physical_pages
-            )));
-        }
-
+        let (page1, header) = Self::read_existing_header(storage.as_ref(), file_len)?;
         main_cache.put_clean(PageId::ROOT, Arc::new(page1));
         Ok(Self {
             storage,
@@ -115,30 +89,50 @@ impl Pager {
         &self.wal_cache
     }
 
-    pub fn reload_header_from_main(&mut self) -> Result<()> {
-        let len = self.storage.len()?;
-        if len < PAGE_SIZE as u64 {
-            return Err(Error::Corrupt("main database missing Page 1".into()));
-        }
-        let mut page1 = [0u8; PAGE_SIZE];
-        self.storage.read_at(0, &mut page1)?;
-        let mut hdr = DatabaseHeader::parse(&page1[..HEADER_SIZE])?;
-        if len % PAGE_SIZE as u64 != 0 {
+    // Existing images must never be initialized as a side effect of recovery.
+    fn read_existing_header(
+        storage: &dyn Storage,
+        file_len: u64,
+    ) -> Result<(PageBuf, DatabaseHeader)> {
+        if file_len < HEADER_SIZE as u64 {
             return Err(Error::Corrupt(format!(
-                "file size {len} is not a multiple of {PAGE_SIZE}-byte page size"
+                "file size {file_len} is smaller than 100-byte SQLite header"
             )));
         }
-        let phys = u32::try_from(len / PAGE_SIZE as u64)
+        if !file_len.is_multiple_of(PAGE_SIZE as u64) {
+            return Err(Error::Corrupt(format!(
+                "file size {file_len} is not a multiple of {PAGE_SIZE}-byte page size"
+            )));
+        }
+
+        let mut page1 = [0u8; PAGE_SIZE];
+        storage.read_at(0, &mut page1)?;
+        let mut header = DatabaseHeader::parse(&page1[..HEADER_SIZE])?;
+        let physical_pages = u32::try_from(file_len / PAGE_SIZE as u64)
             .map_err(|_| Error::Corrupt("main page count exceeds u32".into()))?;
-        if !hdr.has_valid_db_size() {
-            hdr.db_size_pages = phys;
-        } else if hdr.db_size_pages > phys {
+        // An absent or stale in-header size is not authoritative. SQLite
+        // derives the size from physical length in either case.
+        if !header.has_valid_db_size() {
+            header.db_size_pages = physical_pages;
+        } else if header.db_size_pages > physical_pages {
             return Err(Error::Corrupt(format!(
                 "header declares {} pages, but file only holds {} pages",
-                hdr.db_size_pages, phys
+                header.db_size_pages, physical_pages
             )));
         }
-        self.header = hdr;
+
+        Ok((page1, header))
+    }
+
+    pub(crate) fn recovered_page_count(storage: &dyn Storage) -> Result<u32> {
+        let (_, header) = Self::read_existing_header(storage, storage.len()?)?;
+        Ok(header.db_size_pages)
+    }
+
+    pub fn reload_header_from_main(&mut self) -> Result<()> {
+        let (page1, header) =
+            Self::read_existing_header(self.storage.as_ref(), self.storage.len()?)?;
+        self.header = header;
         self.main_cache.clear();
         self.main_cache.put_clean(PageId::ROOT, Arc::new(page1));
         Ok(())

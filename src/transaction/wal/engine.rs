@@ -165,11 +165,23 @@ impl WalEngine {
         Ok(guard)
     }
 
-    /// Check whether a read snapshot can legally upgrade to a write transaction.
-    /// Returns `Err(Error::BusySnapshot)` if another writer committed after `snapshot.read_mark`.
+    /// A frame number alone cannot identify a database or distinguish two
+    /// rollback-journal commits, both of which can have frame zero.
+    pub(crate) fn validate_snapshot_upgrade(&self, snapshot: &WalReadSnapshot) -> Result<()> {
+        let state = self.state.read();
+        if !Arc::ptr_eq(&self.state, &snapshot.state)
+            || snapshot.committed_version != state.committed_version
+            || snapshot.read_mark != state.committed_frame
+        {
+            return Err(Error::BusySnapshot);
+        }
+        Ok(())
+    }
+
+    /// Low-level frame check only. Use Database::check_snapshot_upgrade for snapshots.
     pub fn validate_write_upgrade(&self, snapshot_read_mark: FrameNo) -> Result<()> {
         let cur = self.state.read().committed_frame;
-        if snapshot_read_mark < cur {
+        if snapshot_read_mark != cur {
             return Err(Error::BusySnapshot);
         }
         Ok(())
@@ -591,10 +603,18 @@ fn read_verified_cached_frame(
 }
 
 /// RAII MVCC read snapshot that automatically unregisters from `WalState::readers` on `Drop`.
+///
+/// The registered frame must stay fixed for the entire read transaction.
+/// ```compile_fail,E0616
+/// use mini_sqlite::transaction::wal::WalReadSnapshot;
+/// fn advance(snapshot: &mut WalReadSnapshot) {
+///     snapshot.read_mark = u64::MAX;
+/// }
+/// ```
 pub struct WalReadSnapshot {
     _lease: Arc<StorageLease>,
     snapshot_id: SnapshotId,
-    pub read_mark: FrameNo,
+    read_mark: FrameNo,
     db_pages: u32,
     committed_version: u64,
     header: DatabaseHeader,

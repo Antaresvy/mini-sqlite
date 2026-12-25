@@ -510,46 +510,49 @@ pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>> {
             continue;
         }
 
-        // Numeric literal
-        if ch.is_ascii_digit() {
-            let mut is_float = false;
-            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                advance(&mut pos, &mut line, &mut col);
-            }
-            if pos < bytes.len() && bytes[pos] == b'.' {
-                is_float = true;
-                advance(&mut pos, &mut line, &mut col);
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                    advance(&mut pos, &mut line, &mut col);
+        // Numeric literal. Keep the original byte offsets even when
+        // separators are removed for conversion.
+        if ch.is_ascii_digit() || (ch == b'.' && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit))
+        {
+            let hex = ch == b'0' && matches!(bytes.get(pos + 1), Some(b'x' | b'X'));
+            let mut real = false;
+            if hex {
+                pos = digit_run(bytes, pos + 2, u8::is_ascii_hexdigit);
+            } else {
+                pos = digit_run(bytes, pos, u8::is_ascii_digit);
+                if bytes.get(pos) == Some(&b'.') {
+                    real = true;
+                    pos = digit_run(bytes, pos + 1, u8::is_ascii_digit);
+                }
+                if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+                    real = true;
+                    pos += 1;
+                    if matches!(bytes.get(pos), Some(b'+' | b'-')) {
+                        pos += 1;
+                    }
+                    pos = digit_run(bytes, pos, u8::is_ascii_digit);
                 }
             }
-            if pos < bytes.len() && matches!(bytes[pos], b'e' | b'E') {
-                is_float = true;
-                advance(&mut pos, &mut line, &mut col);
-                if pos < bytes.len() && matches!(bytes[pos], b'+' | b'-') {
-                    advance(&mut pos, &mut line, &mut col);
-                }
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                    advance(&mut pos, &mut line, &mut col);
-                }
+            let invalid = || Error::Syntax {
+                line: start_line,
+                column: start_col,
+                message: "invalid numeric literal".into(),
+            };
+            if bytes
+                .get(pos)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                return Err(invalid());
             }
-            let lit = &input[start..pos];
-            let token = if is_float {
-                let f = lit.parse::<f64>().map_err(|e| Error::Syntax {
-                    line: start_line,
-                    column: start_col,
-                    message: format!("invalid float literal '{lit}': {e}"),
-                })?;
-                Token::Float(f)
-            } else if let Ok(i) = lit.parse::<i64>() {
+            col += pos - start;
+            let lit = input[start..pos].replace('_', "");
+            let token = if hex {
+                // Hex integers use SQLite's signed two's-complement interpretation.
+                Token::Integer(u64::from_str_radix(&lit[2..], 16).map_err(|_| invalid())? as i64)
+            } else if !real && let Ok(i) = lit.parse::<i64>() {
                 Token::Integer(i)
             } else {
-                let f = lit.parse::<f64>().map_err(|e| Error::Syntax {
-                    line: start_line,
-                    column: start_col,
-                    message: format!("invalid integer literal '{lit}': {e}"),
-                })?;
-                Token::Float(f)
+                Token::Float(lit.parse::<f64>().map_err(|_| invalid())?)
             };
             out.push(SpannedToken {
                 token,
@@ -653,6 +656,17 @@ pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>> {
         },
     });
     Ok(out)
+}
+
+// A single underscore may separate two digits of the same numeric part.
+fn digit_run(bytes: &[u8], mut pos: usize, digit: fn(&u8) -> bool) -> usize {
+    while bytes.get(pos).is_some_and(digit) {
+        pos += 1;
+        if bytes.get(pos) == Some(&b'_') && bytes.get(pos + 1).is_some_and(digit) {
+            pos += 1;
+        }
+    }
+    pos
 }
 
 fn decode_hex(s: &str, line: usize, column: usize) -> Result<Vec<u8>> {

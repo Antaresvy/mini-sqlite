@@ -162,7 +162,11 @@ pub fn bind_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<BoundSelect> 
                                 bt.alias, col.name
                             )));
                         }
-                        projection.push((col.name.clone(), bind_column_at(bt, i)));
+                        // SQLite gives star-expanded columns result aliases in
+                        // projection order, unlike plain unaliased expressions.
+                        let bound = bind_column_at(bt, i);
+                        aliases.push((col.name.clone(), bound.clone()));
+                        projection.push((col.name.clone(), bound));
                     }
                 }
                 if projection.len() == start
@@ -274,26 +278,25 @@ pub fn bind_expr(tables: &[BoundTable], expr: &Expr) -> Result<BoundExpr> {
     bind_expr_with_aliases(tables, expr, &[])
 }
 
-/// Only integer literals (and their signed forms) denote result column
-/// positions. Boolean, real and computed expressions remain ordinary keys.
-fn result_position(expr: &Expr) -> Option<i64> {
+/// Shared by LIMIT/OFFSET and positional GROUP BY/ORDER BY terms.
+fn signed_integer_literal(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Literal(Value::Integer(pos)) => Some(*pos),
         Expr::Unary {
             op: UnaryOp::Plus,
             expr,
-        } => result_position(expr),
+        } => signed_integer_literal(expr),
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
-        } => result_position(expr)?.checked_neg(),
+        } => signed_integer_literal(expr)?.checked_neg(),
         _ => None,
     }
 }
 
 fn bind_signed_integer_term(expr: Option<&Expr>, context: &str) -> Result<Option<i64>> {
     expr.map(|expr| {
-        result_position(expr).ok_or_else(|| {
+        signed_integer_literal(expr).ok_or_else(|| {
             Error::Execution(format!(
                 "{context} must be an integer literal, got {expr:?}"
             ))
@@ -333,7 +336,10 @@ fn bind_result_term(
     aliases: &[(String, BoundExpr)],
     clause: &str,
 ) -> Result<BoundExpr> {
-    if let Some(pos) = result_position(expr) {
+    // SQLite recognizes positions only when the unsigned magnitude
+    // fits in a positive i32. Larger literals remain constant sort keys.
+    if let Some(pos) = signed_integer_literal(expr).filter(|n| n.unsigned_abs() <= i32::MAX as u64)
+    {
         let idx = usize::try_from(pos).ok().and_then(|p| p.checked_sub(1));
         return idx
             .and_then(|i| projection.get(i))
@@ -467,7 +473,7 @@ fn bind_expr_with_aliases(
             }
             let func = AggFuncKind::from_name(name)
                 .ok_or_else(|| Error::Execution(format!("unknown SQL function: {name}")))?;
-            if *wildcard {
+            if *wildcard || (func == AggFuncKind::Count && args.is_empty()) {
                 if func != AggFuncKind::Count {
                     return Err(Error::Execution(format!(
                         "wildcard '*' only allowed with COUNT(*), not {name}(*)"

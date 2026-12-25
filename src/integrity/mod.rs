@@ -286,6 +286,7 @@ fn walk_table_pages(
     }
     let buf = reader.read_page(pid)?;
     let view = parse_table_page(pid, &buf)?;
+    let mut cell_lengths = Vec::with_capacity(view.cell_count() as usize);
     // Empty root leaves are legitimate. Page 1 alone may also be a
     // zero-key interior virtual root, because its 100-byte database
     // header leaves less space than its ordinary-page child.
@@ -306,6 +307,7 @@ fn walk_table_pages(
             let mut prev_rowid = None;
             for i in 0..view.cell_count() {
                 let c = TableLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                cell_lengths.push(c.raw_cell.len());
                 if let Some(prev) = prev_rowid
                     && c.rowid <= prev
                 {
@@ -325,6 +327,7 @@ fn walk_table_pages(
             let mut lower = bounds.lower_exclusive;
             for i in 0..view.cell_count() {
                 let c = TableInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                cell_lengths.push(c.raw_cell.len());
                 if !bounds.contains(c.key) || lower.is_some_and(|l| c.key <= l) {
                     problems.push(format!(
                         "out-of-order or out-of-bounds table separator {} on {pid} in {owner}",
@@ -354,7 +357,7 @@ fn walk_table_pages(
         }
         _ => {}
     }
-    Ok(())
+    view.validate_space(&cell_lengths)
 }
 
 fn walk_index_pages(
@@ -375,6 +378,7 @@ fn walk_index_pages(
     }
     let buf = reader.read_page(pid)?;
     let view = parse_index_page(pid, &buf)?;
+    let mut cell_lengths = Vec::with_capacity(view.cell_count() as usize);
     if depth > 0 && view.cell_count() == 0 {
         problems.push(format!("empty non-root index page {pid} in {owner}"));
     }
@@ -389,12 +393,14 @@ fn walk_index_pages(
             }
             for i in 0..view.cell_count() {
                 let c = IndexLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                cell_lengths.push(c.raw_cell.len());
                 walk_overflow_pages(reader, c.first_overflow, owner, owners, problems)?;
             }
         }
         BtreePageType::IndexInterior => {
             for i in 0..view.cell_count() {
                 let c = IndexInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                cell_lengths.push(c.raw_cell.len());
                 walk_overflow_pages(reader, c.first_overflow, owner, owners, problems)?;
                 walk_index_pages(
                     reader,
@@ -418,5 +424,5 @@ fn walk_index_pages(
         }
         _ => {}
     }
-    Ok(())
+    view.validate_space(&cell_lengths)
 }

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::fmt::Write;
 
-use crate::catalog::{Catalog, IndexMeta, TableMeta};
+use crate::catalog::{Catalog, IndexMeta, TableMeta, TypeAffinity};
 use crate::error::{Error, Result};
 use crate::format::record::encode_record;
 use crate::sql::affinity::apply_affinity;
@@ -120,11 +120,24 @@ pub fn compile_dml(catalog: &Catalog, stmt: &Statement) -> Result<DmlProgram> {
         meta: table.clone(),
         alias: table.name.clone(),
     }];
-    let col_index = |name: &str| {
-        table
-            .find_column(name)
-            .map(|(ci, _)| ci)
-            .ok_or_else(|| Error::Schema(format!("no such column: {}.{name}", table.name)))
+    // Reuse read-side name resolution so declared columns shadow just the
+    // matching spelling. Reserve a bookkeeping slot for a hidden key only;
+    // it must never extend the record or positional VALUES list.
+    let rowid_slot = table.rowid_alias_col.unwrap_or(table.columns.len());
+    let target_count = table.columns.len() + usize::from(table.rowid_alias_col.is_none());
+    let col_index = |name: &str| -> Result<usize> {
+        let target = Expr::Column {
+            table: Some(table.name.clone()),
+            name: name.to_owned(),
+        };
+        let BoundExpr::Column(col) = bind_expr(&scope, &target)? else {
+            unreachable!("a bound target must be a column")
+        };
+        Ok(if col.is_rowid_alias {
+            rowid_slot
+        } else {
+            col.col_idx
+        })
     };
     match stmt {
         Statement::Insert(ins) => {
@@ -139,9 +152,9 @@ pub fn compile_dml(catalog: &Catalog, stmt: &Statement) -> Result<DmlProgram> {
             // SQLite uses the first occurrence of an ordinary target column,
             // but the last supplied value for a rowid alias. Compare resolved
             // column numbers, not spelling (column names are case insensitive).
-            let mut selected = vec![None; table.columns.len()];
+            let mut selected = vec![None; target_count];
             for (pos, &column) in target_cols.iter().enumerate() {
-                if selected[column].is_none() || table.columns[column].is_rowid_alias {
+                if selected[column].is_none() || column == rowid_slot {
                     selected[column] = Some(pos);
                 }
             }
@@ -187,7 +200,7 @@ pub fn compile_dml(catalog: &Catalog, stmt: &Statement) -> Result<DmlProgram> {
                 // overwritten, but applies only the last assignment to each
                 // column. In particular an earlier NULL must not trigger a
                 // NOT NULL check if a later value replaces it.
-                let mut last = vec![None; table.columns.len()];
+                let mut last = vec![None; target_count];
                 let assignments = assigns
                     .iter()
                     .enumerate()
@@ -337,6 +350,12 @@ impl<'tx> DmlVm<'tx> {
                     ..CurrentRow::default()
                 }
             }
+            DmlOpcode::EvalInsertValue { column, expr } if column == table.columns.len() => {
+                let value = eval_expr(&expr, &Vec::new())?;
+                if !value.is_null() {
+                    current.new_rowid = Some(integer_rowid(&value, TypeAffinity::Integer)?);
+                }
+            }
             DmlOpcode::EvalInsertValue { column, expr } => {
                 *field_mut(&mut current.new_values, column)? = eval_expr(&expr, &Vec::new())?;
             }
@@ -389,6 +408,10 @@ impl<'tx> DmlVm<'tx> {
                 if !eval_predicate(&expr, &old_scope(current))? {
                     self.pc = jump_if_false;
                 }
+            }
+            DmlOpcode::EvalAssignment { column, expr } if column == table.columns.len() => {
+                let value = eval_expr(&expr, &old_scope(current))?;
+                current.new_rowid = Some(integer_rowid(&value, TypeAffinity::Integer)?);
             }
             DmlOpcode::EvalAssignment { column, expr } => {
                 // Every RHS observes the original row, not earlier SET assignments.
