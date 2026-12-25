@@ -6,12 +6,14 @@ use crate::storage::btree::cell::{
     TableInteriorCellRef, TableLeafCellRef, encode_table_interior_cell, encode_table_leaf_cell,
 };
 use crate::storage::btree::page::{MAX_BTREE_DEPTH, parse_table_page};
-use crate::storage::freelist::allocate_page;
+use crate::storage::btree::table::max_table_rowid;
+use crate::storage::freelist::{allocate_page, free_page};
 use crate::storage::io::{PAGE_SIZE, PageBuf};
 use crate::storage::overflow::free_overflow_chain;
 use crate::storage::pager::PageWriter;
 use crate::storage::slotted::{
     BtreePageType, build_compacted_page, cell_slot_footprint, cells_fit_in_page,
+    required_page_bytes,
 };
 use crate::types::{PageId, RowId};
 
@@ -339,6 +341,332 @@ fn partition_table_interior(children: &[PageId], keys: &[RowId]) -> Result<Inter
     ))
 }
 
+/// Delete `target` from the Table B+Tree rooted at `root_page`, freeing any overflow chain,
+/// coalescing empty/underfull sibling pages back to the Freelist, and collapsing an empty root.
+///
+/// Returns `Ok(true)` if the row existed and was deleted, or `Ok(false)` if not found.
+pub fn table_btree_delete(
+    tx: &mut impl PageWriter,
+    root_page: PageId,
+    target: RowId,
+) -> Result<bool> {
+    let deleted = delete_recursive(tx, root_page, target, 0)?;
+    if !deleted {
+        return Ok(false);
+    }
+
+    // Check if `root_page` is an interior node that shrank to 0 cells (only `right_most_child` left)
+    // and can collapse its sole child back into `root_page` (shrinking tree height!).
+    let root_buf = tx.read_page(root_page)?;
+    let root_view = parse_table_page(root_page, &root_buf)?;
+    if root_view.page_type() == BtreePageType::TableInterior && root_view.cell_count() == 0 {
+        let sole_child = root_view.right_most_child().unwrap();
+        let child_buf = tx.read_page(sole_child)?;
+        let child_view = parse_table_page(sole_child, &child_buf)?;
+
+        let mut raw_cells: Vec<Bytes> = Vec::with_capacity(child_view.cell_count() as usize);
+        for i in 0..child_view.cell_count() {
+            let slice = child_view.cell_slice_from_offset(i)?;
+            let raw = match child_view.page_type() {
+                BtreePageType::TableLeaf => TableLeafCellRef::parse(slice)?.raw_cell,
+                BtreePageType::TableInterior => TableInteriorCellRef::parse(slice)?.raw_cell,
+                _ => unreachable!(),
+            };
+            raw_cells.push(Bytes::copy_from_slice(raw));
+        }
+
+        if cells_fit_in_page(root_page, child_view.page_type(), &raw_cells) {
+            write_compacted_with_page1_guard(
+                tx,
+                root_page,
+                child_view.page_type(),
+                child_view.right_most_child(),
+                &raw_cells,
+            )?;
+            free_page(tx, sole_child)?;
+        }
+    }
+
+    Ok(true)
+}
+
+fn delete_recursive(
+    tx: &mut impl PageWriter,
+    page_id: PageId,
+    target: RowId,
+    depth: usize,
+) -> Result<bool> {
+    if depth >= MAX_BTREE_DEPTH {
+        return Err(Error::Corrupt(
+            "Table B-Tree exceeded MAX_BTREE_DEPTH on delete".into(),
+        ));
+    }
+
+    let page_arc = tx.read_page(page_id)?;
+    let view = parse_table_page(page_id, &page_arc)?;
+
+    match view.page_type() {
+        BtreePageType::TableLeaf => {
+            let mut entries: Vec<(RowId, Bytes, Option<PageId>)> =
+                Vec::with_capacity(view.cell_count() as usize);
+            for i in 0..view.cell_count() {
+                let c = TableLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                entries.push((
+                    c.rowid,
+                    Bytes::copy_from_slice(c.raw_cell),
+                    c.first_overflow,
+                ));
+            }
+            let Ok(pos) = entries.binary_search_by_key(&target, |(r, _, _)| *r) else {
+                return Ok(false);
+            };
+            let (_, _, old_ovf) = entries.remove(pos);
+            free_overflow_chain(tx, old_ovf)?;
+
+            let remaining: Vec<Bytes> = entries.into_iter().map(|(_, b, _)| b).collect();
+            write_compacted_with_page1_guard(
+                tx,
+                page_id,
+                BtreePageType::TableLeaf,
+                None,
+                &remaining,
+            )?;
+            Ok(true)
+        }
+
+        BtreePageType::TableInterior => {
+            let count = view.cell_count() as usize;
+            let mut children = Vec::with_capacity(count + 1);
+            let mut keys = Vec::with_capacity(count);
+            for i in 0..view.cell_count() {
+                let c = TableInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                children.push(c.left_child);
+                keys.push(c.key);
+            }
+            children.push(view.right_most_child().unwrap());
+
+            let child_idx = keys.partition_point(|&k| k < target);
+            let child_pid = children[child_idx];
+            if !delete_recursive(tx, child_pid, target, depth + 1)? {
+                return Ok(false);
+            }
+
+            // Rebalance `child_pid` if it became empty or underfull (< 35% full).
+            rebalance_table_child(tx, &mut children, &mut keys, child_idx)?;
+
+            let int_cells: Vec<Bytes> = children[..keys.len()]
+                .iter()
+                .zip(keys.iter())
+                .map(|(&ch, &k)| encode_table_interior_cell(ch, k))
+                .collect();
+            let rmc = *children.last().unwrap();
+            write_compacted_with_page1_guard(
+                tx,
+                page_id,
+                BtreePageType::TableInterior,
+                Some(rmc),
+                &int_cells,
+            )?;
+            Ok(true)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Rebalance `children[child_idx]` after a deletion so:
+/// 1. Empty or sparse leaves merge with an adjacent sibling and return freed pages to Freelist.
+/// 2. Non-root interior pages NEVER remain with 0 cells (`SQLite PRAGMA integrity_check` invariant!).
+/// 3. Page 1 may retain a zero-key (virtual) interior root and its single
+///    nonempty child when the child fits an ordinary page but not Page 1.
+///    The later root-collapse step alone decides whether that child fits Page 1.
+fn rebalance_table_child(
+    tx: &mut impl PageWriter,
+    children: &mut Vec<PageId>,
+    keys: &mut Vec<RowId>,
+    child_idx: usize,
+) -> Result<()> {
+    let child_pid = children[child_idx];
+    let child_buf = tx.read_page(child_pid)?;
+    let child_view = parse_table_page(child_pid, &child_buf)?;
+
+    match child_view.page_type() {
+        BtreePageType::TableLeaf => {
+            let child_cells = extract_leaf_raw_cells(&child_view)?;
+            let used = required_page_bytes(child_pid, BtreePageType::TableLeaf, &child_cells);
+            if !child_cells.is_empty() && used >= PAGE_SIZE / 3 {
+                return Ok(());
+            }
+
+            // Pick an adjacent sibling to attempt merging (`left_idx, right_idx`).
+            let (left_idx, right_idx) = if child_idx > 0 {
+                (child_idx - 1, child_idx)
+            } else if children.len() >= 2 {
+                (0, 1)
+            } else {
+                return Ok(());
+            };
+
+            let left_pid = children[left_idx];
+            let right_pid = children[right_idx];
+            let left_buf = tx.read_page(left_pid)?;
+            let right_buf = tx.read_page(right_pid)?;
+            let left_view = parse_table_page(left_pid, &left_buf)?;
+            let right_view = parse_table_page(right_pid, &right_buf)?;
+            if left_view.page_type() != BtreePageType::TableLeaf
+                || right_view.page_type() != BtreePageType::TableLeaf
+            {
+                return Ok(());
+            }
+
+            let mut merged = extract_leaf_raw_cells(&left_view)?;
+            let right_cells = extract_leaf_raw_cells(&right_view)?;
+            merged.extend(right_cells.iter().cloned());
+
+            // Merging children and collapsing the root are separate
+            // operations. A virtual Page 1 root may keep one ordinary
+            // child, even when the 100-byte header prevents collapse.
+            if cells_fit_in_page(left_pid, BtreePageType::TableLeaf, &merged) {
+                write_compacted_with_page1_guard(
+                    tx,
+                    left_pid,
+                    BtreePageType::TableLeaf,
+                    None,
+                    &merged,
+                )?;
+                free_page(tx, right_pid)?;
+                children.remove(right_idx);
+                keys.remove(left_idx);
+                // Refresh separator key for `left_pid` if `left_idx < keys.len()`.
+                if left_idx < keys.len()
+                    && let Some(max_k) = max_table_rowid(tx, left_pid)?
+                {
+                    keys[left_idx] = max_k;
+                }
+            } else if child_cells.is_empty() {
+                // On valid input all sibling cells already fit an ordinary
+                // page, so merging an empty child cannot overflow.
+                return Err(Error::Corrupt(
+                    "empty table leaf cannot merge with sibling".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        BtreePageType::TableInterior => {
+            if child_view.cell_count() > 0 {
+                return Ok(());
+            }
+            // Non-root interior child reached 0 cells (only `sole_grandchild` left).
+            // Merge or borrow with an adjacent interior sibling so NO interior page ever stays at 0 cells!
+            let (left_idx, right_idx) = if child_idx > 0 {
+                (child_idx - 1, child_idx)
+            } else if children.len() >= 2 {
+                (0, 1)
+            } else {
+                return Ok(());
+            };
+
+            let left_pid = children[left_idx];
+            let right_pid = children[right_idx];
+            let left_buf = tx.read_page(left_pid)?;
+            let right_buf = tx.read_page(right_pid)?;
+            let left_view = parse_table_page(left_pid, &left_buf)?;
+            let right_view = parse_table_page(right_pid, &right_buf)?;
+            let (mut l_ch, mut l_keys) = extract_interior_children_keys(&left_view)?;
+            let (r_ch, r_keys) = extract_interior_children_keys(&right_view)?;
+
+            // Separator key between `l_ch.last()` and `r_ch.first()` is `max_table_rowid(l_ch.last())`.
+            let bridge_key = max_table_rowid(tx, *l_ch.last().unwrap())?.unwrap_or(keys[left_idx]);
+            l_keys.push(bridge_key);
+            l_keys.extend(r_keys);
+            l_ch.extend(r_ch);
+
+            let merged_cells: Vec<Bytes> = l_ch[..l_keys.len()]
+                .iter()
+                .zip(l_keys.iter())
+                .map(|(&ch, &k)| encode_table_interior_cell(ch, k))
+                .collect();
+            // As for leaves, capacity is that of the surviving child;
+            // Page 1's smaller capacity matters only when collapsing root.
+            if cells_fit_in_page(left_pid, BtreePageType::TableInterior, &merged_cells) {
+                write_compacted_with_page1_guard(
+                    tx,
+                    left_pid,
+                    BtreePageType::TableInterior,
+                    Some(*l_ch.last().unwrap()),
+                    &merged_cells,
+                )?;
+                free_page(tx, right_pid)?;
+                children.remove(right_idx);
+                keys.remove(left_idx);
+                if left_idx < keys.len()
+                    && let Some(max_k) = max_table_rowid(tx, left_pid)?
+                {
+                    keys[left_idx] = max_k;
+                }
+            } else {
+                // Redistribute `l_ch` / `l_keys` evenly across `left_pid` and `right_pid`!
+                let (parts, pulled) = partition_table_interior(&l_ch, &l_keys)?;
+                let (lc, lk) = &parts[0];
+                let (rc, rk) = &parts[1];
+                let l_cells: Vec<Bytes> = lc[..lk.len()]
+                    .iter()
+                    .zip(lk.iter())
+                    .map(|(&ch, &k)| encode_table_interior_cell(ch, k))
+                    .collect();
+                let r_cells: Vec<Bytes> = rc[..rk.len()]
+                    .iter()
+                    .zip(rk.iter())
+                    .map(|(&ch, &k)| encode_table_interior_cell(ch, k))
+                    .collect();
+                write_compacted_with_page1_guard(
+                    tx,
+                    left_pid,
+                    BtreePageType::TableInterior,
+                    Some(*lc.last().unwrap()),
+                    &l_cells,
+                )?;
+                write_compacted_with_page1_guard(
+                    tx,
+                    right_pid,
+                    BtreePageType::TableInterior,
+                    Some(*rc.last().unwrap()),
+                    &r_cells,
+                )?;
+                keys[left_idx] = pulled[0];
+            }
+            Ok(())
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn extract_leaf_raw_cells(
+    view: &crate::storage::slotted::SlottedPageRef<'_>,
+) -> Result<Vec<Bytes>> {
+    let mut out = Vec::with_capacity(view.cell_count() as usize);
+    for i in 0..view.cell_count() {
+        let c = TableLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
+        out.push(Bytes::copy_from_slice(c.raw_cell));
+    }
+    Ok(out)
+}
+
+fn extract_interior_children_keys(
+    view: &crate::storage::slotted::SlottedPageRef<'_>,
+) -> Result<(Vec<PageId>, Vec<RowId>)> {
+    let n = view.cell_count() as usize;
+    let mut ch = Vec::with_capacity(n + 1);
+    let mut ks = Vec::with_capacity(n);
+    for i in 0..view.cell_count() {
+        let c = TableInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
+        ch.push(c.left_child);
+        ks.push(c.key);
+    }
+    ch.push(view.right_most_child().unwrap());
+    Ok((ch, ks))
+}
+
 pub(crate) fn write_compacted_with_page1_guard<S: AsRef<[u8]>>(
     tx: &mut impl PageWriter,
     page_id: PageId,
@@ -361,4 +689,50 @@ pub(crate) fn write_compacted_with_page1_guard<S: AsRef<[u8]>>(
             ))
         })?;
     tx.write_page(page_id, buf)
+}
+
+/// Recursively free EVERY page and overflow chain belonging to a Table B+Tree (`DROP TABLE`).
+pub fn free_table_btree(tx: &mut impl PageWriter, root_page: PageId) -> Result<()> {
+    free_table_btree_recursive(tx, root_page, 0)
+}
+
+fn free_table_btree_recursive(
+    tx: &mut impl PageWriter,
+    page_id: PageId,
+    depth: usize,
+) -> Result<()> {
+    if depth >= MAX_BTREE_DEPTH {
+        return Err(Error::Corrupt(
+            "Table B-Tree cycle during DROP TABLE".into(),
+        ));
+    }
+    let buf = tx.read_page(page_id)?;
+    let view = parse_table_page(page_id, &buf)?;
+    match view.page_type() {
+        BtreePageType::TableLeaf => {
+            let mut ovfs = Vec::new();
+            for i in 0..view.cell_count() {
+                let c = TableLeafCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                if c.first_overflow.is_some() {
+                    ovfs.push(c.first_overflow);
+                }
+            }
+            for ovf in ovfs {
+                free_overflow_chain(tx, ovf)?;
+            }
+        }
+        BtreePageType::TableInterior => {
+            let mut children = Vec::with_capacity(view.cell_count() as usize + 1);
+            for i in 0..view.cell_count() {
+                let c = TableInteriorCellRef::parse(view.cell_slice_from_offset(i)?)?;
+                children.push(c.left_child);
+            }
+            children.push(view.right_most_child().unwrap());
+            for ch in children {
+                free_table_btree_recursive(tx, ch, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    free_page(tx, page_id)
 }
