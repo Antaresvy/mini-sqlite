@@ -7,4 +7,5 @@ pub mod catalog;
 pub mod planner;
 pub mod sql;
 pub mod storage;
+pub mod transaction;
 pub mod vdbe;
