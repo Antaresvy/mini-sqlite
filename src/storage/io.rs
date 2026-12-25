@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use parking_lot::{Mutex, RwLock};
 
@@ -34,6 +35,54 @@ pub trait Storage: Send + Sync {
 
     fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
+    }
+}
+
+// flock excludes independent file opens. An Arc clone shares the same
+// descriptor, so also exclude reuse through open_with_storages.
+static ACTIVE_STORES: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
+
+pub(crate) struct StorageLease {
+    ids: Vec<usize>,
+    // Keep identities alive until the last snapshot releases its lease.
+    stores: Vec<Arc<dyn Storage>>,
+}
+
+impl StorageLease {
+    pub(crate) fn verify(&self) -> Result<()> {
+        self.stores
+            .iter()
+            .try_for_each(|store| store.verify_identity())
+    }
+
+    pub(crate) fn acquire(stores: &[&Arc<dyn Storage>]) -> Result<Arc<Self>> {
+        let mut ids = Vec::with_capacity(stores.len());
+        for store in stores {
+            store.verify_identity()?;
+            let id = store.storage_id();
+            if ids.contains(&id) {
+                return Err(Error::DatabaseLocked);
+            }
+            ids.push(id);
+        }
+        let mut active = ACTIVE_STORES.lock();
+        if ids.iter().any(|id| active.contains(id)) {
+            return Err(Error::DatabaseLocked);
+        }
+        active.extend(&ids);
+        Ok(Arc::new(Self {
+            ids,
+            stores: stores.iter().map(|s| Arc::clone(s)).collect(),
+        }))
+    }
+}
+
+impl Drop for StorageLease {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_STORES.lock();
+        for id in &self.ids {
+            active.remove(id);
+        }
     }
 }
 
