@@ -253,6 +253,10 @@ const SQLITE_KEYWORDS: &[&str] = &[
 ];
 
 impl Token {
+    pub(crate) fn is_identifier(&self) -> bool {
+        matches!(self, Self::Ident(_) | Self::QuotedIdent(_))
+    }
+
     fn from_keyword(word: &str) -> Option<Self> {
         let upper = word.to_ascii_uppercase();
         match upper.as_str() {
