@@ -11,3 +11,8 @@ pub use slotted::{
     BtreePageType, SlottedPageRef, build_compacted_page, cell_slot_footprint, cells_fit_in_page,
     required_page_bytes,
 };
+pub mod overflow;
+pub use overflow::{
+    MIN_LOCAL_PAYLOAD, OVERFLOW_CHUNK_CAPACITY, compute_local_payload_len, max_local_payload,
+    read_payload,
+};
