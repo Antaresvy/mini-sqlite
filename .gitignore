@@ -1,0 +1,11 @@
+/target
+/dist/*.tmp*
+/book/build
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.db-mini-journal
+*.db-mini-wal
+
+/book/__pycache__/
