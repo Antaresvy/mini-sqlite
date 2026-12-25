@@ -4,7 +4,7 @@
 
 > **版本：第十一轮整改版（引擎提交 `0d681cc`），配套教材同步修订。** 主线 296 项、ch24 共 376 项测试通过，包含文档测试。依然是教学工程，不是完整 SQLite 实现或生产安全保证。
 
-**在线阅读：[用 Rust 实现 SQLite](https://krvyft.github.io/mini-sqlite/)** · 24 章、序言与两篇附录，使用 Rust 官方 mdBook 原生主题，支持全书搜索、代码复制及 PDF 下载。
+**在线阅读：[用 Rust 实现 SQLite](https://antaresvy.github.io/mini-sqlite/)** · 24 章、序言与两篇附录，使用 Rust 官方 mdBook 原生主题，支持全书搜索、代码复制及 PDF 下载。
 
 ## 核心特性
 

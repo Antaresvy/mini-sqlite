@@ -11,7 +11,7 @@ create-missing = false
 default-theme = "light"
 preferred-dark-theme = "navy"
 site-url = "/mini-sqlite/"
-git-repository-url = "https://github.com/KrvyFT/mini-sqlite"
+git-repository-url = "https://github.com/Antaresvy/mini-sqlite"
 additional-css = ["theme/diagrams.css"]
 no-section-label = true
 

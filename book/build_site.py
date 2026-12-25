@@ -14,7 +14,7 @@ from diagrams import DIAGRAMS
 
 ROOT = Path(__file__).resolve().parent.parent
 BOOK = ROOT / "book"
-REPO = "https://github.com/KrvyFT/mini-sqlite"
+REPO = "https://github.com/Antaresvy/mini-sqlite"
 PARTS = (
     ("第一篇：字节与页基石", range(1, 5)),
     ("第二篇：表存储引擎", range(5, 11)),
