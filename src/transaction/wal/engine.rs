@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use crate::error::{Error, Result};
 use crate::format::header::{DatabaseHeader, HEADER_SIZE};
@@ -79,6 +79,45 @@ impl WalEngine {
         })
     }
 
+    /// Validate the recovered storage overlay BEFORE the normal standalone
+    /// Pager validates a physically incomplete main file. A checkpoint may
+    /// durably write Page 1 before extending the rest of the main database.
+    /// Only a committed WAL frame can supply a missing (or partial) page.
+    pub(crate) fn validate_recovered_overlay(&self) -> Result<()> {
+        let physical_pages = self.main_db.len()? / PAGE_SIZE as u64;
+        let (mark, pages) = {
+            let state = self.state.read();
+            let pages = state.db_pages_at_commit;
+            if state.committed_frame == 0 {
+                return Ok(());
+            }
+            if physical_pages < u64::from(pages) {
+                let first = PageId::new((physical_pages + 1) as u32).unwrap();
+                let last = PageId::new(pages).unwrap();
+                if !state.index.covers_range(first, last, state.committed_frame) {
+                    return Err(Error::Corrupt(format!(
+                        "recovered WAL does not cover missing main pages {}..={}",
+                        first.get(),
+                        last.get()
+                    )));
+                }
+            }
+            (state.committed_frame, pages)
+        };
+        let root = self.read_page_at_mark(PageId::ROOT, mark, pages)?;
+        // Do not normalize a zero declared page count here. Legacy standalone
+        // SQLite files can infer it from physical length, but mini-sqlite WAL
+        // commits carry an explicit count and a finalized Page 1 image.
+        let header = DatabaseHeader::parse(&root[..HEADER_SIZE])?;
+        if header.db_size_pages != pages {
+            return Err(Error::Corrupt(format!(
+                "recovered Page 1 declares {} pages but WAL commits {pages}",
+                header.db_size_pages
+            )));
+        }
+        Ok(())
+    }
+
     /// Begin an isolated MVCC read transaction, atomically registering its snapshot `read_mark`
     /// inside `WalState::readers` so concurrent Checkpoints cannot overwrite its required base pages.
     pub fn begin_read(&self) -> Result<WalReadSnapshot> {
@@ -111,8 +150,35 @@ impl WalEngine {
         })
     }
 
-    /// Check whether a read snapshot can legally upgrade to a write transaction.
-    /// Returns `Err(Error::BusySnapshot)` if another writer committed after `snapshot.read_mark`.
+    /// Reserve the main database for an in-place rollback-journal commit.
+    ///
+    /// The committing transaction owns one registered base snapshot. Any other
+    /// snapshot still requires the old page versions, so return busy. Holding
+    /// this guard also prevents registration of a reader until the main pages
+    /// and cache are fully published (or recovery finishes).
+    pub(crate) fn lock_main_db_for_commit(&self) -> Result<MutexGuard<'_, ()>> {
+        let guard = self.write_lock.lock();
+        self.lease.verify()?;
+        if self.state.read().readers.len() > 1 {
+            return Err(Error::DatabaseLocked);
+        }
+        Ok(guard)
+    }
+
+    /// A frame number alone cannot identify a database or distinguish two
+    /// rollback-journal commits, both of which can have frame zero.
+    pub(crate) fn validate_snapshot_upgrade(&self, snapshot: &WalReadSnapshot) -> Result<()> {
+        let state = self.state.read();
+        if !Arc::ptr_eq(&self.state, &snapshot.state)
+            || snapshot.committed_version != state.committed_version
+            || snapshot.read_mark != state.committed_frame
+        {
+            return Err(Error::BusySnapshot);
+        }
+        Ok(())
+    }
+
+    /// Low-level frame check only. Use Database::check_snapshot_upgrade for snapshots.
     pub fn validate_write_upgrade(&self, snapshot_read_mark: FrameNo) -> Result<()> {
         let cur = self.state.read().committed_frame;
         if snapshot_read_mark != cur {
@@ -341,10 +407,25 @@ impl WalEngine {
         st.commit_db_pages.insert(mark, new_pages);
     }
 
+    /// Publish a successful in-place rollback-journal commit. The caller
+    /// still holds `lock_main_db_for_commit`, so no reader can register until
+    /// the page images, clean cache, page count and epoch agree.
+    pub(crate) fn publish_main_db_commit(&self, new_pages: u32) {
+        let mut st = self.state.write();
+        st.db_pages_at_commit = new_pages;
+        let mark = st.committed_frame;
+        st.commit_db_pages.insert(mark, new_pages);
+        st.committed_version = st.committed_version.wrapping_add(1);
+    }
+
     fn read_header_at_mark(&self, mark: FrameNo, db_pages: u32) -> Result<DatabaseHeader> {
         let page1 = self.read_page_at_mark(PageId::ROOT, mark, db_pages)?;
         let mut hdr = DatabaseHeader::parse(&page1[..HEADER_SIZE])?;
-        // Preserve Pager\'s physical page count for a stale standalone header.
+        // For the standalone base image, Pager::open already determined
+        // the physical page count when the header count was absent or stale.
+        // Re-parsing the original bytes must not reintroduce the stale size
+        // into a write transaction. A committed WAL is validated separately
+        // against its explicit commit count, without legacy normalization.
         if hdr.db_size_pages == 0 || (mark == 0 && !hdr.has_valid_db_size()) {
             hdr.db_size_pages = db_pages;
         }
@@ -522,6 +603,14 @@ fn read_verified_cached_frame(
 }
 
 /// RAII MVCC read snapshot that automatically unregisters from `WalState::readers` on `Drop`.
+///
+/// The registered frame must stay fixed for the entire read transaction.
+/// ```compile_fail,E0616
+/// use mini_sqlite::transaction::wal::WalReadSnapshot;
+/// fn advance(snapshot: &mut WalReadSnapshot) {
+///     snapshot.read_mark = u64::MAX;
+/// }
+/// ```
 pub struct WalReadSnapshot {
     _lease: Arc<StorageLease>,
     snapshot_id: SnapshotId,

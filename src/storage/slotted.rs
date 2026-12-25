@@ -129,6 +129,41 @@ impl<'a> SlottedPageRef<'a> {
         Ok(view)
     }
 
+    /// The integrity walker already decodes each cell, so it supplies the
+    /// encoded lengths in pointer order. Sort by physical offset because
+    /// adjacent keys need not occupy adjacent bytes.
+    pub(crate) fn validate_space(&self, cell_lengths: &[usize]) -> Result<()> {
+        debug_assert_eq!(cell_lengths.len(), self.cell_count as usize);
+        let mut spans: Vec<_> = cell_lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| (self.cell_offset(i as u16), cell_slot_footprint(len)))
+            .collect();
+        self.validate_freeblock_chain(|offset, size| spans.push((offset, size)))?;
+        spans.sort_unstable();
+        // The gap before the content area is unallocated, not fragmented.
+        let mut cursor = self.cell_content_area;
+        let mut fragments = 0;
+        for (start, size) in spans {
+            if start < cursor || start + size > PAGE_SIZE {
+                return Err(Error::Corrupt(format!(
+                    "overlapping or out-of-bounds cell/freeblock at {start} on {}",
+                    self.page_id
+                )));
+            }
+            fragments += start - cursor;
+            cursor = start + size;
+        }
+        fragments += PAGE_SIZE - cursor;
+        if fragments > 60 || fragments != usize::from(self.fragmented_free_bytes) {
+            return Err(Error::Corrupt(format!(
+                "invalid fragment count on {}: header {}, found {fragments}",
+                self.page_id, self.fragmented_free_bytes
+            )));
+        }
+        Ok(())
+    }
+
     fn validate_freeblock_chain(&self, mut visit: impl FnMut(usize, usize)) -> Result<()> {
         let mut cur = self.first_freeblock as usize;
         let mut prev_end = self.cell_content_area;

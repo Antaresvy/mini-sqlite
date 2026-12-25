@@ -124,6 +124,11 @@ impl Pager {
         Ok((page1, header))
     }
 
+    pub(crate) fn recovered_page_count(storage: &dyn Storage) -> Result<u32> {
+        let (_, header) = Self::read_existing_header(storage, storage.len()?)?;
+        Ok(header.db_size_pages)
+    }
+
     pub fn reload_header_from_main(&mut self) -> Result<()> {
         let (page1, header) =
             Self::read_existing_header(self.storage.as_ref(), self.storage.len()?)?;

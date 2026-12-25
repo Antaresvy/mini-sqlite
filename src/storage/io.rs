@@ -117,6 +117,14 @@ impl FileStorage {
         Self::open_locked(path.as_ref(), true)
     }
 
+    pub(crate) fn existing_sidecar(path: &Path) -> Result<Option<Self>> {
+        match Self::open_locked(path, false) {
+            Ok(storage) => Ok(Some(storage)),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn open_locked(path: &Path, create: bool) -> Result<Self> {
         // Never follow a substituted final component. O_NONBLOCK prevents
         // a special file from stalling open before we can inspect the fd.
