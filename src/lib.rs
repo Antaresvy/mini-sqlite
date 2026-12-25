@@ -6,3 +6,4 @@ pub use error::{Error, Result};
 pub mod catalog;
 pub mod sql;
 pub mod storage;
+pub mod vdbe;
