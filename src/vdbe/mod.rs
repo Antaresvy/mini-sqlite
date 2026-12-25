@@ -4,4 +4,8 @@ pub mod register_vm;
 pub mod registers;
 pub use opcode::{Opcode, format_bytecode};
 pub use registers::RegisterFile;
+pub mod compiler;
 pub mod row_program;
+pub mod vm;
+pub use compiler::{CompiledProgram, compile_plan_to_bytecode};
+pub use vm::{QueryResult, StepResult, Vm, execute_physical_plan};
